@@ -84,65 +84,65 @@ window {
   padding: 0 12px 8px 12px;
 }
 .popup-card {
-  background-color: rgba(29, 32, 33, 0.96);
-  color: #ebdbb2;
+  background-color: alpha(@bg_dark, 0.96);
+  color: @fg_bright;
   font-family: 'JetBrains Mono', 'GeistMono Nerd Font', 'Symbols Nerd Font', monospace;
   font-size: 11.5pt;
   border-radius: 20px;
-  border: 2px solid rgba(216, 166, 87, 0.80);
+  border: 2px solid alpha(@accent, 0.80);
   padding: 0 12px 0 0;
 }
 .popup-content {
   padding: 12px 6px 12px 16px;
 }
 .popup-card.urg-low {
-  border-color: #504945;
+  border-color: @selection;
 }
 .popup-card.urg-normal {
-  border-color: rgba(216, 166, 87, 0.80);
+  border-color: alpha(@accent, 0.80);
 }
 .popup-card.urg-critical,
 .popup-card.cat-email-arrived,
 .popup-card.cat-device-error {
-  border-color: #ea6962;
+  border-color: @red;
 }
 .popup-card.cat-email,
 .popup-card.cat-calendar {
-  border-color: #7daea3;
+  border-color: @blue;
 }
 .popup-card.cat-im {
-  border-color: #a9b665;
+  border-color: @green;
 }
 .popup-card.cat-transfer {
-  border-color: #89b482;
+  border-color: @cyan;
 }
 .popup-card.app-firefox {
-  border-color: #d3869b;
+  border-color: @magenta;
 }
 .popup-card.swipe-ready {
-  background-color: rgba(58, 34, 34, 0.94);
-  border-color: #ea6962;
+  background-color: alpha(@red, 0.25);
+  border-color: @red;
 }
 .popup-app {
   font-size: 9.8pt;
   font-weight: bold;
-  color: #d8a657;
+  color: @accent;
 }
 .popup-card.cat-email .popup-app,
-.popup-card.cat-calendar .popup-app { color: #7daea3; }
-.popup-card.cat-email-arrived .popup-app { color: #ea6962; }
-.popup-card.cat-im .popup-app { color: #a9b665; }
-.popup-card.cat-transfer .popup-app { color: #89b482; }
+.popup-card.cat-calendar .popup-app { color: @blue; }
+.popup-card.cat-email-arrived .popup-app { color: @red; }
+.popup-card.cat-im .popup-app { color: @green; }
+.popup-card.cat-transfer .popup-app { color: @cyan; }
 .popup-card.cat-device-error .popup-app,
-.popup-card.urg-critical .popup-app { color: #ea6962; }
-.popup-card.app-firefox .popup-app { color: #d3869b; }
+.popup-card.urg-critical .popup-app { color: @red; }
+.popup-card.app-firefox .popup-app { color: @magenta; }
 .popup-summary {
   font-weight: bold;
-  color: #ebdbb2;
+  color: @fg_bright;
   font-size: 11.5pt;
 }
 .popup-body {
-  color: #bdae93;
+  color: @fg_dim;
   font-size: 10.8pt;
 }
 .popup-dismiss {
@@ -151,36 +151,36 @@ window {
   padding: 0;
   border-radius: 12px;
   background-image: none;
-  background-color: rgba(40, 40, 40, 0.92);
-  color: #ea6962;
-  border: 1px solid rgba(234, 105, 98, 0.30);
+  background-color: alpha(@bg, 0.92);
+  color: @red;
+  border: 1px solid alpha(@red, 0.30);
   box-shadow: none;
   font-size: 13pt;
   font-weight: bold;
 }
 .popup-dismiss:hover {
-  background-color: rgba(60, 40, 40, 0.95);
-  border-color: rgba(234, 105, 98, 0.65);
+  background-color: alpha(@red, 0.20);
+  border-color: alpha(@red, 0.65);
 }
 .popup-dismiss:active {
-  background-color: #ea6962;
-  color: #1d2021;
-  border-color: #ea6962;
+  background-color: @red;
+  color: @bg_darker;
+  border-color: @red;
 }
 .popup-progress trough {
   min-height: 6px;
   border-radius: 3px;
-  background-color: #3c3836;
+  background-color: @surface_hi;
   border: none;
 }
 .popup-progress progress {
   min-height: 6px;
   border-radius: 3px;
-  background-color: #d8a657;
+  background-color: @accent;
   border: none;
 }
 .popup-card.app-progress .popup-progress progress {
-  background-color: #a9b665;
+  background-color: @green;
 }
 """
 
@@ -566,7 +566,13 @@ class NotifDaemon:
 
         screen = Gdk.Screen.get_default()
         prov = Gtk.CssProvider()
-        prov.load_from_data(CSS.encode())
+        try:
+            sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+            import theme_helper as _th
+            prov.load_from_data(_th.load_themed_css(CSS))
+            _th.watch_theme_css(prov, CSS)
+        except Exception:
+            prov.load_from_data(CSS.encode())
         Gtk.StyleContext.add_provider_for_screen(
             screen, prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
         )

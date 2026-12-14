@@ -64,70 +64,70 @@ MAX_PER_APP = 50
 CSS = """
 window { background-color: transparent; }
 .drawer {
-  background-color: rgba(29, 32, 33, 0.96);
-  color: #e2d3ba;
+  background-color: alpha(@bg_dark, 0.96);
+  color: @fg;
   font-family: 'GeistMono Nerd Font', 'Symbols Nerd Font', monospace;
   font-size: 13.5pt;
   border-radius: 24px;
-  border: 1.5px solid rgba(216, 166, 87, 0.38);
+  border: 1.5px solid alpha(@accent, 0.38);
   padding: 18px 18px 8px 18px;
 }
-.title { font-size: 16pt; font-weight: bold; color: #ebdbb2; }
+.title { font-size: 16pt; font-weight: bold; color: @fg_bright; }
 button {
   min-height: 46px;
   min-width: 46px;
   border-radius: 13px;
   background-image: none;
-  background-color: #282828;
-  color: #d4be98;
-  border: 1px solid rgba(212, 190, 152, 0.14);
+  background-color: @bg;
+  color: @fg;
+  border: 1px solid alpha(@fg, 0.14);
   box-shadow: none;
   padding: 0 10px;
 }
-button:hover { background-color: #32302f; }
-button.dnd-on { background-color: #d8a657; color: #1d2021; border-color: #d8a657; font-weight: bold; }
-button:checked, button:checked:hover { background-image: none; background-color: #d8a657; color: #1d2021; border-color: #d8a657; font-weight: bold; }
-button:checked label { color: #1d2021; }
+button:hover { background-color: @surface; }
+button.dnd-on { background-color: @accent; color: @bg_darker; border-color: @accent; font-weight: bold; }
+button:checked, button:checked:hover { background-image: none; background-color: @accent; color: @bg_darker; border-color: @accent; font-weight: bold; }
+button:checked label { color: @bg_darker; }
 button.small { min-height: 42px; min-width: 48px; font-size: 11pt; padding: 0 14px; border-radius: 12px; }
-button.action { min-width: 48px; min-height: 48px; font-size: 16pt; border-radius: 14px; background-color: #32302f; }
-button.action-current-on { background-color: #283a40; color: #7daea3; border-color: #7daea3; }
-button.close-pill { color: #ea6962; border-color: rgba(234, 105, 98, 0.28); }
+button.action { min-width: 48px; min-height: 48px; font-size: 16pt; border-radius: 14px; background-color: @surface; }
+button.action-current-on { background-color: alpha(@blue, 0.22); color: @blue; border-color: @blue; }
+button.close-pill { color: @red; border-color: alpha(@red, 0.28); }
 button.handle { background-color: transparent; border: none; min-height: 48px; }
 button.handle:hover { background-color: transparent; }
 entry {
   min-height: 50px;
   font-size: 14pt;
   border-radius: 14px;
-  background-color: #282828;
-  color: #ebdbb2;
-  border: 1px solid rgba(212, 190, 152, 0.16);
+  background-color: @bg;
+  color: @fg_bright;
+  border: 1px solid alpha(@fg, 0.16);
   padding: 0 14px;
 }
-entry:focus { border-color: #d8a657; }
+entry:focus { border-color: @accent; }
 .card {
-  background-color: #282828;
-  border: 1px solid rgba(212, 190, 152, 0.10);
+  background-color: @bg;
+  border: 1px solid alpha(@fg, 0.10);
   border-radius: 16px;
   min-height: 64px;
 }
-.card.hint-done { background-color: #324027; border-color: #a9b665; }
-.card.hint-back { background-color: #283a40; border-color: #7daea3; }
-.card.hint-current { background-color: #283a40; border-color: #7daea3; }
-.card-title { font-weight: bold; color: #ebdbb2; }
-.card-text { color: #bdae93; font-size: 12.5pt; }
-.handled-card { background-color: rgba(40, 40, 40, 0.65); }
-.handled-card .card-title, .handled-card .card-text { color: #928374; }
-.age { color: #928374; font-size: 11pt; }
-.tag { color: #d8a657; font-size: 10.5pt; }
-.tag-current { color: #7daea3; font-size: 10.5pt; font-weight: bold; }
-.stripe-current { background-color: #d8a657; border-radius: 16px 0 0 16px; }
-.stripe-pinned { background-color: #7daea3; border-radius: 16px 0 0 16px; }
-.stripe-handled { background-color: #504945; border-radius: 16px 0 0 16px; }
-.group-title { color: #d8a657; font-weight: bold; font-size: 13pt; }
-.app-glyph { font-family: 'Symbols Nerd Font Mono'; font-size: 18pt; color: #d8a657; }
-.empty-title { font-size: 17pt; font-weight: bold; color: #d8a657; }
-.empty-sub { color: #928374; }
-.handle-bar { min-width: 96px; min-height: 5px; border-radius: 3px; background-color: #665c54; }
+.card.hint-done { background-color: alpha(@green, 0.20); border-color: @green; }
+.card.hint-back { background-color: alpha(@blue, 0.20); border-color: @blue; }
+.card.hint-current { background-color: alpha(@blue, 0.20); border-color: @blue; }
+.card-title { font-weight: bold; color: @fg_bright; }
+.card-text { color: @fg_dim; font-size: 12.5pt; }
+.handled-card { background-color: alpha(@bg, 0.65); }
+.handled-card .card-title, .handled-card .card-text { color: @muted; }
+.age { color: @muted; font-size: 11pt; }
+.tag { color: @accent; font-size: 10.5pt; }
+.tag-current { color: @blue; font-size: 10.5pt; font-weight: bold; }
+.stripe-current { background-color: @accent; border-radius: 16px 0 0 16px; }
+.stripe-pinned { background-color: @blue; border-radius: 16px 0 0 16px; }
+.stripe-handled { background-color: @selection; border-radius: 16px 0 0 16px; }
+.group-title { color: @accent; font-weight: bold; font-size: 13pt; }
+.app-glyph { font-family: 'Symbols Nerd Font Mono'; font-size: 18pt; color: @accent; }
+.empty-title { font-size: 17pt; font-weight: bold; color: @accent; }
+.empty-sub { color: @muted; }
+.handle-bar { min-width: 96px; min-height: 5px; border-radius: 3px; background-color: @muted; }
 .backdrop { background-color: rgba(0, 0, 0, 0.45); }
 scrollbar { opacity: 0; min-width: 0; min-height: 0; }
 """
@@ -426,10 +426,25 @@ class Drawer:
         self.shown_query = ''
         self.rebuild_pending = 0
         self.dnd_ok = mako_has_dnd_mode()
+        self.theme_mode = False
 
         screen = Gdk.Screen.get_default()
         static = Gtk.CssProvider()
-        static.load_from_data(CSS.encode())
+        self.css_provider = static
+        self._full_css = CSS
+        try:
+            sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+            import theme_helper as _th
+            from daily_bg_panel import DailyBgPanel, PANEL_CSS
+            self._th = _th
+            self._DailyBgPanel = DailyBgPanel
+            self._full_css = CSS + "\n" + PANEL_CSS
+            static.load_from_data(_th.load_themed_css(self._full_css))
+            _th.watch_theme_css(static, self._full_css, interval_ms=800)
+        except Exception:
+            self._th = None
+            self._DailyBgPanel = None
+            static.load_from_data(CSS.encode())
         Gtk.StyleContext.add_provider_for_screen(
             screen, static, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
@@ -620,6 +635,11 @@ class Drawer:
             box.set_margin_bottom(12)
             self.pages[name] = box
             self.stack.add_named(box, name)
+        if self._DailyBgPanel:
+            self.theme_panel = self._DailyBgPanel(on_theme_applied=self._reload_theme_css)
+            self.stack.add_named(self.theme_panel, 'theme')
+        else:
+            self.theme_panel = None
         self.scroll.add(self.stack)
         root.pack_start(self.scroll, True, True, 0)
 
@@ -629,11 +649,11 @@ class Drawer:
 
     def build_header(self):
         header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        title = Gtk.Label(label='Notifications')
-        title.set_xalign(0)
-        title.set_ellipsize(Pango.EllipsizeMode.END)
-        title.get_style_context().add_class('title')
-        header.pack_start(title, True, True, 0)
+        self.header_title = Gtk.Label(label='Notifications')
+        self.header_title.set_xalign(0)
+        self.header_title.set_ellipsize(Pango.EllipsizeMode.END)
+        self.header_title.get_style_context().add_class('title')
+        header.pack_start(self.header_title, True, True, 0)
 
         close_b = Gtk.Button(label='✕')
         close_b.get_style_context().add_class('close-pill')
@@ -650,6 +670,11 @@ class Drawer:
         self.dnd_btn.connect('clicked', self.on_dnd)
         header.pack_end(self.dnd_btn, False, False, 0)
 
+        self.theme_btn = Gtk.ToggleButton(label='󰏘')
+        self.theme_btn.set_tooltip_text('Daily Wallpapers & Global Dark Themes')
+        self.theme_btn.connect('toggled', self.on_toggle_theme_panel)
+        header.pack_end(self.theme_btn, False, False, 0)
+
         apps_b = Gtk.Button(label='󰀻')
         apps_b.set_tooltip_text('Open Apps')
         apps_b.connect('clicked', self.on_open_apps)
@@ -661,11 +686,39 @@ class Drawer:
         header.pack_end(search_b, False, False, 0)
         return header
 
+    def _reload_theme_css(self):
+        if self._th and self.css_provider:
+            try:
+                self.css_provider.load_from_data(self._th.load_themed_css(self._full_css))
+            except Exception:
+                pass
+
+    def on_toggle_theme_panel(self, btn):
+        if not self.theme_panel:
+            return
+        on = btn.get_active()
+        self.theme_mode = on
+        if on:
+            self.header_title.set_text('Themes')
+            if self.search_revealer.get_reveal_child():
+                self.search_revealer.set_reveal_child(False)
+                self.search.set_text('')
+            self.theme_panel.refresh()
+            self.theme_panel.start_polling()
+            self.stack.set_visible_child_name('theme')
+            self.scroll.get_vadjustment().set_value(0)
+        else:
+            self.header_title.set_text('Notifications')
+            self.theme_panel.stop_polling()
+            self.stack.set_visible_child_name('search' if self.query() else self.tab)
+
     def on_open_apps(self, _btn):
         self.close()
         fire('/opt/omamango/ui/mango-launcher', 'show')
 
     def on_toggle_search(self, _btn):
+        if self.theme_mode and hasattr(self, 'theme_btn'):
+            self.theme_btn.set_active(False)
         show = not self.search_revealer.get_reveal_child()
         self.search_revealer.set_reveal_child(show)
         if show:
@@ -824,7 +877,8 @@ class Drawer:
         self.fill(self.pages['handled'], history, 'handled', 'Nothing handled yet')
         found = [r for r in self.records if matches(r, q)] if q else []
         self.fill(self.pages['search'], found, 'search', 'No matches')
-        self.stack.set_visible_child_name('search' if q else self.tab)
+        if not self.theme_mode:
+            self.stack.set_visible_child_name('search' if q else self.tab)
         GLib.idle_add(self._restore_scroll, keep)
 
     def _restore_scroll(self, value):
@@ -1026,6 +1080,8 @@ class Drawer:
 
     def on_tab_toggled(self, btn, name):
         if btn.get_active():
+            if self.theme_mode and hasattr(self, 'theme_btn'):
+                self.theme_btn.set_active(False)
             if self.tab != name:
                 self.tab = name
                 for other, b in self.tab_btns.items():
@@ -1033,6 +1089,8 @@ class Drawer:
                         b.set_active(False)
                 self.rebuild(reset_scroll=True)
         elif self.tab == name:
+            if self.theme_mode and hasattr(self, 'theme_btn'):
+                self.theme_btn.set_active(False)
             btn.set_active(True)  # tapping the active tab keeps it selected
 
     def on_search_press(self, entry, _ev):

@@ -32,7 +32,9 @@ while :; do
   echo hidden > "$d/kbd"
   t=$(date +%s)
   echo "$(date +%T) start mode=$mode" >> "$d/kbd.log"
-  eval "/opt/omamango/mango-kbd $BASE_ARGS $BASE_STYLE $EXTRA" 2>>"$d/kbd.log"
+  CUR_STYLE="$BASE_STYLE"
+  [ -s "$d/kbd-style" ] && CUR_STYLE=$(cat "$d/kbd-style")
+  eval "/opt/omamango/mango-kbd $BASE_ARGS $CUR_STYLE $EXTRA" 2>>"$d/kbd.log"
   rc=$?
   echo "$(date +%T) exited rc=$rc" >> "$d/kbd.log"
   [ -f "$d/kbd.log" ] && [ "$(wc -c < "$d/kbd.log")" -gt 100000 ] && tail -c 20000 "$d/kbd.log" > "$d/kbd.log.new" && mv "$d/kbd.log.new" "$d/kbd.log"

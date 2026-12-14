@@ -3547,7 +3547,7 @@ index d42c19f..dbc584e 100644
  
    {"⇤", "⇤", 1.0, Code, KEY_HOME, .scheme = 1},
 diff --git a/main.c b/main.c
-index 221fecc..57902f3 100644
+index 221fecc..5a366e2 100644
 --- a/main.c
 +++ b/main.c
 @@ -74,6 +74,8 @@ static uint32_t height, normal_height, landscape_height;
@@ -4098,7 +4098,89 @@ index 221fecc..57902f3 100644
  }
  
  void
-@@ -884,17 +1255,18 @@ void
+@@ -880,21 +1251,100 @@ set_kbd_colors(uint8_t *bgra, char *hex)
+     }
+ }
+ 
++static void
++refresh_kbd_colors(void)
++{
++    const char *st = getenv("OMA_STATE");
++    const char *home = getenv("HOME");
++    char path[320];
++    if (st && st[0])
++        snprintf(path, sizeof(path), "%s/kbd-colors", st);
++    else if (home && home[0])
++        snprintf(path, sizeof(path), "%s/.cache/omamango/state/kbd-colors", home);
++    else
++        snprintf(path, sizeof(path), "/tmp/kbd-colors");
++
++    FILE *f = fopen(path, "r");
++    if (!f)
++        return;
++
++    uint8_t saved_alpha = keyboard.cur_alpha ? keyboard.cur_alpha : keyboard.schemes[0].fg.bgra[3];
++    uint8_t saved_bg_alpha = keyboard.cur_bg_alpha ? keyboard.cur_bg_alpha : keyboard.schemes[0].bg.bgra[3];
++    bool any = false;
++    char line[128];
++    while (fgets(line, sizeof(line), f)) {
++        char key[32], val[32];
++        if (sscanf(line, " %31[^= \t\r\n]=%31s", key, val) != 2)
++            continue;
++        char *hx = (val[0] == '#') ? val + 1 : val;
++        if (!strcmp(key, "bg")) {
++            set_kbd_colors(keyboard.schemes[0].bg.bgra, hx);
++            set_kbd_colors(keyboard.schemes[1].bg.bgra, hx);
++            any = true;
++        } else if (!strcmp(key, "fg")) {
++            set_kbd_colors(keyboard.schemes[0].fg.bgra, hx);
++            any = true;
++        } else if (!strcmp(key, "fg_sp")) {
++            set_kbd_colors(keyboard.schemes[1].fg.bgra, hx);
++            any = true;
++        } else if (!strcmp(key, "press")) {
++            set_kbd_colors(keyboard.schemes[0].high.bgra, hx);
++            any = true;
++        } else if (!strcmp(key, "press_sp")) {
++            set_kbd_colors(keyboard.schemes[1].high.bgra, hx);
++            any = true;
++        } else if (!strcmp(key, "swipe")) {
++            set_kbd_colors(keyboard.schemes[0].swipe.bgra, hx);
++            any = true;
++        } else if (!strcmp(key, "swipe_sp")) {
++            set_kbd_colors(keyboard.schemes[1].swipe.bgra, hx);
++            any = true;
++        } else if (!strcmp(key, "text")) {
++            set_kbd_colors(keyboard.schemes[0].text.bgra, hx);
++            any = true;
++        } else if (!strcmp(key, "text_sp")) {
++            set_kbd_colors(keyboard.schemes[1].text.bgra, hx);
++            any = true;
++        } else if (!strcmp(key, "text_press")) {
++            set_kbd_colors(keyboard.schemes[0].text_press.bgra, hx);
++            any = true;
++        } else if (!strcmp(key, "text_press_sp")) {
++            set_kbd_colors(keyboard.schemes[1].text_press.bgra, hx);
++            any = true;
++        } else if (!strcmp(key, "text_swipe")) {
++            set_kbd_colors(keyboard.schemes[0].text_swipe.bgra, hx);
++            any = true;
++        } else if (!strcmp(key, "text_swipe_sp")) {
++            set_kbd_colors(keyboard.schemes[1].text_swipe.bgra, hx);
++            any = true;
++        }
++    }
++    fclose(f);
++    if (!any)
++        return;
++
++    kbd_set_alpha(&keyboard, saved_alpha, saved_bg_alpha);
++    if (!hidden && keyboard.surf && keyboard.layout) {
++        kbd_draw_layout(&keyboard);
++    }
++}
++
+ void
  refresh_available_dimension()
  {
      struct wl_surface *surface = wl_compositor_create_surface(compositor);
@@ -4122,7 +4204,7 @@ index 221fecc..57902f3 100644
      wl_surface_destroy(surface);
      wl_display_roundtrip(display);
  }
-@@ -1171,6 +1543,18 @@ main(int argc, char **argv)
+@@ -1171,6 +1621,18 @@ main(int argc, char **argv)
              width_ratio = atof(argv[++i]);
              if (width_ratio < 0.3) width_ratio = 0.3;
              if (width_ratio > 1.0) width_ratio = 1.0;
@@ -4141,7 +4223,7 @@ index 221fecc..57902f3 100644
          } else {
              fprintf(stderr, "Invalid argument: %s\n", argv[i]);
              usage(argv[0]);
-@@ -1187,15 +1571,15 @@ main(int argc, char **argv)
+@@ -1187,16 +1649,17 @@ main(int argc, char **argv)
      }
  
      if (alpha_defined) {
@@ -4163,18 +4245,21 @@ index 221fecc..57902f3 100644
 +        keyboard.cur_alpha = keyboard.schemes[0].fg.bgra[3];
 +        keyboard.cur_bg_alpha = keyboard.schemes[0].bg.bgra[3];
      }
++    refresh_kbd_colors();
  
      if (fc_font_pattern) {
-@@ -1292,6 +1676,8 @@ main(int argc, char **argv)
+         for (i = 0; i < countof(schemes); i++)
+@@ -1292,6 +1755,9 @@ main(int argc, char **argv)
      sigaddset(&signal_mask, SIGUSR1);
      sigaddset(&signal_mask, SIGUSR2);
      sigaddset(&signal_mask, SIGRTMIN);
 +    sigaddset(&signal_mask, SIGRTMIN + 1);
 +    sigaddset(&signal_mask, SIGRTMIN + 2);
++    sigaddset(&signal_mask, SIGRTMIN + 3);
      sigaddset(&signal_mask, SIGPIPE);
      if (sigprocmask(SIG_BLOCK, &signal_mask, NULL) == -1) {
          die("Failed to disable handled signals: %d\n", errno);
-@@ -1306,8 +1692,21 @@ main(int argc, char **argv)
+@@ -1306,8 +1772,21 @@ main(int argc, char **argv)
          wl_display_flush(display);
          poll(fds, 2, -1);
  
@@ -4197,7 +4282,7 @@ index 221fecc..57902f3 100644
          if (fds[WAYLAND_FD].revents & POLLERR) {
              die("Exceptional condition on wayland socket.\n");
          }
-@@ -1326,6 +1725,10 @@ main(int argc, char **argv)
+@@ -1326,6 +1805,12 @@ main(int argc, char **argv)
                  show();
              else if (si.ssi_signo == SIGRTMIN)
                  toggle_visibility();
@@ -4205,6 +4290,8 @@ index 221fecc..57902f3 100644
 +                refresh_dictate_state();
 +            else if (si.ssi_signo == (uint32_t)(SIGRTMIN + 2))
 +                refresh_kbd_mode();
++            else if (si.ssi_signo == (uint32_t)(SIGRTMIN + 3))
++                refresh_kbd_colors();
              else if (si.ssi_signo == SIGPIPE)
                  pipewarn();
          }

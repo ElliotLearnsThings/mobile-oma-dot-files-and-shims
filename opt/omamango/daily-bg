@@ -1,0 +1,2114 @@
+#!/usr/bin/env python3
+"""
+daily-bg — Daily dark artistic/landscape wallpaper & color-scheme rotator for
+Mango WM (desktop) + omalauncher (mobile desktop), powered by Claude Code (Haiku).
+
+Features:
+  - 7-day rolling wallpaper buffer refilled in the background by Claude Haiku
+  - Unique artistic/landscape style every day across 7 bespoke dark color schemes
+  - Strict dark-mode enforcement (theme mode == "dark" + ImageMagick luminance check)
+  - Non-blocking operation: local apply is instant (<0.5s); Claude fetches detached
+  - Favorites in Omarchy themes (~/.config/omarchy/themes/fav-*) with auto-pause:
+    if a favorite theme is applied, automatic runs skip; when open, they continue
+  - Rolling 7-day history with restore and save-to-favorite support
+"""
+import argparse
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+import random
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+import urllib.error
+import urllib.parse
+import urllib.request
+
+_SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+import daily_theme
+
+HOME = os.path.expanduser("~")
+CONFIG_DIR = os.path.join(HOME, ".config", "daily-bg")
+DATA_DIR = os.path.join(HOME, ".local", "share", "daily-bg")
+CACHE_DIR = os.path.join(HOME, ".cache", "daily-bg")
+BUFFER_DIR = os.path.join(DATA_DIR, "buffer")
+HISTORY_DIR = os.path.join(DATA_DIR, "history")
+
+CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
+FAVORITES_FILE = os.path.join(CONFIG_DIR, "favorites.json")
+STATE_FILE = os.path.join(DATA_DIR, "state.json")
+BUFFER_FILE = os.path.join(BUFFER_DIR, "buffer.json")
+HISTORY_FILE = os.path.join(HISTORY_DIR, "history.json")
+LOG_FILE = os.path.join(CACHE_DIR, "daily-bg.log")
+
+RT_DIR = os.environ.get("XDG_RUNTIME_DIR", "/run/user/0")
+REFILL_LOCK = os.path.join(RT_DIR, "daily-bg-refill.lock")
+APPLY_LOCK = os.path.join(RT_DIR, "daily-bg-apply.lock")
+WATCH_LOCK = os.path.join(RT_DIR, "omamango-daily-bg.lock")
+
+OMA_STYLE_TOML = os.path.join(HOME, ".config", "omalauncher", "style", "style.toml")
+USER_THEMES_DIR = os.path.join(HOME, ".config", "omarchy", "themes")
+SYS_THEMES_DIR = os.path.join(HOME, ".local", "share", "omarchy", "themes")
+OMA_BACKGROUNDS_DIR = os.path.join(HOME, ".config", "omarchy", "backgrounds")
+
+MANGO_CACHE_DIR = os.path.join(HOME, ".cache", "omamango")
+MANGO_WP_OPT = os.path.join(MANGO_CACHE_DIR, "wallpaper-opt.jpg")
+MANGO_THEME_CONF = os.path.join(HOME, ".config", "mango", "theme.conf")
+WAYBAR_STYLE_CSS = os.path.join(HOME, ".config", "waybar-mango", "style.css")
+KITTY_THEME_CONF = os.path.join(HOME, ".config", "kitty", "theme.conf")
+CLAUDE_CWD = os.path.join(HOME, "claude")
+
+DEFAULT_SCHEMES = [
+    "abyssal-ink",
+    "ember-nocturne",
+    "moss-shadow",
+    "twilight-plum",
+    "monolith-slate",
+    "cyber-dusk",
+    "canyon-umbra",
+]
+
+# 14 distinct dark artistic / landscape styles — no repeats within the 7-day buffer or recent history
+STYLES = [
+    {
+        "id": "ukiyo-e-nocturne",
+        "name": "Ukiyo-e Nocturnal Woodblock",
+        "preferred_schemes": ["abyssal-ink", "ember-nocturne", "twilight-plum"],
+        "sources": ["cma", "wallhaven", "wikimedia"],
+        "wallhaven_color": "003366",
+        "fallback_wh": ["japanese night", "japan landscape"],
+        "fallback_art": "japanese woodblock night moon landscape",
+        "fallback_wiki": "Hiroshige night moon landscape",
+    },
+    {
+        "id": "nordic-fjord-twilight",
+        "name": "Nordic Fjord Twilight",
+        "preferred_schemes": ["abyssal-ink", "monolith-slate"],
+        "sources": ["wallhaven", "wikimedia"],
+        "wallhaven_color": "424153",
+        "fallback_wh": ["norway night", "fjord mountains"],
+        "fallback_art": "nordic fjord twilight mountain",
+        "fallback_wiki": "fjord twilight mountains dark",
+    },
+    {
+        "id": "impressionist-dusk-oil",
+        "name": "Impressionist Dusk Oil Painting",
+        "preferred_schemes": ["twilight-plum", "ember-nocturne", "canyon-umbra"],
+        "sources": ["cma", "wallhaven", "wikimedia"],
+        "wallhaven_color": "424153",
+        "fallback_wh": ["oil painting", "dark painting"],
+        "fallback_art": "moonlight landscape",
+        "fallback_wiki": "nocturne oil painting landscape night",
+    },
+    {
+        "id": "sumi-e-mist-peaks",
+        "name": "Sumi-e Misty Mountain Ink Wash",
+        "preferred_schemes": ["monolith-slate", "abyssal-ink"],
+        "sources": ["wallhaven", "cma", "wikimedia"],
+        "wallhaven_color": "000000",
+        "fallback_wh": ["misty mountains", "fog mountains"],
+        "fallback_art": "ink landscape mountain",
+        "fallback_wiki": "misty mountain monochrome ink landscape",
+    },
+    {
+        "id": "cyber-rain-noir",
+        "name": "Rain-Slicked Neon Nightscape",
+        "preferred_schemes": ["cyber-dusk", "twilight-plum"],
+        "sources": ["wallhaven"],
+        "wallhaven_color": "000000",
+        "fallback_wh": ["cyberpunk rain", "neon night"],
+        "fallback_art": "night city",
+        "fallback_wiki": "tokyo night rain neon street",
+    },
+    {
+        "id": "deep-forest-mist",
+        "name": "Deep Emerald Forest Nocturne",
+        "preferred_schemes": ["moss-shadow", "abyssal-ink"],
+        "sources": ["wallhaven", "wikimedia"],
+        "wallhaven_color": "000000",
+        "fallback_wh": ["dark forest", "fog forest"],
+        "fallback_art": "forest twilight",
+        "fallback_wiki": "dark misty pine forest",
+    },
+    {
+        "id": "desert-canyon-starlight",
+        "name": "Desert Canyon Starlight",
+        "preferred_schemes": ["canyon-umbra", "ember-nocturne"],
+        "sources": ["wallhaven", "wikimedia"],
+        "wallhaven_color": "333333",
+        "fallback_wh": ["desert night", "canyon sunset"],
+        "fallback_art": "desert twilight",
+        "fallback_wiki": "desert night milky way canyon",
+    },
+    {
+        "id": "stormy-dark-seascape",
+        "name": "Stormy Dark Seascape",
+        "preferred_schemes": ["abyssal-ink", "monolith-slate"],
+        "sources": ["wallhaven", "cma", "wikimedia"],
+        "wallhaven_color": "003366",
+        "fallback_wh": ["ocean storm", "dark sea"],
+        "fallback_art": "sea moonlight storm",
+        "fallback_wiki": "stormy sea dark clouds waves",
+    },
+    {
+        "id": "alpine-ember-alpenglow",
+        "name": "Alpine Silhouette & Ember Dusk",
+        "preferred_schemes": ["ember-nocturne", "canyon-umbra"],
+        "sources": ["wallhaven", "wikimedia"],
+        "wallhaven_color": "663300",
+        "fallback_wh": ["mountain dusk", "mountain night"],
+        "fallback_art": "mountain dusk",
+        "fallback_wiki": "mountain dusk silhouette alpenglow",
+    },
+    {
+        "id": "autumn-fog-woodland",
+        "name": "Autumnal Fog Dark Woodland",
+        "preferred_schemes": ["ember-nocturne", "canyon-umbra"],
+        "sources": ["wallhaven", "wikimedia"],
+        "wallhaven_color": "663300",
+        "fallback_wh": ["autumn forest", "dark autumn"],
+        "fallback_art": "autumn twilight forest",
+        "fallback_wiki": "autumn misty forest dark",
+    },
+    {
+        "id": "celestial-aurora-peaks",
+        "name": "Celestial Aurora Over Dark Peaks",
+        "preferred_schemes": ["cyber-dusk", "moss-shadow", "abyssal-ink"],
+        "sources": ["wallhaven", "wikimedia"],
+        "wallhaven_color": "000000",
+        "fallback_wh": ["aurora mountains", "northern lights"],
+        "fallback_art": "night sky landscape",
+        "fallback_wiki": "aurora borealis dark mountains night",
+    },
+    {
+        "id": "brutalist-night-geometry",
+        "name": "Dark Architectural Minimalism",
+        "preferred_schemes": ["monolith-slate", "cyber-dusk"],
+        "sources": ["wallhaven"],
+        "wallhaven_color": "000000",
+        "fallback_wh": ["dark architecture", "minimalist dark"],
+        "fallback_art": "architecture night",
+        "fallback_wiki": "dark concrete architecture night",
+    },
+    {
+        "id": "romantic-moonlit-ruins",
+        "name": "Romantic Moonlit Landscape Painting",
+        "preferred_schemes": ["twilight-plum", "abyssal-ink", "monolith-slate"],
+        "sources": ["cma", "wallhaven", "wikimedia"],
+        "wallhaven_color": "424153",
+        "fallback_wh": ["dark castle", "gothic landscape"],
+        "fallback_art": "moonlight ruins landscape",
+        "fallback_wiki": "Caspar David Friedrich moon night",
+    },
+    {
+        "id": "volcanic-basalt-dusk",
+        "name": "Volcanic Basalt & Black Sand Dusk",
+        "preferred_schemes": ["monolith-slate", "ember-nocturne"],
+        "sources": ["wallhaven", "wikimedia"],
+        "wallhaven_color": "333333",
+        "fallback_wh": ["iceland dark", "volcanic landscape"],
+        "fallback_art": "volcanic night landscape",
+        "fallback_wiki": "Iceland black sand beach dark",
+    },
+]
+
+DEFAULT_CONFIG = {
+    "buffer_size": 7,
+    "history_days": 7,
+    "max_luma": 0.44,
+    "max_bright_frac": 0.18,
+    "min_width": 1280,
+    "min_height": 720,
+    "min_aspect": 1.15,
+    "claude_model": "haiku",
+    "schemes": DEFAULT_SCHEMES,
+    "check_interval_s": 1800,
+    "sync_desktop_colors": True,
+    "sync_omalauncher": True,
+    "sync_mango": True,
+}
+
+USER_AGENT = "omalauncher-daily-bg/1.0 (https://github.com/SimonSchubert/omalauncher)"
+
+
+def ensure_dirs():
+    for d in (CONFIG_DIR, DATA_DIR, CACHE_DIR, BUFFER_DIR, HISTORY_DIR, MANGO_CACHE_DIR):
+        os.makedirs(d, exist_ok=True)
+
+
+def log(msg):
+    ensure_dirs()
+    ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    line = f"[{ts}] {msg}\n"
+    try:
+        if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) > 200_000:
+            with open(LOG_FILE, "rb") as f:
+                f.seek(-60_000, os.SEEK_END)
+                tail = f.read()
+            with open(LOG_FILE, "wb") as f:
+                f.write(tail)
+        with open(LOG_FILE, "a") as f:
+            f.write(line)
+    except OSError:
+        pass
+
+
+def load_json(path, default):
+    try:
+        with open(path, "r") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def save_json_atomic(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, indent=2)
+            f.write("\n")
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def load_config():
+    ensure_dirs()
+    cfg = dict(DEFAULT_CONFIG)
+    if os.path.exists(CONFIG_FILE):
+        user_cfg = load_json(CONFIG_FILE, {})
+        if isinstance(user_cfg, dict):
+            cfg.update(user_cfg)
+    else:
+        save_json_atomic(CONFIG_FILE, cfg)
+    return cfg
+
+
+def load_favorites_list():
+    data = load_json(FAVORITES_FILE, {"themes": []})
+    themes = data.get("themes", []) if isinstance(data, dict) else []
+    return [str(t) for t in themes]
+
+
+def save_favorites_list(themes):
+    save_json_atomic(FAVORITES_FILE, {"themes": sorted(set(themes))})
+
+
+def load_state():
+    return load_json(STATE_FILE, {
+        "active": None,
+        "last_applied_date": None,
+        "seen_urls": [],
+    })
+
+
+def save_state(state):
+    save_json_atomic(STATE_FILE, state)
+
+
+def load_buffer():
+    buf = load_json(BUFFER_FILE, [])
+    if not isinstance(buf, list):
+        return []
+    valid = []
+    for item in buf:
+        img = os.path.join(BUFFER_DIR, item.get("image", ""))
+        if item.get("image") and os.path.isfile(img):
+            valid.append(item)
+    return valid
+
+
+def save_buffer(buf):
+    save_json_atomic(BUFFER_FILE, buf)
+
+
+def load_history():
+    hist = load_json(HISTORY_FILE, [])
+    return hist if isinstance(hist, list) else []
+
+
+def save_history(hist):
+    save_json_atomic(HISTORY_FILE, hist)
+
+
+def today_str():
+    return datetime.date.today().isoformat()
+
+
+# ---------------------------------------------------------------------------
+# Theme discovery, dark-mode validation, and favorite detection
+# ---------------------------------------------------------------------------
+
+def find_theme_dir(theme_name):
+    if not theme_name:
+        return None
+    for base in (USER_THEMES_DIR, SYS_THEMES_DIR):
+        p = os.path.join(base, theme_name)
+        if os.path.isdir(p) and os.path.isfile(os.path.join(p, "colors.toml")):
+            return p
+    return None
+
+
+def hex_to_rgb(h):
+    h = h.strip().lstrip("#")
+    if len(h) == 6:
+        return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    return 24, 24, 28
+
+
+def hex_luma(h):
+    r, g, b = hex_to_rgb(h)
+    return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0
+
+
+def load_theme_colors(theme_name, allow_light=False):
+    tdir = find_theme_dir(theme_name)
+    if not tdir:
+        return None
+    try:
+        with open(os.path.join(tdir, "colors.toml"), "rb") as f:
+            c = tomllib.load(f)
+    except Exception:
+        return None
+    mode = str(c.get("mode", "")).lower()
+    bg = str(c.get("background", "#181818"))
+    if not allow_light:
+        if mode == "light" or hex_luma(bg) > 0.30:
+            return None
+    return c
+
+
+def read_current_omalauncher_theme():
+    try:
+        with open(OMA_STYLE_TOML, "rb") as f:
+            data = tomllib.load(f)
+        return str(data.get("theme", "") or ""), str(data.get("background", "") or "")
+    except Exception:
+        return "", ""
+
+
+def is_theme_favorite(theme_name):
+    if not theme_name:
+        return False
+    if theme_name == "favorites" or theme_name.startswith("fav-"):
+        return True
+    tdir = find_theme_dir(theme_name)
+    if tdir and os.path.exists(os.path.join(tdir, ".daily-bg-favorite")):
+        return True
+    if theme_name in load_favorites_list():
+        return True
+    return False
+
+
+def check_favorite_guard():
+    theme, bg = read_current_omalauncher_theme()
+    if is_theme_favorite(theme):
+        return True, theme, bg
+    return False, theme, bg
+
+
+# ---------------------------------------------------------------------------
+# Image verification & dark-mode luminance guard
+# ---------------------------------------------------------------------------
+
+def analyze_image(path):
+    """Return (width, height, mean_luma, bright_frac) via ImageMagick or None on failure."""
+    try:
+        r = subprocess.run(
+            [
+                "magick", path,
+                "-format", "%w %h %[fx:mean]",
+                "-colorspace", "Gray",
+                "info:",
+            ],
+            capture_output=True, text=True, timeout=15,
+        )
+        if r.returncode != 0:
+            return None
+        parts = r.stdout.strip().split()
+        if len(parts) < 3:
+            return None
+        w, h, mean_luma = int(parts[0]), int(parts[1]), float(parts[2])
+
+        r2 = subprocess.run(
+            [
+                "magick", path,
+                "-colorspace", "Gray",
+                "-threshold", "82%",
+                "-format", "%[fx:mean]",
+                "info:",
+            ],
+            capture_output=True, text=True, timeout=15,
+        )
+        bright_frac = float(r2.stdout.strip()) if r2.returncode == 0 and r2.stdout.strip() else 0.0
+        return w, h, mean_luma, bright_frac
+    except Exception as e:
+        log(f"analyze_image error for {path}: {e}")
+        return None
+
+
+def make_optimized_mango_jpg(src_path, dst_path):
+    """Create a 2448px-capped baseline JPEG optimized for Mango swaybg at 120Hz."""
+    tmp = dst_path + ".tmp.jpg"
+    r = subprocess.run(
+        [
+            "magick", src_path,
+            "-auto-orient",
+            "-resize", "2448x2448>",
+            "-strip",
+            "-sampling-factor", "4:2:0",
+            "-quality", "88",
+            tmp,
+        ],
+        capture_output=True, text=True, timeout=25,
+    )
+    if r.returncode != 0 or not os.path.isfile(tmp):
+        raise RuntimeError(f"magick resize failed: {r.stderr.strip()}")
+    os.replace(tmp, dst_path)
+
+
+def make_favorite_preview(img_path, colors, dst_png):
+    """Create a 640x400 preview combining the wallpaper with the theme palette strip."""
+    tmp = dst_png + ".tmp.png"
+    swatches = [
+        colors.get("darker_background", "#101010"),
+        colors.get("background", "#181818"),
+        colors.get("accent", "#d8a657"),
+        colors.get("red", "#ea6962"),
+        colors.get("yellow", "#d8a657"),
+        colors.get("green", "#a9b665"),
+        colors.get("cyan", "#7daea3"),
+        colors.get("blue", "#7e9cd8"),
+        colors.get("magenta", "#c88db8"),
+        colors.get("foreground", "#d4be98"),
+    ]
+    bar_tmp = dst_png + ".bar.png"
+    try:
+        cmd = ["magick"]
+        for col in swatches:
+            cmd += ["-size", "64x44", f"xc:{col}"]
+        cmd += ["+append", bar_tmp]
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+        subprocess.run(
+            [
+                "magick", img_path,
+                "-auto-orient",
+                "-resize", "640x356^",
+                "-gravity", "center",
+                "-extent", "640x356",
+                bar_tmp,
+                "-append",
+                tmp,
+            ],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20,
+        )
+        os.replace(tmp, dst_png)
+    except Exception:
+        try:
+            subprocess.run(
+                ["magick", img_path, "-resize", "640x400^", "-gravity", "center", "-extent", "640x400", tmp],
+                check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15,
+            )
+            if os.path.exists(tmp):
+                os.replace(tmp, dst_png)
+        except Exception:
+            pass
+    finally:
+        for p in (bar_tmp, tmp):
+            if os.path.exists(p):
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+
+
+# ---------------------------------------------------------------------------
+# Claude Code (Haiku) curator + live multi-source candidate fetcher
+# ---------------------------------------------------------------------------
+
+def http_get_json(url, timeout=12):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+
+def http_download(url, dst_path, timeout=25):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        ctype = resp.headers.get("Content-Type", "")
+        if "text/html" in ctype.lower():
+            raise RuntimeError(f"unexpected html response for {url}")
+        with open(dst_path, "wb") as f:
+            total = 0
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > 35_000_000:
+                    raise RuntimeError("image exceeds 35MB limit")
+                f.write(chunk)
+    return os.path.getsize(dst_path)
+
+
+def extract_json_object(text):
+    text = text.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    try:
+        return json.loads(text)
+    except Exception:
+        pass
+    m = re.search(r"\{.*\}", text, re.S)
+    if m:
+        try:
+            return json.loads(m.group(0))
+        except Exception:
+            pass
+    return None
+
+
+def call_claude_haiku(prompt, model="haiku", timeout=45):
+    """Invoke Claude Code CLI in non-interactive print mode without session persistence."""
+    claude_bin = shutil.which("claude")
+    if not claude_bin:
+        log("claude CLI not found on PATH")
+        return None
+    cwd = CLAUDE_CWD if os.path.isdir(CLAUDE_CWD) else HOME
+    cmd = [
+        claude_bin,
+        "-p",
+        "--model", model,
+        "--no-session-persistence",
+        "--tools", "",
+        "--",
+        prompt,
+    ]
+    env = os.environ.copy()
+    env.pop("CLAUDECODE", None)
+    try:
+        r = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout)
+        if r.returncode != 0:
+            log(f"claude haiku failed rc={r.returncode}: {r.stderr.strip()[:240]}")
+            return None
+        return extract_json_object(r.stdout)
+    except Exception as e:
+        log(f"claude haiku error: {e}")
+        return None
+
+
+def fetch_wallhaven_candidates(query, color_hex=None, seen=None, limit=8):
+    seen = seen or set()
+    # Keep Wallhaven queries crisp (max 2-3 keywords; Wallhaven ANDs all terms)
+    terms = [w for w in re.findall(r"[A-Za-z0-9-]+", query) if len(w) > 1][:2]
+    q = " ".join(terms) if terms else "dark landscape"
+
+    def _run(use_color):
+        params = {
+            "q": q,
+            "categories": "100",
+            "purity": "100",
+            "atleast": "1920x1080",
+            "ratios": "landscape",
+            "sorting": random.choice(["favorites", "toplist", "views"]),
+            "topRange": "1y",
+            "page": "1",
+        }
+        if use_color and color_hex and re.fullmatch(r"[0-9a-fA-F]{6}", color_hex):
+            params["colors"] = color_hex.lower()
+        url = "https://wallhaven.cc/api/v1/search?" + urllib.parse.urlencode(params)
+        time.sleep(0.6)
+        return http_get_json(url, timeout=12).get("data", [])
+
+    try:
+        items = _run(use_color=bool(color_hex))
+        if len(items) < 4 and color_hex:
+            items = _run(use_color=False)
+    except Exception as e:
+        log(f"wallhaven fetch failed ({q}): {e}")
+        return []
+
+    random.shuffle(items)
+    out = []
+    for item in items:
+        img_url = item.get("path")
+        if not img_url or img_url in seen:
+            continue
+        w = int(item.get("dimension_x") or 0)
+        h = int(item.get("dimension_y") or 0)
+        if w < 1280 or h < 720 or w <= h:
+            continue
+        colors = item.get("colors") or []
+        if colors:
+            avg_c = sum(hex_luma(c) for c in colors) / len(colors)
+            if avg_c > 0.54:
+                continue
+        out.append({
+            "cid": f"wh-{item.get('id')}",
+            "source": "wallhaven",
+            "title": f"Wallhaven {item.get('id')} ({q})",
+            "artist": "",
+            "url": img_url,
+            "page_url": item.get("url", ""),
+            "width": w,
+            "height": h,
+            "colors": colors[:5],
+            "favorites": int(item.get("favorites") or 0),
+        })
+        if len(out) >= limit:
+            break
+    return out
+
+
+def fetch_cma_candidates(query, seen=None, limit=6):
+    """Fetch CC0 public-domain paintings/prints from the Cleveland Museum of Art Open Access API."""
+    seen = seen or set()
+    params = {
+        "q": query,
+        "has_image": "1",
+        "cc0": "1",
+        "limit": "15",
+    }
+    url = "https://openaccess-api.clevelandart.org/api/artworks/?" + urllib.parse.urlencode(params)
+    try:
+        data = http_get_json(url, timeout=12)
+    except Exception as e:
+        log(f"cma fetch failed ({query}): {e}")
+        return []
+    out = []
+    for item in data.get("data", []):
+        imgs = item.get("images") or {}
+        # Prefer high-res print JPEG, fallback to web JPEG
+        img_info = imgs.get("print") or imgs.get("web") or {}
+        img_url = img_info.get("url")
+        if not img_url or img_url in seen:
+            continue
+        w = int(img_info.get("width") or 0)
+        h = int(img_info.get("height") or 0)
+        if w and h and (w < 1200 or h < 700 or (w / max(h, 1)) < 1.15):
+            continue
+        creators = item.get("creators") or []
+        artist = creators[0].get("description", "") if creators and isinstance(creators[0], dict) else "Cleveland Museum of Art"
+        out.append({
+            "cid": f"cma-{item.get('id')}",
+            "source": "cma",
+            "title": str(item.get("title") or "Untitled")[:90],
+            "artist": str(artist)[:60],
+            "url": img_url,
+            "page_url": item.get("url", ""),
+            "width": w or 2400,
+            "height": h or 1600,
+            "colors": [],
+            "favorites": 0,
+        })
+        if len(out) >= limit:
+            break
+    return out
+
+
+def fetch_wikimedia_candidates(query, seen=None, limit=5):
+    seen = seen or set()
+    params = {
+        "action": "query",
+        "generator": "search",
+        "gsrnamespace": "6",
+        "gsrsearch": f"{query} filetype:bitmap",
+        "gsrlimit": "12",
+        "prop": "imageinfo",
+        "iiprop": "url|size|mime",
+        "iiurlwidth": "2448",
+        "format": "json",
+    }
+    url = "https://commons.wikimedia.org/w/api.php?" + urllib.parse.urlencode(params)
+    try:
+        data = http_get_json(url, timeout=12)
+    except Exception as e:
+        log(f"wikimedia fetch failed ({query}): {e}")
+        return []
+    pages = (data.get("query") or {}).get("pages") or {}
+    out = []
+    for pid, p in pages.items():
+        infos = p.get("imageinfo") or []
+        if not infos:
+            continue
+        info = infos[0]
+        mime = str(info.get("mime") or "")
+        if mime not in ("image/jpeg", "image/png", "image/webp"):
+            continue
+        w = int(info.get("width") or 0)
+        h = int(info.get("height") or 0)
+        if w < 1400 or h < 800 or (w / max(h, 1)) < 1.2:
+            continue
+        img_url = info.get("thumburl") or info.get("url")
+        if not img_url or img_url in seen:
+            continue
+        title = str(p.get("title") or "").replace("File:", "")
+        out.append({
+            "cid": f"wiki-{pid}",
+            "source": "wikimedia",
+            "title": title[:90],
+            "artist": "Wikimedia Commons",
+            "url": img_url,
+            "page_url": info.get("descriptionurl", ""),
+            "width": w,
+            "height": h,
+            "colors": [],
+            "favorites": 0,
+        })
+        if len(out) >= limit:
+            break
+    return out
+
+
+def pick_next_style_and_scheme(cfg, buf, hist, active):
+    schemes = [s for s in cfg.get("schemes", DEFAULT_SCHEMES) if load_theme_colors(s)]
+    if not schemes:
+        schemes = [s for s in DEFAULT_SCHEMES if load_theme_colors(s)]
+    if not schemes:
+        schemes = ["kanagawa"]
+
+    buf_styles = {x.get("style_id") for x in buf}
+    recent_styles = {x.get("style_id") for x in hist[:4]}
+    if active:
+        recent_styles.add(active.get("style_id"))
+
+    # Pick a style not already in the 7-day buffer and ideally not in recent history
+    avail = [st for st in STYLES if st["id"] not in buf_styles and st["id"] not in recent_styles]
+    if not avail:
+        avail = [st for st in STYLES if st["id"] not in buf_styles]
+    if not avail:
+        avail = list(STYLES)
+    style = random.choice(avail)
+
+    # Rotate schemes cleanly so consecutive buffered items get unique dark palettes
+    used_schemes = [x.get("scheme") for x in buf]
+    if active and active.get("scheme"):
+        used_schemes.append(active.get("scheme"))
+    unused = [s for s in schemes if s not in used_schemes]
+    pref_unused = [s for s in style.get("preferred_schemes", []) if s in unused]
+    if pref_unused:
+        scheme = random.choice(pref_unused)
+    elif unused:
+        scheme = unused[0]
+    else:
+        # Pick least-used scheme, preferring style match
+        counts = {s: used_schemes.count(s) for s in schemes}
+        min_c = min(counts.values())
+        least = [s for s in schemes if counts[s] == min_c]
+        pref = [s for s in style.get("preferred_schemes", []) if s in least]
+        scheme = random.choice(pref or least)
+
+    return style, scheme
+
+
+def fetch_one_slot_with_claude(cfg, buf, hist, state):
+    """Use Claude Haiku to direct & curate 1 unique dark artistic/landscape wallpaper."""
+    style, scheme = pick_next_style_and_scheme(cfg, buf, hist, state.get("active"))
+    colors = load_theme_colors(scheme) or {}
+    model = cfg.get("claude_model", "haiku")
+
+    seen = set(state.get("seen_urls", []))
+    for item in buf + hist:
+        if item.get("source_url"):
+            seen.add(item["source_url"])
+    if state.get("active") and state["active"].get("source_url"):
+        seen.add(state["active"]["source_url"])
+
+    existing_titles = [x.get("title", "") for x in (buf + hist[:5]) if x.get("title")]
+
+    # Step 1: Claude Haiku designs fresh, dark-mode-safe search queries for today's unique style
+    dir_prompt = f"""You are a minimalist dark-mode art director curating a unique daily desktop/mobile wallpaper.
+Target artistic style: {style['name']} ({style['id']})
+Target dark color scheme: {scheme} (bg={colors.get('background','#151515')}, accent={colors.get('accent','#88aacc')}, secondary={colors.get('blue','#7799bb')})
+Already used titles to avoid repeating: {existing_titles[-8:]}
+
+STRICT RULES:
+- Dark, moody, nocturnal, twilight, dusk, deep-shadow, or overcast atmospheres ONLY.
+- NEVER light mode, bright snowfields, white backgrounds, midday sun, or pastel skies.
+- Landscape / scenic / fine-art / architectural / atmospheric compositions ONLY (no portraits, no anime, no text/logos).
+
+Return ONLY a compact JSON object (no markdown, no explanation):
+{{
+  "wallhaven_queries": ["2-word dark query 1", "2-word dark query 2"],
+  "art_query": "short museum painting search query for dark/nocturne landscape",
+  "wikimedia_query": "short dark landscape search query"
+}}"""
+
+    plan = call_claude_haiku(dir_prompt, model=model)
+    wh_queries = []
+    art_q = style["fallback_art"]
+    wiki_q = style["fallback_wiki"]
+    if isinstance(plan, dict):
+        if isinstance(plan.get("wallhaven_queries"), list):
+            wh_queries = [str(q).strip() for q in plan["wallhaven_queries"] if str(q).strip()][:2]
+        if plan.get("art_query"):
+            art_q = str(plan["art_query"]).strip()
+        if plan.get("wikimedia_query"):
+            wiki_q = str(plan["wikimedia_query"]).strip()
+    wh_queries.extend(style["fallback_wh"])
+
+    # Step 2: Gather live landscape candidates from public APIs
+    candidates = []
+    seen_cids = set()
+
+    def add_cands(items):
+        for it in items:
+            if it["cid"] not in seen_cids:
+                seen_cids.add(it["cid"])
+                candidates.append(it)
+
+    if "cma" in style["sources"]:
+        add_cands(fetch_cma_candidates(art_q, seen=seen, limit=5))
+    for i, q in enumerate(wh_queries[:3]):
+        col = style.get("wallhaven_color") if i == 0 else None
+        add_cands(fetch_wallhaven_candidates(q, color_hex=col, seen=seen, limit=6))
+        if len(candidates) >= 12:
+            break
+    if len(candidates) < 8 and "wikimedia" in style["sources"]:
+        add_cands(fetch_wikimedia_candidates(wiki_q, seen=seen, limit=5))
+    if len(candidates) < 6:
+        add_cands(fetch_wallhaven_candidates("dark landscape", color_hex="000000", seen=seen, limit=8))
+
+    if not candidates:
+        log(f"no candidates found for style={style['id']}")
+        return None
+
+    # Step 3: Claude Haiku ranks the best dark artistic/landscape matches & names them
+    compact = [
+        {
+            "cid": c["cid"],
+            "source": c["source"],
+            "title": c["title"],
+            "artist": c["artist"],
+            "res": f"{c['width']}x{c['height']}",
+            "colors": c["colors"],
+            "favs": c["favorites"],
+        }
+        for c in candidates[:14]
+    ]
+    pick_prompt = f"""You are curating ONE daily wallpaper for a dark-mode desktop & mobile experience.
+Style goal: {style['name']}
+Dark color scheme: {scheme} (bg={colors.get('background','#151515')}, accent={colors.get('accent','#88aacc')})
+Candidates:
+{json.dumps(compact)}
+
+Pick the top 4 BEST candidates in priority order that:
+1. Are genuinely dark/moody/atmospheric (avoid light backgrounds or bright daylight).
+2. Best fit "{style['name']}" as a landscape or fine-art wallpaper.
+3. Harmonize with the {scheme} dark palette.
+
+Return ONLY valid JSON (no markdown):
+{{
+  "picks": [
+    {{"cid": "...", "title": "2-4 word poetic title", "note": "short 5-8 word artistic vibe"}}
+  ]
+}}"""
+
+    ranked_ids = []
+    titles_by_cid = {}
+    notes_by_cid = {}
+    pick_res = call_claude_haiku(pick_prompt, model=model)
+    if isinstance(pick_res, dict) and isinstance(pick_res.get("picks"), list):
+        for p in pick_res["picks"]:
+            cid = str(p.get("cid", ""))
+            if cid:
+                ranked_ids.append(cid)
+                titles_by_cid[cid] = str(p.get("title") or "").strip()[:50]
+                notes_by_cid[cid] = str(p.get("note") or "").strip()[:90]
+
+    cand_map = {c["cid"]: c for c in candidates}
+    ordered = [cand_map[cid] for cid in ranked_ids if cid in cand_map]
+    for c in candidates:
+        if c["cid"] not in ranked_ids:
+            ordered.append(c)
+
+    # Step 4: Download & strictly verify landscape + dark-mode luminance
+    max_luma = float(cfg.get("max_luma", 0.44))
+    max_bright = float(cfg.get("max_bright_frac", 0.18))
+    min_w = int(cfg.get("min_width", 1280))
+    min_h = int(cfg.get("min_height", 720))
+    min_aspect = float(cfg.get("min_aspect", 1.15))
+
+    for cand in ordered[:8]:
+        url = cand["url"]
+        uid = datetime.datetime.now().strftime("%Y%m%d%H%M%S") + "-" + hashlib.sha1(url.encode()).hexdigest()[:6]
+        ext = ".png" if url.lower().endswith(".png") else ".jpg"
+        raw_tmp = os.path.join(BUFFER_DIR, f".dl-{uid}{ext}")
+        try:
+            http_download(url, raw_tmp)
+            stats = analyze_image(raw_tmp)
+            if not stats:
+                log(f"skip {cand['cid']}: unreadable image")
+                continue
+            w, h, mean_luma, bright_frac = stats
+            aspect = w / max(h, 1)
+            if w < min_w or h < min_h or aspect < min_aspect:
+                log(f"skip {cand['cid']}: dims {w}x{h} (aspect {aspect:.2f}) not landscape/hi-res")
+                continue
+            if mean_luma > max_luma or bright_frac > max_bright:
+                log(f"skip {cand['cid']}: too bright for dark mode (luma={mean_luma:.3f}, bright={bright_frac:.3f})")
+                continue
+
+            # Convert/store clean JPEG + Mango-optimized JPEG
+            img_name = f"{uid}.jpg"
+            opt_name = f"{uid}.opt.jpg"
+            img_dst = os.path.join(BUFFER_DIR, img_name)
+            opt_dst = os.path.join(BUFFER_DIR, opt_name)
+            if ext == ".jpg":
+                os.replace(raw_tmp, img_dst)
+            else:
+                subprocess.run(
+                    ["magick", raw_tmp, "-auto-orient", "-strip", "-quality", "92", img_dst],
+                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=25,
+                )
+                os.unlink(raw_tmp)
+            make_optimized_mango_jpg(img_dst, opt_dst)
+
+            title = titles_by_cid.get(cand["cid"]) or style["name"]
+            note = notes_by_cid.get(cand["cid"]) or style["name"]
+
+            # Step 5: Match wallpaper's real extracted colors to a base dark scheme,
+            # or let Claude Haiku synthesize a bespoke dark custom theme if no base fits!
+            chosen_scheme, is_custom = match_or_create_theme_with_claude(
+                cfg, img_dst, title, style["name"], scheme, model=model
+            )
+
+            entry = {
+                "id": uid,
+                "title": title,
+                "note": note,
+                "style_id": style["id"],
+                "style_name": style["name"],
+                "scheme": chosen_scheme,
+                "custom_theme": is_custom,
+                "source": cand["source"],
+                "source_url": url,
+                "page_url": cand.get("page_url", ""),
+                "artist": cand.get("artist", ""),
+                "image": img_name,
+                "opt_image": opt_name,
+                "width": w,
+                "height": h,
+                "mean_luma": round(mean_luma, 3),
+                "bright_frac": round(bright_frac, 3),
+                "fetched_at": datetime.datetime.now().isoformat(timespec="seconds"),
+            }
+            tag = "custom-theme" if is_custom else "base-theme"
+            log(f"buffered {uid}: '{title}' [{style['id']}] scheme={chosen_scheme} ({tag}) luma={mean_luma:.3f} src={cand['source']}")
+            return entry
+        except Exception as e:
+            log(f"candidate {cand['cid']} failed: {e}")
+        finally:
+            if os.path.exists(raw_tmp):
+                try:
+                    os.unlink(raw_tmp)
+                except OSError:
+                    pass
+
+    log(f"exhausted candidates for style={style['id']} without dark match")
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Synchronized apply: Omalauncher + Mango swaybg + Mango borders + Waybar + Kitty
+# ---------------------------------------------------------------------------
+
+def update_omalauncher_style(scheme_name, bg_src_path, bg_filename):
+    """Place wallpaper in omarchy backgrounds/<scheme>/ and update style.toml atomically."""
+    bg_dir = os.path.join(OMA_BACKGROUNDS_DIR, scheme_name)
+    os.makedirs(bg_dir, exist_ok=True)
+    dst_bg = os.path.join(bg_dir, bg_filename)
+    tmp_bg = dst_bg + ".tmp"
+    shutil.copy2(bg_src_path, tmp_bg)
+    os.replace(tmp_bg, dst_bg)
+
+    # Clean older daily-* backgrounds across scheme folders except the active one
+    try:
+        for root_dir, _dirs, files in os.walk(OMA_BACKGROUNDS_DIR):
+            for fn in files:
+                if fn.startswith("daily-") and os.path.join(root_dir, fn) != dst_bg:
+                    try:
+                        os.unlink(os.path.join(root_dir, fn))
+                    except OSError:
+                        pass
+    except Exception:
+        pass
+
+    if not os.path.isfile(OMA_STYLE_TOML):
+        return
+    with open(OMA_STYLE_TOML, "r") as f:
+        lines = f.readlines()
+
+    found_theme = False
+    found_bg = False
+    out = []
+    in_section = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and not stripped.startswith("[["):
+            if not in_section:
+                if not found_theme:
+                    out.append(f'theme = "{scheme_name}"\n')
+                    found_theme = True
+                if not found_bg:
+                    out.append(f'background = "{bg_filename}"\n')
+                    found_bg = True
+            in_section = True
+            out.append(line)
+            continue
+        if not in_section and re.match(r"^theme\s*=", stripped):
+            out.append(f'theme = "{scheme_name}"\n')
+            found_theme = True
+        elif not in_section and re.match(r"^background\s*=", stripped):
+            out.append(f'background = "{bg_filename}"\n')
+            found_bg = True
+        else:
+            out.append(line)
+
+    if not found_theme:
+        out.insert(0, f'theme = "{scheme_name}"\n')
+    if not found_bg:
+        out.insert(1, f'background = "{bg_filename}"\n')
+
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(OMA_STYLE_TOML), prefix=".style-", suffix=".toml")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.writelines(out)
+        os.replace(tmp, OMA_STYLE_TOML)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def find_live_mango():
+    """Return (mango_pid, mango_wayland_display, mango_sock) or (None, None, None)."""
+    pid_file = os.path.join(MANGO_CACHE_DIR, "pid")
+    mpid = None
+    try:
+        cand = int(open(pid_file).read().strip())
+        if open(f"/proc/{cand}/comm").read().strip() == "mango":
+            mpid = cand
+    except Exception:
+        pass
+    if mpid is None:
+        # Fallback: scan /proc
+        for entry in os.listdir("/proc"):
+            if entry.isdigit():
+                try:
+                    if open(f"/proc/{entry}/comm").read().strip() == "mango":
+                        mpid = int(entry)
+                        break
+                except Exception:
+                    pass
+    if mpid is None:
+        return None, None, None
+
+    sock = os.path.join(RT_DIR, f"mango-{mpid}.sock")
+    if not os.path.exists(sock):
+        sock = None
+
+    # Find Mango's inner Wayland display (omazen-<pid>-0)
+    wdisp = f"omazen-{mpid}-0"
+    if not os.path.exists(os.path.join(RT_DIR, wdisp)):
+        # Inspect any child process with OMAMANGO_SESSION=mpid
+        wdisp = None
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                env_raw = open(f"/proc/{entry}/environ", "rb").read().decode("utf-8", errors="ignore")
+                kv = dict(x.split("=", 1) for x in env_raw.split("\0") if "=" in x)
+                if kv.get("OMAMANGO_SESSION") == str(mpid) and kv.get("WAYLAND_DISPLAY", "").startswith("omazen-"):
+                    wdisp = kv["WAYLAND_DISPLAY"]
+                    break
+            except Exception:
+                continue
+    return mpid, wdisp, sock
+
+
+def swap_mango_wallpaper(opt_src_path):
+    """Update ~/.cache/omamango/wallpaper-opt.jpg and swap swaybg flicker-free if Mango is running."""
+    os.makedirs(MANGO_CACHE_DIR, exist_ok=True)
+    tmp = MANGO_WP_OPT + ".tmp"
+    shutil.copy2(opt_src_path, tmp)
+    os.replace(tmp, MANGO_WP_OPT)
+
+    mpid, wdisp, _sock = find_live_mango()
+    if not mpid or not wdisp:
+        log("mango not running; updated wallpaper-opt.jpg for next start")
+        return
+
+    # Record existing swaybg PIDs belonging to this Mango session
+    old_swaybgs = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            if open(f"/proc/{entry}/comm").read().strip() != "swaybg":
+                continue
+            env_raw = open(f"/proc/{entry}/environ", "rb").read().decode("utf-8", errors="ignore")
+            kv = dict(x.split("=", 1) for x in env_raw.split("\0") if "=" in x)
+            if kv.get("WAYLAND_DISPLAY") == wdisp or kv.get("OMAMANGO_SESSION") == str(mpid):
+                old_swaybgs.append(int(entry))
+        except Exception:
+            continue
+
+    swaybg_bin = shutil.which("swaybg")
+    if not swaybg_bin:
+        return
+    env = os.environ.copy()
+    env["WAYLAND_DISPLAY"] = wdisp
+    env["XDG_RUNTIME_DIR"] = RT_DIR
+    env["XDG_SESSION_TYPE"] = "wayland"
+    env["XDG_CURRENT_DESKTOP"] = "mango"
+    env["OMAMANGO_SESSION"] = str(mpid)
+
+    try:
+        subprocess.Popen(
+            [swaybg_bin, "-m", "fill", "-i", MANGO_WP_OPT],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        time.sleep(0.35)
+        for pid in old_swaybgs:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        log(f"swapped live Mango swaybg on {wdisp} (replaced {len(old_swaybgs)} old)")
+    except Exception as e:
+        log(f"swaybg swap failed: {e}")
+
+
+def match_or_create_theme_with_claude(cfg, img_path, title, style_name, default_scheme, model="haiku"):
+    """
+    Extract real dominant colors from the downloaded wallpaper and ask Claude Haiku:
+      - Pick the best fitting base dark scheme if one truly harmonizes, OR
+      - Design a bespoke dark custom theme (gen-<slug>) if no base scheme fits well.
+    """
+    palette = daily_theme.extract_image_palette(img_path, n=6)
+    base_schemes = []
+    for s in cfg.get("schemes", DEFAULT_SCHEMES):
+        c = load_theme_colors(s)
+        if c:
+            base_schemes.append({
+                "name": s,
+                "bg": c.get("background"),
+                "accent": c.get("accent"),
+                "fg": c.get("foreground"),
+                "blue": c.get("blue"),
+                "green": c.get("green"),
+                "magenta": c.get("magenta"),
+            })
+    if not palette:
+        return default_scheme, False
+
+    prompt = f"""You are a dark-mode UI theme designer.
+Wallpaper title: "{title}"
+Artistic style: "{style_name}"
+Extracted dominant image hex colors (darkest to lightest): {palette}
+Available base dark schemes:
+{json.dumps(base_schemes)}
+
+Task:
+1. If one of the base dark schemes genuinely harmonizes with the wallpaper's dominant colors, choose it.
+2. If NO base scheme fits this wallpaper's unique hue/mood well, design a bespoke DARK custom theme specifically for it.
+   STRICT DARK MODE ONLY: background MUST be very dark (luminance <= 0.12, like #0d1218), accent should echo the wallpaper's signature hue cleanly, and foreground MUST be soft bright neutral (luminance >= 0.78).
+
+Return ONLY valid JSON (no markdown):
+Option A (base scheme fits):
+{{"fit": "base", "scheme": "<one of the base scheme names>"}}
+Option B (bespoke dark theme):
+{{"fit": "custom", "name": "gen-short-slug", "desc": "4-8 word vibe", "background": "#......", "accent": "#......", "foreground": "#......", "secondary": "#......", "red": "#......", "green": "#......", "yellow": "#......", "blue": "#......", "magenta": "#......", "cyan": "#......"}}"""
+
+    res = call_claude_haiku(prompt, model=model, timeout=35)
+    if isinstance(res, dict):
+        if res.get("fit") == "base":
+            cand_s = str(res.get("scheme") or "")
+            if load_theme_colors(cand_s):
+                return cand_s, False
+        elif res.get("fit") == "custom":
+            raw_name = str(res.get("name") or f"gen-{slugify(title)}")
+            if not raw_name.startswith("gen-"):
+                raw_name = "gen-" + raw_name
+            tname, _tdir, _cols = daily_theme.create_theme(
+                raw_name,
+                seed=res,
+                img_path=img_path,
+                custom_marker=True,
+                desc=str(res.get("desc") or title),
+            )
+            log(f"claude created bespoke dark theme '{tname}' for '{title}' (palette={palette})")
+            return tname, True
+    return default_scheme, False
+
+
+def apply_desktop_color_scheme(scheme_name, colors):
+    """Apply dark color palette globally across ALL desktop UI elements."""
+    daily_theme.apply_global_ui(scheme_name, colors)
+
+
+# ---------------------------------------------------------------------------
+# History (strictly 7 days) & Rotation
+# ---------------------------------------------------------------------------
+
+def prune_history(cfg):
+    hist = load_history()
+    max_days = int(cfg.get("history_days", 7))
+    cutoff = (datetime.date.today() - datetime.timedelta(days=max_days)).isoformat()
+    kept = []
+    for item in hist:
+        ad = str(item.get("applied_date") or "")
+        if ad and ad < cutoff:
+            continue
+        img = os.path.join(HISTORY_DIR, item.get("image", ""))
+        if not item.get("image") or not os.path.isfile(img):
+            continue
+        kept.append(item)
+    kept = kept[:max_days]
+    save_history(kept)
+
+    # Remove orphaned files in HISTORY_DIR
+    keep_files = {"history.json"}
+    for item in kept:
+        if item.get("image"):
+            keep_files.add(item["image"])
+        if item.get("opt_image"):
+            keep_files.add(item["opt_image"])
+    for fn in os.listdir(HISTORY_DIR):
+        if fn not in keep_files:
+            try:
+                os.unlink(os.path.join(HISTORY_DIR, fn))
+            except OSError:
+                pass
+
+    # Also garbage-collect auto-generated custom themes no longer referenced anywhere
+    cur_theme, _ = read_current_omalauncher_theme()
+    keep_schemes = {cur_theme}
+    st = load_state()
+    if st.get("active") and st["active"].get("scheme"):
+        keep_schemes.add(st["active"]["scheme"])
+    for item in load_buffer() + kept:
+        if item.get("scheme"):
+            keep_schemes.add(item["scheme"])
+    daily_theme.prune_unused_custom_themes(keep_schemes)
+    return kept
+
+
+def archive_to_history(cfg, entry, src_dir):
+    if not entry or not entry.get("image"):
+        return
+    src_img = os.path.join(src_dir, entry["image"])
+    src_opt = os.path.join(src_dir, entry.get("opt_image", ""))
+    if not os.path.isfile(src_img):
+        return
+    hist = load_history()
+    # Avoid duplicate ID in history
+    hist = [h for h in hist if h.get("id") != entry.get("id")]
+    dst_img = os.path.join(HISTORY_DIR, entry["image"])
+    if os.path.abspath(src_img) != os.path.abspath(dst_img):
+        shutil.copy2(src_img, dst_img)
+    if entry.get("opt_image") and os.path.isfile(src_opt):
+        dst_opt = os.path.join(HISTORY_DIR, entry["opt_image"])
+        if os.path.abspath(src_opt) != os.path.abspath(dst_opt):
+            shutil.copy2(src_opt, dst_opt)
+    rec = dict(entry)
+    rec.setdefault("applied_date", today_str())
+    hist.insert(0, rec)
+    save_history(hist)
+    prune_history(cfg)
+
+
+def apply_entry(cfg, entry, img_dir, record_date=True):
+    """Apply a generation entry to both omalauncher and Mango desktop."""
+    scheme = entry.get("scheme") or "abyssal-ink"
+    colors = load_theme_colors(scheme)
+    if not colors:
+        # Strict dark-mode fallback
+        scheme = "abyssal-ink"
+        colors = load_theme_colors(scheme) or {}
+
+    img_path = os.path.join(img_dir, entry["image"])
+    opt_path = os.path.join(img_dir, entry.get("opt_image") or entry["image"])
+    if not os.path.isfile(img_path):
+        raise FileNotFoundError(f"image missing: {img_path}")
+    if not os.path.isfile(opt_path):
+        opt_path = os.path.join(img_dir, f"{entry['id']}.opt.jpg")
+        make_optimized_mango_jpg(img_path, opt_path)
+
+    if cfg.get("sync_omalauncher", True):
+        bg_name = f"daily-{entry['id']}.jpg"
+        update_omalauncher_style(scheme, img_path, bg_name)
+
+    if cfg.get("sync_mango", True):
+        swap_mango_wallpaper(opt_path)
+
+    if cfg.get("sync_desktop_colors", True) and colors:
+        apply_desktop_color_scheme(scheme, colors)
+
+    # Save active copy in HISTORY_DIR so it persists even after buffer item is popped
+    active_entry = dict(entry)
+    active_entry["scheme"] = scheme
+    active_entry["applied_date"] = today_str()
+    archive_to_history(cfg, active_entry, img_dir)
+
+    state = load_state()
+    state["active"] = active_entry
+    if record_date:
+        state["last_applied_date"] = today_str()
+    seen = list(state.get("seen_urls", []))
+    if entry.get("source_url") and entry["source_url"] not in seen:
+        seen.append(entry["source_url"])
+    state["seen_urls"] = seen[-140:]
+    save_state(state)
+
+    log(f"applied '{active_entry.get('title')}' [{active_entry.get('style_id')}] scheme={scheme}")
+    return active_entry
+
+
+def rotate_from_buffer(cfg, force=False):
+    """Pop next buffered entry and apply it. Returns applied entry or None."""
+    ensure_dirs()
+    with open(APPLY_LOCK, "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        state = load_state()
+        if not force and state.get("last_applied_date") == today_str():
+            return None
+        buf = load_buffer()
+        if not buf:
+            log("rotate requested but buffer is empty")
+            return None
+        entry = buf.pop(0)
+        applied = apply_entry(cfg, entry, BUFFER_DIR, record_date=True)
+        save_buffer(buf)
+        # Remove popped files from BUFFER_DIR (already archived to HISTORY_DIR)
+        for key in ("image", "opt_image"):
+            fn = entry.get(key)
+            if fn:
+                p = os.path.join(BUFFER_DIR, fn)
+                if os.path.isfile(p):
+                    try:
+                        os.unlink(p)
+                    except OSError:
+                        pass
+        return applied
+
+
+# ---------------------------------------------------------------------------
+# Background non-blocking refill worker
+# ---------------------------------------------------------------------------
+
+def spawn_background_refill(count=None, auto=False, apply_if_needed=False):
+    """Launch detached low-priority refill worker so caller returns immediately."""
+    script = os.path.abspath(__file__)
+    cmd = [sys.executable, script, "_refill_worker"]
+    if count is not None:
+        cmd += ["--count", str(count)]
+    if auto:
+        cmd += ["--auto"]
+    if apply_if_needed:
+        cmd += ["--apply-if-needed"]
+    if shutil.which("nice"):
+        cmd = ["nice", "-n", "15"] + cmd
+    subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def run_refill_worker(cfg, max_count=None, auto=False, apply_if_needed=False):
+    ensure_dirs()
+    lockf = open(REFILL_LOCK, "w")
+    try:
+        fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log("refill worker already running; skipping duplicate")
+        return 0
+
+    try:
+        lockf.write(f"{os.getpid()}\n")
+        lockf.flush()
+        target = int(cfg.get("buffer_size", 7))
+        added = 0
+        consecutive_failures = 0
+
+        while True:
+            if auto:
+                fav_on, fav_theme, _ = check_favorite_guard()
+                if fav_on:
+                    log(f"refill paused mid-run: favorite theme '{fav_theme}' applied")
+                    break
+            buf = load_buffer()
+            missing = target - len(buf)
+            if missing <= 0:
+                break
+            if max_count is not None and added >= max_count:
+                break
+
+            state = load_state()
+            hist = prune_history(cfg)
+            entry = fetch_one_slot_with_claude(cfg, buf, hist, state)
+            if entry:
+                buf = load_buffer()
+                buf.append(entry)
+                save_buffer(buf)
+                seen = list(state.get("seen_urls", []))
+                if entry.get("source_url") and entry["source_url"] not in seen:
+                    seen.append(entry["source_url"])
+                state["seen_urls"] = seen[-140:]
+                save_state(state)
+                added += 1
+                consecutive_failures = 0
+                # If today still had no daily wallpaper applied (e.g. cold boot with empty buffer), apply first one right away!
+                if apply_if_needed and state.get("last_applied_date") != today_str():
+                    fav_on, _, _ = check_favorite_guard()
+                    if not fav_on:
+                        rotate_from_buffer(cfg, force=False)
+                        apply_if_needed = False
+            else:
+                consecutive_failures += 1
+                if consecutive_failures >= 3:
+                    log("refill stopping after 3 consecutive fetch failures (will retry later)")
+                    break
+                time.sleep(2)
+
+        log(f"refill finished: added={added}, buffer={len(load_buffer())}/{target}")
+        return added
+    finally:
+        try:
+            fcntl.flock(lockf, fcntl.LOCK_UN)
+            lockf.close()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Favorites management (saved right inside ~/.config/omarchy/themes/)
+# ---------------------------------------------------------------------------
+
+def slugify(text):
+    s = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    return s[:36] or "saved"
+
+
+def cmd_fav(args, cfg):
+    state = load_state()
+    hist = prune_history(cfg)
+    entry = None
+    src_dir = HISTORY_DIR
+
+    if args.from_history is not None:
+        idx = args.from_history - 1
+        if idx < 0 or idx >= len(hist):
+            print(f"History entry #{args.from_history} not found (have {len(hist)} entries).", file=sys.stderr)
+            return 1
+        entry = hist[idx]
+    else:
+        entry = state.get("active")
+        if not entry and hist:
+            entry = hist[0]
+
+    if not entry:
+        print("No active daily generation to favorite yet. Run `daily-bg tick` first.", file=sys.stderr)
+        return 1
+
+    img_path = os.path.join(src_dir, entry.get("image", ""))
+    if not os.path.isfile(img_path):
+        print(f"Image file missing: {img_path}", file=sys.stderr)
+        return 1
+
+    scheme = entry.get("scheme") or "abyssal-ink"
+    tdir_src = find_theme_dir(scheme)
+    colors = load_theme_colors(scheme)
+    if not tdir_src or not colors:
+        print(f"Dark scheme '{scheme}' not found.", file=sys.stderr)
+        return 1
+
+    raw_name = args.name or entry.get("title") or entry.get("style_id") or entry.get("id")
+    slug = slugify(raw_name)
+    theme_name = slug if slug.startswith("fav-") else f"fav-{slug}"
+    fav_dir = os.path.join(USER_THEMES_DIR, theme_name)
+    bg_dir = os.path.join(fav_dir, "backgrounds")
+    os.makedirs(bg_dir, exist_ok=True)
+
+    shutil.copy2(os.path.join(tdir_src, "colors.toml"), os.path.join(fav_dir, "colors.toml"))
+    bg_file = f"{slug}.jpg"
+    shutil.copy2(img_path, os.path.join(bg_dir, bg_file))
+    make_favorite_preview(img_path, colors, os.path.join(fav_dir, "preview.png"))
+    if os.path.isfile(os.path.join(tdir_src, "palette.png")):
+        shutil.copy2(os.path.join(tdir_src, "palette.png"), os.path.join(fav_dir, "palette.png"))
+
+    meta = dict(entry)
+    meta["favorite_theme"] = theme_name
+    meta["favorite_background"] = bg_file
+    meta["saved_at"] = datetime.datetime.now().isoformat(timespec="seconds")
+    save_json_atomic(os.path.join(fav_dir, ".daily-bg-favorite"), meta)
+
+    print(f"Saved favorite theme: {theme_name}")
+    print(f"  Path:   {fav_dir}")
+    print(f"  Style:  {entry.get('style_name')} ({scheme})")
+    print(f"  Apply:  pick '{theme_name}' in omalauncher Style > Theme, or run `daily-bg apply-fav {theme_name}`")
+    print("  Note:   while any favorite theme is applied, daily-bg automatically pauses.")
+    return 0
+
+
+def cmd_apply_fav(args, cfg):
+    name = args.name
+    if not find_theme_dir(name) and find_theme_dir(f"fav-{name}"):
+        name = f"fav-{name}"
+    tdir = find_theme_dir(name)
+    if not tdir:
+        print(f"Favorite theme '{args.name}' not found.", file=sys.stderr)
+        return 1
+    colors = load_theme_colors(name)
+    if not colors:
+        print(f"Refusing to apply '{name}': light-mode themes are blocked.", file=sys.stderr)
+        return 1
+
+    # Ensure it's recognized as a favorite
+    if not is_theme_favorite(name):
+        favs = load_favorites_list()
+        favs.append(name)
+        save_favorites_list(favs)
+
+    # Locate the favorite's wallpaper
+    bgs = []
+    for bd in (os.path.join(tdir, "backgrounds"), os.path.join(OMA_BACKGROUNDS_DIR, name)):
+        if os.path.isdir(bd):
+            for fn in sorted(os.listdir(bd)):
+                if fn.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+                    bgs.append((bd, fn))
+    if not bgs:
+        print(f"No background image found in theme '{name}'.", file=sys.stderr)
+        return 1
+
+    bg_dir, bg_fn = bgs[0]
+    bg_path = os.path.join(bg_dir, bg_fn)
+
+    # Update omalauncher style.toml
+    if cfg.get("sync_omalauncher", True):
+        # If bg is already inside theme's backgrounds/, omalauncher loads it directly by filename
+        update_omalauncher_style(name, bg_path, bg_fn)
+
+    # Update Mango wallpaper & desktop colors
+    if cfg.get("sync_mango", True):
+        opt_tmp = os.path.join(CACHE_DIR, f"fav-{slugify(name)}.opt.jpg")
+        make_optimized_mango_jpg(bg_path, opt_tmp)
+        swap_mango_wallpaper(opt_tmp)
+    if cfg.get("sync_desktop_colors", True):
+        apply_desktop_color_scheme(name, colors)
+
+    log(f"applied favorite theme '{name}' (daily rotation now paused)")
+    print(f"Applied favorite theme '{name}'. Daily rotation is now paused until switched to an open theme (or `daily-bg resume`).")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Subcommands
+# ---------------------------------------------------------------------------
+
+def cmd_tick(args, cfg):
+    fav_on, fav_theme, _ = check_favorite_guard()
+    if fav_on:
+        log(f"tick skipped: favorite theme '{fav_theme}' is active")
+        if not args.quiet:
+            print(f"Paused: favorite theme '{fav_theme}' is applied. Switch to a non-favorite theme or run `daily-bg resume` to continue.")
+        return 0
+
+    prune_history(cfg)
+    state = load_state()
+    buf = load_buffer()
+    target = int(cfg.get("buffer_size", 7))
+
+    applied = None
+    need_today = state.get("last_applied_date") != today_str()
+    if need_today and buf:
+        applied = rotate_from_buffer(cfg, force=False)
+        buf = load_buffer()
+        need_today = False
+
+    missing = target - len(buf)
+    if missing > 0:
+        if args.fg:
+            added = run_refill_worker(cfg, auto=True, apply_if_needed=need_today)
+            if not args.quiet:
+                print(f"Refilled {added} slot(s). Buffer: {len(load_buffer())}/{target}.")
+        else:
+            spawn_background_refill(auto=True, apply_if_needed=need_today)
+            if not args.quiet:
+                print(f"Buffer {len(buf)}/{target}: Claude Haiku refilling {missing} slot(s) in background.")
+    elif not args.quiet:
+        if applied:
+            print(f"Applied today's generation: {applied.get('title')} [{applied.get('style_name')}] ({applied.get('scheme')})")
+        else:
+            active = state.get("active") or {}
+            print(f"Up to date for {today_str()}: {active.get('title', 'none')} (buffer {len(buf)}/{target}).")
+    return 0
+
+
+def cmd_next(args, cfg):
+    buf = load_buffer()
+    if not buf:
+        print("Buffer is empty. Starting Claude Haiku fetch (use `daily-bg refill --fg --count 1` to wait).")
+        spawn_background_refill(auto=False)
+        return 1
+    applied = rotate_from_buffer(cfg, force=True)
+    if applied:
+        print(f"Applied: {applied.get('title')} | style: {applied.get('style_name')} | scheme: {applied.get('scheme')}")
+    if not args.no_refill:
+        target = int(cfg.get("buffer_size", 7))
+        if len(load_buffer()) < target:
+            spawn_background_refill(auto=True)
+    return 0
+
+
+def cmd_resume(args, cfg):
+    buf = load_buffer()
+    if buf:
+        applied = rotate_from_buffer(cfg, force=True)
+        print(f"Resumed daily rotation with: {applied.get('title')} ({applied.get('scheme')})")
+        if len(load_buffer()) < int(cfg.get("buffer_size", 7)):
+            spawn_background_refill(auto=True)
+        return 0
+    # If buffer empty, restore last history item or switch style.toml to abyssal-ink and refill
+    hist = prune_history(cfg)
+    if hist:
+        applied = apply_entry(cfg, hist[0], HISTORY_DIR, record_date=False)
+        print(f"Resumed daily rotation from recent history: {applied.get('title')} ({applied.get('scheme')})")
+        spawn_background_refill(auto=True)
+        return 0
+    print("Buffer and history empty; starting background refill with abyssal-ink...")
+    spawn_background_refill(auto=False)
+    return 0
+
+
+def cmd_refill(args, cfg):
+    if args.auto:
+        fav_on, fav_theme, _ = check_favorite_guard()
+        if fav_on:
+            log(f"refill skipped: favorite theme '{fav_theme}' is active")
+            print(f"Paused: favorite theme '{fav_theme}' is applied.")
+            return 0
+    target = int(cfg.get("buffer_size", 7))
+    buf = load_buffer()
+    missing = target - len(buf)
+    if missing <= 0:
+        print(f"Buffer already full ({len(buf)}/{target}).")
+        return 0
+    if args.fg:
+        added = run_refill_worker(cfg, max_count=args.count, auto=args.auto, apply_if_needed=args.apply_if_needed)
+        print(f"Added {added} background(s). Buffer: {len(load_buffer())}/{target}.")
+    else:
+        spawn_background_refill(count=args.count, auto=args.auto)
+        print(f"Started background Claude Haiku refill for up to {args.count or missing} missing slot(s) (buffer {len(buf)}/{target}).")
+    return 0
+
+
+def cmd_status(args, cfg):
+    fav_on, cur_theme, cur_bg = check_favorite_guard()
+    state = load_state()
+    buf = load_buffer()
+    hist = prune_history(cfg)
+    target = int(cfg.get("buffer_size", 7))
+
+    # Check if refill worker is active
+    worker_running = False
+    try:
+        with open(REFILL_LOCK, "r+") as lf:
+            try:
+                fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(lf, fcntl.LOCK_UN)
+            except BlockingIOError:
+                worker_running = True
+    except OSError:
+        pass
+
+    print(f"Mode:        {'PAUSED (favorite applied: ' + cur_theme + ')' if fav_on else 'OPEN (auto daily rotation active)'}")
+    print(f"Launcher:    theme={cur_theme or '(unset)'}  background={cur_bg or '(unset)'}")
+    active = state.get("active")
+    if active:
+        print(f"Active gen:  {active.get('title')} [{active.get('style_name')}] scheme={active.get('scheme')} luma={active.get('mean_luma')} ({state.get('last_applied_date')})")
+    print(f"Buffer:      {len(buf)}/{target}  (refill worker: {'running' if worker_running else 'idle'})")
+    for i, item in enumerate(buf, 1):
+        print(f"  {i}. {item.get('title'):<28} | {item.get('style_name'):<32} | {item.get('scheme'):<15} | luma={item.get('mean_luma')}")
+    print(f"History:     {len(hist)}/{cfg.get('history_days', 7)} days")
+
+    fav_themes = []
+    if os.path.isdir(USER_THEMES_DIR):
+        for name in sorted(os.listdir(USER_THEMES_DIR)):
+            if is_theme_favorite(name):
+                fav_themes.append(name)
+    for name in load_favorites_list():
+        if name not in fav_themes:
+            fav_themes.append(name)
+    print(f"Favorites:   {', '.join(fav_themes) if fav_themes else '(none)'}")
+    return 0
+
+
+def cmd_history(args, cfg):
+    hist = prune_history(cfg)
+    if not hist:
+        print("No history entries yet.")
+        return 0
+    print(f"Last {len(hist)} generation(s) (kept up to {cfg.get('history_days', 7)} days):")
+    for i, item in enumerate(hist, 1):
+        print(f"  {i}. [{item.get('applied_date', '?')}] {item.get('title', 'Untitled'):<28} | {item.get('style_name', ''):<30} | {item.get('scheme', '')}")
+    return 0
+
+
+def cmd_restore(args, cfg):
+    hist = prune_history(cfg)
+    idx = args.index - 1
+    if idx < 0 or idx >= len(hist):
+        print(f"History index #{args.index} out of range (1..{len(hist)}).", file=sys.stderr)
+        return 1
+    applied = apply_entry(cfg, hist[idx], HISTORY_DIR, record_date=True)
+    print(f"Restored #{args.index}: {applied.get('title')} ({applied.get('scheme')})")
+    return 0
+
+
+def cmd_apply_buffer(args, cfg):
+    """Apply a specific buffered entry by ID or 1-based index and refill in background."""
+    with open(APPLY_LOCK, "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        buf = load_buffer()
+        idx = None
+        if args.target.isdigit():
+            cand = int(args.target) - 1
+            if 0 <= cand < len(buf):
+                idx = cand
+        if idx is None:
+            for i, it in enumerate(buf):
+                if it.get("id") == args.target:
+                    idx = i
+                    break
+        if idx is None:
+            print(f"Buffer item '{args.target}' not found.", file=sys.stderr)
+            return 1
+        entry = buf.pop(idx)
+        applied = apply_entry(cfg, entry, BUFFER_DIR, record_date=True)
+        save_buffer(buf)
+        for key in ("image", "opt_image"):
+            fn = entry.get(key)
+            if fn:
+                p = os.path.join(BUFFER_DIR, fn)
+                if os.path.isfile(p):
+                    try:
+                        os.unlink(p)
+                    except OSError:
+                        pass
+    print(f"Applied: {applied.get('title')} | style: {applied.get('style_name')} | scheme: {applied.get('scheme')}")
+    if len(load_buffer()) < int(cfg.get("buffer_size", 7)):
+        spawn_background_refill(auto=True)
+    return 0
+
+
+def cmd_schemes(args, cfg):
+    schemes = cfg.get("schemes", DEFAULT_SCHEMES)
+    print("Rotating dark color schemes:")
+    for s in schemes:
+        c = load_theme_colors(s)
+        if c:
+            print(f"  - {s:<18} bg={c.get('background')}  accent={c.get('accent')}  fg={c.get('foreground')}  mode={c.get('mode')}")
+        else:
+            print(f"  - {s:<18} (missing or light-mode blocked)")
+    return 0
+
+
+def cmd_fav_theme(args, cfg):
+    name = args.theme
+    if not find_theme_dir(name):
+        print(f"Theme '{name}' not found in omarchy themes.", file=sys.stderr)
+        return 1
+    favs = load_favorites_list()
+    if name not in favs:
+        favs.append(name)
+        save_favorites_list(favs)
+    print(f"Marked '{name}' as favorite. While applied, daily-bg will pause automatically.")
+    return 0
+
+
+def cmd_unfav(args, cfg):
+    name = args.name
+    favs = load_favorites_list()
+    removed = False
+    if name in favs:
+        favs.remove(name)
+        save_favorites_list(favs)
+        removed = True
+    tdir = os.path.join(USER_THEMES_DIR, name)
+    if args.delete and name.startswith("fav-") and os.path.isdir(tdir):
+        shutil.rmtree(tdir)
+        removed = True
+    print(f"{'Removed' if removed else 'Not found'}: {name}")
+    return 0
+
+
+def cmd_theme(args, cfg):
+    """Easy custom dark theme API for Claude Code and CLI users."""
+    act = args.theme_cmd
+    if act == "create":
+        seed = {}
+        if args.json:
+            raw = sys.stdin.read() if args.json == "-" else args.json
+            seed.update(json.loads(raw))
+        for k, arg_k in (("background", "bg"), ("accent", "accent"), ("foreground", "fg"), ("secondary", "secondary"),
+                         ("red", "red"), ("green", "green"), ("yellow", "yellow"), ("blue", "blue"),
+                         ("magenta", "magenta"), ("cyan", "cyan")):
+            v = getattr(args, arg_k, None)
+            if v:
+                seed[k] = v
+        tname, tdir, cols = daily_theme.create_theme(
+            args.name, seed=seed, img_path=args.from_image, custom_marker=False, desc=args.desc or ""
+        )
+        if args.apply:
+            _apply_named_theme_globally(cfg, tname, cols, bg_image=args.from_image)
+        if args.json_out:
+            print(json.dumps({"theme": tname, "dir": tdir, "colors": cols, "applied": bool(args.apply)}, indent=2))
+        else:
+            print(f"Created dark theme '{tname}' at {tdir} (bg={cols['background']} accent={cols['accent']} fg={cols['foreground']})")
+            if args.apply:
+                print(f"Applied '{tname}' globally across all desktop & mobile UI elements.")
+        return 0
+
+    if act == "from-image":
+        if not os.path.isfile(args.image):
+            print(f"Image not found: {args.image}", file=sys.stderr)
+            return 1
+        seed = daily_theme.seed_from_image(args.image)
+        if args.claude:
+            pal = daily_theme.extract_image_palette(args.image, n=6)
+            p = f"""Design a harmonious STRICT DARK MODE UI color theme matching this wallpaper's extracted palette: {pal}.
+Return ONLY valid JSON: {{"background":"#......","accent":"#......","foreground":"#......","secondary":"#......","red":"#......","green":"#......","yellow":"#......","blue":"#......","magenta":"#......","cyan":"#......"}}"""
+            res = call_claude_haiku(p, model=cfg.get("claude_model", "haiku"), timeout=35)
+            if isinstance(res, dict):
+                seed.update(res)
+        tname, tdir, cols = daily_theme.create_theme(args.name, seed=seed, img_path=args.image, custom_marker=False)
+        if args.apply:
+            _apply_named_theme_globally(cfg, tname, cols, bg_image=args.image)
+        if args.json_out:
+            print(json.dumps({"theme": tname, "dir": tdir, "colors": cols, "applied": bool(args.apply)}, indent=2))
+        else:
+            print(f"Created dark theme '{tname}' from {args.image} (bg={cols['background']} accent={cols['accent']})")
+            if args.apply:
+                print(f"Applied '{tname}' + wallpaper globally across all UI elements.")
+        return 0
+
+    if act == "apply":
+        cols = load_theme_colors(args.name)
+        if not cols:
+            print(f"Theme '{args.name}' not found or blocked (light-mode themes are disallowed).", file=sys.stderr)
+            return 1
+        _apply_named_theme_globally(cfg, args.name, cols, bg_image=args.bg_image)
+        print(f"Applied '{args.name}' globally across all desktop & mobile UI elements.")
+        return 0
+
+    if act == "list":
+        if os.path.isdir(USER_THEMES_DIR):
+            for name in sorted(os.listdir(USER_THEMES_DIR)):
+                c = load_theme_colors(name)
+                if not c:
+                    continue
+                tdir = os.path.join(USER_THEMES_DIR, name)
+                kind = "fav" if is_theme_favorite(name) else ("auto-custom" if os.path.exists(os.path.join(tdir, ".daily-bg-custom")) else "theme")
+                print(f"  {name:<26} [{kind:<11}] bg={c.get('background')}  accent={c.get('accent')}  fg={c.get('foreground')}")
+        return 0
+
+    print("Use: daily-bg theme {create|from-image|apply|list}", file=sys.stderr)
+    return 1
+
+
+def _apply_named_theme_globally(cfg, theme_name, colors, bg_image=None):
+    if bg_image and os.path.isfile(bg_image):
+        opt_tmp = os.path.join(CACHE_DIR, f"theme-{slugify(theme_name)}.opt.jpg")
+        make_optimized_mango_jpg(bg_image, opt_tmp)
+        if cfg.get("sync_mango", True):
+            swap_mango_wallpaper(opt_tmp)
+        if cfg.get("sync_omalauncher", True):
+            update_omalauncher_style(theme_name, bg_image, f"custom-{slugify(theme_name)}.jpg")
+    elif cfg.get("sync_omalauncher", True):
+        # Update only theme line in style.toml while keeping current background (or theme's own)
+        _cur_t, cur_bg = read_current_omalauncher_theme()
+        bg_src = None
+        if cur_bg:
+            for base in (os.path.join(OMA_BACKGROUNDS_DIR, _cur_t), os.path.join(USER_THEMES_DIR, _cur_t, "backgrounds")):
+                cand = os.path.join(base, cur_bg)
+                if os.path.isfile(cand):
+                    bg_src = cand
+                    break
+        if bg_src:
+            update_omalauncher_style(theme_name, bg_src, cur_bg)
+        elif os.path.isfile(OMA_STYLE_TOML):
+            lines = open(OMA_STYLE_TOML).readlines()
+            out = [f'theme = "{theme_name}"\n' if re.match(r"^theme\s*=", l.strip()) else l for l in lines]
+            daily_theme.atomic_write(OMA_STYLE_TOML, "".join(out))
+    apply_desktop_color_scheme(theme_name, colors)
+
+
+def cmd_watch(args, cfg):
+    """Lightweight non-blocking daily watcher (runs inside Mango via exec_once + flock)."""
+    ensure_dirs()
+    log("daily-bg watch started")
+    interval = max(300, int(cfg.get("check_interval_s", 1800)))
+    # Initial gentle delay so Mango startup stays silky smooth
+    time.sleep(5)
+    while True:
+        try:
+            fav_on, fav_theme, _ = check_favorite_guard()
+            if fav_on:
+                log(f"watch: paused (favorite '{fav_theme}' applied)")
+            else:
+                prune_history(cfg)
+                state = load_state()
+                buf = load_buffer()
+                target = int(cfg.get("buffer_size", 7))
+                need_today = state.get("last_applied_date") != today_str()
+                if need_today and buf:
+                    rotate_from_buffer(cfg, force=False)
+                    buf = load_buffer()
+                    need_today = False
+                if len(buf) < target:
+                    spawn_background_refill(auto=True, apply_if_needed=need_today)
+        except Exception as e:
+            log(f"watch loop error: {e}")
+        time.sleep(interval)
+
+
+def main():
+    ensure_dirs()
+    cfg = load_config()
+
+    p = argparse.ArgumentParser(prog="daily-bg", description="Daily dark artistic wallpaper & color-scheme rotator (Claude Haiku)")
+    sub = p.add_subparsers(dest="cmd")
+
+    sp = sub.add_parser("tick", help="Once-daily rotate + background buffer refill (skips if favorite applied)")
+    sp.add_argument("--fg", action="store_true", help="Run refill in foreground")
+    sp.add_argument("--quiet", "-q", action="store_true")
+
+    sp = sub.add_parser("next", help="Immediately apply next buffered wallpaper & refill in background")
+    sp.add_argument("--no-refill", action="store_true")
+
+    sp = sub.add_parser("refill", help="Top up missing slots in the 7-day buffer via Claude Haiku")
+    sp.add_argument("--fg", action="store_true", help="Wait for refill in foreground")
+    sp.add_argument("--count", type=int, default=None, help="Max slots to fetch")
+    sp.add_argument("--auto", action="store_true", help="Respect favorite-applied pause guard")
+    sp.add_argument("--apply-if-needed", action="store_true")
+
+    sp = sub.add_parser("_refill_worker", help=argparse.SUPPRESS)
+    sp.add_argument("--count", type=int, default=None)
+    sp.add_argument("--auto", action="store_true")
+    sp.add_argument("--apply-if-needed", action="store_true")
+
+    sub.add_parser("status", help="Show active wallpaper, buffer, history, and favorite pause state")
+    sub.add_parser("history", help="List last 7 days of generations")
+    sub.add_parser("schemes", help="List rotating dark color schemes")
+    sub.add_parser("resume", help="Resume daily rotation from a favorite theme")
+    sub.add_parser("watch", help="Background daemon checking once daily (for Mango exec_once)")
+
+    sp = sub.add_parser("restore", help="Re-apply generation #N from 7-day history")
+    sp.add_argument("index", type=int)
+
+    sp = sub.add_parser("apply-buffer", help="Apply a specific buffered item by 1-based index or ID")
+    sp.add_argument("target")
+
+    sp = sub.add_parser("fav", help="Save current (or history #N) generation as a favorite theme")
+    sp.add_argument("name", nargs="?", default=None, help="Optional favorite theme name")
+    sp.add_argument("--from-history", type=int, default=None, metavar="N", help="Favorite history entry #N")
+
+    sp = sub.add_parser("apply-fav", help="Apply a favorite theme to both omalauncher and Mango")
+    sp.add_argument("name", help="Favorite theme name (with or without fav- prefix)")
+
+    sp = sub.add_parser("fav-theme", help="Mark an existing Omarchy theme as a favorite (pauses rotation when applied)")
+    sp.add_argument("theme")
+
+    sp = sub.add_parser("unfav", help="Remove a theme from favorites")
+    sp.add_argument("name")
+    sp.add_argument("--delete", action="store_true", help="Also delete ~/.config/omarchy/themes/fav-* directory")
+
+    tp = sub.add_parser("theme", help="Easy API to create/extract/apply custom dark themes globally")
+    tsub = tp.add_subparsers(dest="theme_cmd")
+
+    tc = tsub.add_parser("create", help="Create a dark theme from minimal colors or JSON")
+    tc.add_argument("name", help="Theme name (e.g. midnight-jade)")
+    tc.add_argument("--bg", default=None, help="Background hex (dark-enforced)")
+    tc.add_argument("--accent", default=None, help="Primary accent hex")
+    tc.add_argument("--fg", default=None, help="Foreground hex")
+    tc.add_argument("--secondary", default=None, help="Secondary accent hex")
+    tc.add_argument("--red", default=None)
+    tc.add_argument("--green", default=None)
+    tc.add_argument("--yellow", default=None)
+    tc.add_argument("--blue", default=None)
+    tc.add_argument("--magenta", default=None)
+    tc.add_argument("--cyan", default=None)
+    tc.add_argument("--desc", default="")
+    tc.add_argument("--json", default=None, help="JSON object of seed colors, or '-' for stdin")
+    tc.add_argument("--from-image", default=None, help="Optional wallpaper to seed colors & preview")
+    tc.add_argument("--apply", action="store_true", help="Apply immediately across all UI elements")
+    tc.add_argument("--json-out", action="store_true", help="Output result as JSON")
+
+    tfi = tsub.add_parser("from-image", help="Create a dark theme automatically from a wallpaper image")
+    tfi.add_argument("name", help="Theme name")
+    tfi.add_argument("image", help="Path to wallpaper image")
+    tfi.add_argument("--claude", action="store_true", help="Let Claude Haiku refine the extracted palette")
+    tfi.add_argument("--apply", action="store_true", help="Apply theme + wallpaper globally")
+    tfi.add_argument("--json-out", action="store_true", help="Output result as JSON")
+
+    ta = tsub.add_parser("apply", help="Apply any dark theme globally across all UI elements")
+    ta.add_argument("name", help="Theme name")
+    ta.add_argument("--bg-image", default=None, help="Optional wallpaper image to apply with the theme")
+
+    tsub.add_parser("list", help="List all user dark themes (base, custom, favorites)")
+
+    args = p.parse_args()
+    if not args.cmd:
+        return cmd_status(args, cfg)
+
+    dispatch = {
+        "tick": cmd_tick,
+        "next": cmd_next,
+        "refill": cmd_refill,
+        "status": cmd_status,
+        "history": cmd_history,
+        "restore": cmd_restore,
+        "apply-buffer": cmd_apply_buffer,
+        "schemes": cmd_schemes,
+        "fav": cmd_fav,
+        "apply-fav": cmd_apply_fav,
+        "fav-theme": cmd_fav_theme,
+        "unfav": cmd_unfav,
+        "resume": cmd_resume,
+        "watch": cmd_watch,
+        "theme": cmd_theme,
+    }
+    if args.cmd == "_refill_worker":
+        run_refill_worker(cfg, max_count=args.count, auto=args.auto, apply_if_needed=args.apply_if_needed)
+        return 0
+    return dispatch[args.cmd](args, cfg)
+
+
+if __name__ == "__main__":
+    sys.exit(main() or 0)

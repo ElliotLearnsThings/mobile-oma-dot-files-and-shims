@@ -7,13 +7,21 @@ import subprocess, gi
 gi.require_version("Gtk", "3.0"); gi.require_version("GtkLayerShell", "0.1")
 from gi.repository import Gtk, Gdk, GtkLayerShell
 
-css = b"""
+css = """
 window { background: transparent; }
-#b { font-family: "GeistMono Nerd Font", "Symbols Nerd Font", monospace; font-size: 24px; color: #d8a657;
-     background: rgba(29,32,33,0.88); border: 1px solid rgba(216,166,87,0.28);
+#b { font-family: "GeistMono Nerd Font", "Symbols Nerd Font", monospace; font-size: 24px; color: @accent;
+     background: alpha(@bg_dark, 0.88); border: 1px solid alpha(@accent, 0.28);
      border-radius: 14px; min-width: 68px; min-height: 50px; }
 """
-p = Gtk.CssProvider(); p.load_from_data(css)
+p = Gtk.CssProvider()
+try:
+    import sys as _sys
+    _sys.path.insert(0, "/opt/omamango/ui")
+    import theme_helper as _th
+    p.load_from_data(_th.load_themed_css(css))
+    _th.watch_theme_css(p, css)
+except Exception:
+    p.load_from_data(css.encode("utf-8"))
 Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), p, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
 w = Gtk.Window()
