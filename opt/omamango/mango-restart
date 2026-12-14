@@ -1,0 +1,74 @@
+#!/bin/sh
+# mango-restart [auto|tile|window]: gracefully restart the base Mango instance.
+# Safe to call from inside Mango (detaches itself and scrubs OMAMANGO_SESSION so
+# mango-window stop never kills the restart worker mid-flight).
+set -u
+
+if [ "${1:-}" != "--detached" ]; then
+  env -u OMAMANGO_SESSION setsid nohup "$0" --detached "${1:-auto}" </dev/null >/dev/null 2>&1 &
+  exit 0
+fi
+shift
+
+mode="${1:-auto}"
+dir="$HOME/.cache/omamango"
+rt="${XDG_RUNTIME_DIR:-/run/user/0}"
+mkdir -p "$dir"
+
+# Prevent concurrent restarts
+exec 9>"$dir/restart.lock"
+flock -n 9 || exit 0
+
+owner=$(cat "$dir/owner" 2>/dev/null || echo "")
+if [ "$mode" = auto ]; then
+  if [ "$owner" = window ]; then
+    mode=window
+  else
+    mode=tile
+  fi
+fi
+
+echo "$(date '+%F %T') graceful restart requested (mode=$mode)" >> "$dir/log"
+echo "restart" > "$dir/stop-reason"
+
+# 1. Graceful shutdown: ask mango to quit via IPC first so Wayland clients flush state cleanly
+mp=$(cat "$dir/pid" 2>/dev/null || echo "")
+if [ -n "$mp" ] && [ "$(cat "/proc/$mp/comm" 2>/dev/null)" = mango ]; then
+  sock="$rt/mango-$mp.sock"
+  if [ -S "$sock" ]; then
+    MANGO_INSTANCE_SIGNATURE="$sock" timeout 2 mmsg dispatch quit >/dev/null 2>&1 || true
+  else
+    kill -TERM "$mp" 2>/dev/null || true
+  fi
+  i=0
+  while [ "$(cat "/proc/$mp/comm" 2>/dev/null)" = mango ] && [ "$i" -lt 20 ]; do
+    sleep 0.15
+    i=$((i + 1))
+  done
+fi
+
+# 2. Reap any remaining helpers, stale sockets, or hung processes
+/opt/omamango/mango-window stop >/dev/null 2>&1 || true
+rm -f "$dir/closed" "$dir/last-exit" "$dir/stop-reason"
+
+# 3. Bring the base instance back up in its original host (tile or standalone window)
+if [ "$mode" = window ]; then
+  /opt/omamango/mango-window start >/dev/null 2>&1 || true
+else
+  echo tile > "$dir/owner"
+  echo off > "$dir/state"
+  if command -v owl-send >/dev/null 2>&1; then
+    owl-send mango.owl set mgOn false >/dev/null 2>&1 || true
+    owl-send mango.owl set closed false >/dev/null 2>&1 || true
+    owl-send mango.owl set mode off >/dev/null 2>&1 || true
+    owl-send mango.owl set reason "" >/dev/null 2>&1 || true
+    owl-send mango.owl set autoTried false >/dev/null 2>&1 || true
+    owl-send mango.owl set tileCmd /opt/omamango/mango-tile >/dev/null 2>&1 || true
+    sleep 0.35
+    owl-send mango.owl set mgOn true >/dev/null 2>&1 || true
+    owl-send mango.owl refresh >/dev/null 2>&1 || true
+    owl-send 30-pwrtop.owl refresh >/dev/null 2>&1 || true
+  fi
+fi
+
+exit 0

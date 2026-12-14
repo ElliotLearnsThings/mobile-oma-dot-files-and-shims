@@ -92,6 +92,7 @@ button.small { min-height: 42px; min-width: 48px; font-size: 11pt; padding: 0 14
 button.action { min-width: 48px; min-height: 48px; font-size: 16pt; border-radius: 14px; background-color: @surface; }
 button.action-current-on { background-color: alpha(@blue, 0.22); color: @blue; border-color: @blue; }
 button.close-pill { color: @red; border-color: alpha(@red, 0.28); }
+button.restart-armed { background-color: @red; color: @bg_darker; border-color: @red; font-weight: bold; }
 button.handle { background-color: transparent; border: none; min-height: 48px; }
 button.handle:hover { background-color: transparent; }
 entry {
@@ -670,6 +671,13 @@ class Drawer:
         self.dnd_btn.connect('clicked', self.on_dnd)
         header.pack_end(self.dnd_btn, False, False, 0)
 
+        self._restart_armed = False
+        self._restart_timer = None
+        self.restart_btn = Gtk.Button(label='󰜉')
+        self.restart_btn.set_tooltip_text('Gracefully restart Mango (tap twice to confirm)')
+        self.restart_btn.connect('clicked', self.on_restart_mango)
+        header.pack_end(self.restart_btn, False, False, 0)
+
         self.theme_btn = Gtk.ToggleButton(label='󰏘')
         self.theme_btn.set_tooltip_text('Daily Wallpapers & Global Dark Themes')
         self.theme_btn.connect('toggled', self.on_toggle_theme_panel)
@@ -711,6 +719,36 @@ class Drawer:
             self.header_title.set_text('Notifications')
             self.theme_panel.stop_polling()
             self.stack.set_visible_child_name('search' if self.query() else self.tab)
+
+    def _disarm_restart(self):
+        self._restart_armed = False
+        self._restart_timer = None
+        if hasattr(self, 'restart_btn'):
+            self.restart_btn.set_label('󰜉')
+            self.restart_btn.get_style_context().remove_class('restart-armed')
+        return False
+
+    def on_restart_mango(self, _btn):
+        if not self._restart_armed:
+            self._restart_armed = True
+            self.restart_btn.set_label('↻?')
+            self.restart_btn.get_style_context().add_class('restart-armed')
+            if self._restart_timer:
+                GLib.source_remove(self._restart_timer)
+            self._restart_timer = GLib.timeout_add(4000, self._disarm_restart)
+            return
+        if self._restart_timer:
+            GLib.source_remove(self._restart_timer)
+            self._restart_timer = None
+        self._disarm_restart()
+        self.close()
+        subprocess.Popen(
+            ['/opt/omamango/mango-restart'],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
 
     def on_open_apps(self, _btn):
         self.close()
