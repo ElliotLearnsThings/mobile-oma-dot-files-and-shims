@@ -35,6 +35,14 @@ face "mango" {
     }
   }
 
+  source hap = stream("/opt/omamango/haptic-bridge")
+  on hap {
+    let lvl = words(value ?? "")[1] ?? ""
+    if lvl == "light" || lvl == "medium" || lvl == "strong" {
+      haptic(lvl)
+    }
+  }
+
   source beat = cmd("/opt/omamango/mango-beat mango ${beatN}")
   on beat first {
     let parts = words(trim(value ?? ""))

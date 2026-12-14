@@ -199,7 +199,7 @@ chromium)
 	# $gpu and $dark_flags are deliberately unquoted so each expands into its flag tokens.
 	# --test-type suppresses the "--no-sandbox unsupported flag" infobar.
 	# shellcheck disable=SC2086
-	set -- chromium --no-sandbox --test-type --ozone-platform=wayland $dark_flags \
+	set -- chromium --no-sandbox --test-type --ozone-platform=wayland --enable-wayland-ime --wayland-text-input-version=3 $dark_flags \
 		--disable-dev-shm-usage --disable-features=VaapiVideoDecoder,UseChromeOSDirectVideoDecoder,HardwareMediaKeyHandling \
 		--profile-directory="$pdir" --user-data-dir="$udir" --app="$URL" $gpu \
 		--no-first-run --disable-session-crashed-bubble "$@"
