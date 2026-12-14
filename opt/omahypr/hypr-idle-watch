@@ -1,0 +1,29 @@
+#!/bin/sh
+# Closes the hypr tab's Hyprland once it has gone unused: when the workspace face hasn't shown the hypr tab
+# for $HYPR_IDLE seconds (default 300). The face touches ~/.cache/omahypr/beat every 30 s while the hypr
+# tab shows (/opt/omahypr/hypr-beat); its sources stop while the page is off screen or the screen is
+# off, so the beat goes stale then too. Started by hypr-tile with its own pid, which becomes Hyprland's. Hyprland starts fresh next time.
+pid=$1
+dir="$HOME/.cache/omahypr"
+idle=${HYPR_IDLE:-300}
+[ -n "$pid" ] || exit 1
+while kill -0 "$pid" 2>/dev/null; do
+  sleep 30
+  kill -0 "$pid" 2>/dev/null || break
+  # the face's keep chip (~/.cache/omazen/keep): stay open, however long the web tab goes unused
+  [ -e "$dir/keep" ] && continue
+  age=$(( $(date +%s) - $(stat -c %Y "$dir/beat" 2>/dev/null || echo 0) ))
+  if [ "$age" -ge "$idle" ]; then
+    echo "$(date '+%F %T') idle ${age}s: closing Hyprland ($pid)" >> "$dir/log"
+    kill -TERM "$pid" 2>/dev/null
+    i=0
+    while kill -0 "$pid" 2>/dev/null && [ $i -lt 20 ]; do sleep 1; i=$((i + 1)); done
+    kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null
+    break
+  fi
+done
+# why did it end? (a crash leaves a report; an Android kill under memory pressure leaves nothing but low MemFree)
+newest=$(ls -t "$HOME"/.cache/hyprland/hyprlandCrashReport*.txt 2>/dev/null | head -1)
+echo "$(date '+%F %T') Hyprland $pid ended: $(grep -E 'MemAvailable|SwapFree' /proc/meminfo | tr -s ' ' | tr '\n' ' ') newest-crash-report: ${newest:-none} ($(stat -c %y "$newest" 2>/dev/null | cut -c1-19))" >> "$dir/log"
+# report stopped only if no newer Hyprland has started since
+[ "$(cat "$dir/pid" 2>/dev/null)" = "$pid" ] && echo stopped > "$dir/state"

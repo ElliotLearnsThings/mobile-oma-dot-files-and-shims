@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=GitHub
+Exec=/opt/omamango/webapps/webapp-launch github
+StartupWMClass=webapp-github
+Categories=Network;WebBrowser;
+Terminal=false
+Icon=/root/.local/share/webapps/github/icon.png

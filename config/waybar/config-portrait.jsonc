@@ -1,0 +1,28 @@
+// Portrait version of config.jsonc (hypr-bar switches between them as the phone turns): numbered
+// workspaces, no window title, cpu, memory or date, so everything fits a narrow screen.
+{
+  "layer": "overlay", "position": "bottom", "height": 30, "spacing": 0,
+  "start_hidden": true, "exclusive": false,
+  "margin-bottom": 6, "margin-left": 84, "margin-right": 6,
+  "modules-left": ["hyprland/workspaces"],
+  "modules-center": [],
+  "modules-right": ["custom/battery", "clock", "custom/top", "custom/kbd", "custom/full", "custom/close"],
+  "hyprland/workspaces": {
+    "persistent-workspaces": { "*": 5 },
+    "format": "{icon}{windows}",
+    "format-icons": {"1": "󰅩", "2": "󰖟", "3": "3", "4": "4", "5": "5"},
+    "window-rewrite-default": "󰣆",
+    "window-rewrite": {"class<kitty> title<.*claude.*>": "󰚩", "class<kitty> title<.*nvim.*>": "󰏫", "class<kitty>": "󰆍", "class<foot>": "󰆍", "class<firefox>": "󰈹", "class<org.pwmt.zathura>": "󰈦", "class<octave-gui>": "󰃬", "class<fuzzel>": "󰍉"},
+    "window-rewrite-separator": " "
+  },
+  "hyprland/window": { "max-length": 40, "separate-outputs": true },
+  "custom/battery": { "exec": "omalauncher battery | python3 -c 'import json,sys;b=json.load(sys.stdin);print((\"󰂄 \" if b[\"charging\"] else \"󰁹 \")+str(b[\"level\"])+\"%\")'", "interval": 60, "tooltip": false },
+  "cpu":    { "format": " {usage}%", "interval": 5, "tooltip": false },
+  "memory": { "format": "󰍛 {used:0.1f}G", "interval": 10, "tooltip": false },
+  "clock#date": { "timezone": "Europe/Stockholm", "format": " {:%a %b %d}", "tooltip": false },
+  "clock":  { "timezone": "Europe/Stockholm", "format": " {:%H:%M}", "tooltip": false },
+  "custom/top":   { "format": "󰅃", "tooltip": false, "on-click": "/root/.config/hypr/bar/barmode top" },
+  "custom/kbd":   { "format": "󰌌", "tooltip": false, "on-click": "/root/.config/hypr/bar/ui kbd" },
+  "custom/full":  { "format": "󰊓", "tooltip": false, "on-click": "hyprctl dispatch 'hl.dsp.window.fullscreen()'" },
+  "custom/close": { "format": "󰅖", "tooltip": false, "on-click": "hyprctl dispatch 'hl.dsp.window.close()'" }
+}

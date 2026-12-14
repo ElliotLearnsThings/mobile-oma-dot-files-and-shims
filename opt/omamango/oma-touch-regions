@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+# Mango touch regions daemon: keeps $OMA_TOUCH_REGIONS up to date for libomagbm-wlr.so.
+# Talks directly to mango's IPC Unix socket (zero mmsg subprocess forks per tick!).
+import glob
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+
+rt = os.environ.get("XDG_RUNTIME_DIR", "/run/user/0")
+sd = os.environ.get("OMA_STATE") or os.path.expanduser("~/.cache/omamango/state")
+os.makedirs(sd, exist_ok=True)
+out = os.environ.get("OMA_TOUCH_REGIONS") or os.path.join(rt, "omamango-touch-regions")
+NS = "wvkbd"
+KB_LANDSCAPE, KB_PORTRAIT = 460, 490
+WAYBAR = os.path.expanduser("~/.config/waybar-mango")
+BAR_FILES = {
+    ("top", True): "config-top-portrait.jsonc",
+    ("top", False): "config-top.jsonc",
+    ("compact", True): "config-portrait.jsonc",
+    ("compact", False): "config.jsonc",
+}
+OVERLAY_COVERING = {"notif-drawer", "nwg-drawer", "launcher", "mango-launcher"}
+PTR_OVERLAYS = {"fuzzel"}
+
+_bar_cache = {}
+bar_hidden_by_us = False
+_last_text = None
+_last_kbd_present = None
+
+
+def sock_path():
+    sig = os.environ.get("MANGO_INSTANCE_SIGNATURE")
+    if sig and os.path.exists(sig):
+        return sig
+    socks = sorted(glob.glob(os.path.join(rt, "mango-*.sock")), key=os.path.getmtime)
+    if socks:
+        os.environ["MANGO_INSTANCE_SIGNATURE"] = socks[-1]
+        return socks[-1]
+    return None
+
+
+def ipc(cmd):
+    sp = sock_path()
+    if not sp:
+        return None
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(1.5)
+    try:
+        s.connect(sp)
+        s.sendall((cmd + "\n").encode("utf-8"))
+        s.shutdown(socket.SHUT_WR)
+        chunks = []
+        while True:
+            b = s.recv(65536)
+            if not b:
+                break
+            chunks.append(b)
+        return json.loads(b"".join(chunks).decode("utf-8", errors="replace"))
+    except Exception:
+        return None
+    finally:
+        s.close()
+
+
+def bar_mode():
+    try:
+        m = open(os.path.join(sd, "barmode")).read().split()[0]
+        return "compact" if m == "compact" else "top"
+    except (OSError, IndexError):
+        return "top"
+
+
+def bar_file():
+    return os.path.join(sd, "topvis" if bar_mode() == "top" else "barvis")
+
+
+def waybar_values(path):
+    try:
+        mt = os.path.getmtime(path)
+        hit = _bar_cache.get(path)
+        if hit and hit[0] == mt:
+            return hit[1]
+        text = open(path).read()
+    except OSError:
+        return {}
+    vals = {}
+    for key in ("height", "margin-top", "margin-bottom"):
+        m = re.search(r'"%s"\s*:\s*(\d+)' % key, text)
+        if m:
+            vals[key] = int(m.group(1))
+    _bar_cache[path] = (mt, vals)
+    return vals
+
+
+def bar_regions(mons, layers):
+    rects = []
+    # Classic overview (active_tags == [0]) or fuzzel (pointer-based tap selection): route taps as pointer clicks.
+    layer_names = {l.get("name") for l in layers}
+    if layer_names & PTR_OVERLAYS:
+        for mon in mons:
+            W, H, s = mon["width"], mon["height"], mon.get("scale", 1) or 1
+            rects.append("ptr 0 0 %d %d" % (round(W * s), round(H * s)))
+        return rects
+    for mon in mons:
+        if mon.get("active_tags") == [0]:
+            W, H, s = mon["width"], mon["height"], mon.get("scale", 1) or 1
+            rects.append("ptr 0 0 %d %d" % (round(W * s), round(H * s)))
+    if rects:
+        return rects
+    if layer_names & OVERLAY_COVERING:
+        return []
+    mode = bar_mode()
+    name = "topvis" if mode == "top" else "barvis"
+    try:
+        if open(os.path.join(sd, name)).read().strip() != "shown":
+            return []
+    except OSError:
+        return []
+    for mon in mons:
+        W, H, s = mon["width"], mon["height"], mon.get("scale", 1) or 1
+        PW, PH = round(W * s), round(H * s)
+        cfg = waybar_values(os.path.join(WAYBAR, BAR_FILES[(mode, W < 760)]))
+        height = cfg.get("height", 36)
+        if mode == "top":
+            mtop = cfg.get("margin-top", 0)
+            y0 = round(max(0, mtop - 4) * s)
+            y1 = round((mtop + height + 8) * s)
+            rects.append("ptr 0 %d %d %d" % (y0, PW, y1))
+        else:
+            bh = round((cfg.get("margin-bottom", 0) + height + 8) * s)
+            rects.append("ptr 0 %d %d %d" % (PH - bh, PW, PH))
+    return rects
+
+
+def fullscreen_policy():
+    global bar_hidden_by_us
+    fc = ipc("get focusing-client")
+    if fc is None:
+        return
+    fs = bool(fc.get("is_fullscreen"))
+    try:
+        vis = open(bar_file()).read().strip()
+    except OSError:
+        vis = "hidden"
+    if fs and vis == "shown":
+        subprocess.run(["/root/.config/mango/bar/ui", "bar"], timeout=5)
+        bar_hidden_by_us = True
+    elif not fs and bar_hidden_by_us:
+        if vis == "hidden":
+            subprocess.run(["/root/.config/mango/bar/ui", "bar"], timeout=5)
+        bar_hidden_by_us = False
+
+
+def keyboard_rects(mons, layers):
+    global _last_kbd_present
+    rects = []
+    any_present = False
+    for mon in mons:
+        W, H, s = mon["width"], mon["height"], mon.get("scale", 1) or 1
+        present = any(l.get("name") == NS and l.get("monitor") == mon["name"] for l in layers)
+        if not present:
+            continue
+        any_present = True
+        PW, PH = round(W * s), round(H * s)
+        kh = (KB_LANDSCAPE if W > H else KB_PORTRAIT) * s
+        rects.append("%d %d %d %d" % (0, PH - kh, PW, PH))
+    if any_present != _last_kbd_present:
+        _last_kbd_present = any_present
+        try:
+            with open(os.path.join(sd, "kbd"), "w") as f:
+                f.write("shown\n" if any_present else "hidden\n")
+        except OSError:
+            pass
+    return rects
+
+
+def update():
+    global _last_text
+    mdata = ipc("get all-monitors")
+    if mdata is None:
+        return False
+    mons = [m for m in mdata.get("monitors", []) if m.get("active")]
+    ldata = ipc("get all-layers")
+    layers = (ldata or {}).get("layers", [])
+    rects = []
+    try:
+        rects = keyboard_rects(mons, layers)
+    except Exception:
+        pass
+    try:
+        fullscreen_policy()
+    except Exception:
+        pass
+    ptrs = []
+    try:
+        ptrs = bar_regions(mons, layers)
+    except Exception:
+        pass
+    lines = ptrs + rects
+    text = "\n".join(lines) + ("\n" if lines else "")
+    if text != _last_text:
+        try:
+            tmp = out + ".tmp"
+            with open(tmp, "w") as f:
+                f.write(text)
+            os.replace(tmp, out)
+            _last_text = text
+        except OSError:
+            pass
+    return True
+
+
+def main():
+    fails = 0
+    while True:
+        ok = update()
+        if ok:
+            fails = 0
+        else:
+            fails += 1
+            if fails >= 10:
+                sys.exit(0)
+        time.sleep(0.5)
+
+
+if __name__ == "__main__":
+    main()

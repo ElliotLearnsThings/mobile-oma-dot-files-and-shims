@@ -1,0 +1,1183 @@
+#!/usr/bin/env python3
+"""notif-daemon: touch-friendly Gruvbox notification popup daemon on wlr-layer-shell.
+
+Owns org.freedesktop.Notifications and implements fr.emersion.Mako so makoctl,
+notif-drawer, notify-bridge, and mail-notify continue working seamlessly.
+
+Popup interactions (popups only — notif-drawer gestures are unaffected):
+  - Tap card body      -> open notification (invoke default/open action, launch webapp,
+                          or focus window) and mark handled in notif_store.
+  - Tap Dismiss (✕)    -> dismiss popup, leaving notification unhandled in notif_store.
+  - Swipe left/right/up -> dismiss popup, leaving notification unhandled in notif_store.
+"""
+import glob
+import html
+import json
+import os
+import re
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.parse
+
+import gi
+gi.require_version('Gtk', '3.0')
+gi.require_version('Gdk', '3.0')
+gi.require_version('Gio', '2.0')
+gi.require_version('GdkPixbuf', '2.0')
+gi.require_version('GtkLayerShell', '0.1')
+from gi.repository import Gtk, Gdk, Gio, GLib, GdkPixbuf, GtkLayerShell, Pango  # noqa: E402
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+try:
+    import notif_store
+except Exception:
+    notif_store = None
+
+sys.path.insert(0, '/opt/omamango/notify')
+try:
+    from app_icons import lookup as app_glyph_lookup
+except Exception:
+    app_glyph_lookup = None
+
+NAME = 'notif-daemon'
+MAX_VISIBLE = 3
+MAX_HIDDEN_ACTIONS = 30
+MAX_HISTORY = 50
+ICON_PX = 44
+TAP_SLOP = 16       # px: drag shorter than this is a tap
+SWIPE_DX = 60       # px: horizontal swipe distance to dismiss
+SWIPE_DY_MAX = 72   # px: max vertical drift for horizontal swipe
+SWIPE_UP_DY = 45    # px: upward swipe distance to dismiss
+DND_MODE = 'do-not-disturb'
+
+ICON_SEARCH_DIRS = [
+    os.path.expanduser('~/.local/share/icons/Papirus-Dark/128x128/apps'),
+    os.path.expanduser('~/.local/share/icons/Papirus-Dark/64x64/apps'),
+    os.path.expanduser('~/.local/share/icons/hicolor/128x128/apps'),
+    os.path.expanduser('~/.local/share/icons/hicolor/scalable/apps'),
+    '/usr/share/icons/Papirus-Dark/128x128/apps',
+    '/usr/share/icons/Papirus-Dark/64x64/apps',
+    '/usr/share/icons/Papirus-Dark/48x48/apps',
+    '/usr/share/icons/Papirus-Dark/scalable/apps',
+    '/usr/share/icons/hicolor/256x256/apps',
+    '/usr/share/icons/hicolor/128x128/apps',
+    '/usr/share/icons/hicolor/64x64/apps',
+    '/usr/share/icons/hicolor/48x48/apps',
+    '/usr/share/icons/hicolor/scalable/apps',
+    '/usr/share/pixmaps',
+]
+WEBAPPS_PROFILES = os.path.expanduser('~/.local/share/webapps')
+WEBAPPS_APPS_DIR = '/opt/omamango/webapps/apps'
+
+_TAG_RE = re.compile(r'<[^>]*>')
+_icon_index = None
+
+CSS = """
+window {
+  background-color: transparent;
+}
+.popup-stack {
+  background-color: transparent;
+  padding: 0 12px 8px 12px;
+}
+.popup-card {
+  background-color: rgba(29, 32, 33, 0.96);
+  color: #ebdbb2;
+  font-family: 'JetBrains Mono', 'GeistMono Nerd Font', 'Symbols Nerd Font', monospace;
+  font-size: 11.5pt;
+  border-radius: 20px;
+  border: 2px solid rgba(216, 166, 87, 0.80);
+  padding: 0 12px 0 0;
+}
+.popup-content {
+  padding: 12px 6px 12px 16px;
+}
+.popup-card.urg-low {
+  border-color: #504945;
+}
+.popup-card.urg-normal {
+  border-color: rgba(216, 166, 87, 0.80);
+}
+.popup-card.urg-critical,
+.popup-card.cat-email-arrived,
+.popup-card.cat-device-error {
+  border-color: #ea6962;
+}
+.popup-card.cat-email,
+.popup-card.cat-calendar {
+  border-color: #7daea3;
+}
+.popup-card.cat-im {
+  border-color: #a9b665;
+}
+.popup-card.cat-transfer {
+  border-color: #89b482;
+}
+.popup-card.app-firefox {
+  border-color: #d3869b;
+}
+.popup-card.swipe-ready {
+  background-color: rgba(58, 34, 34, 0.94);
+  border-color: #ea6962;
+}
+.popup-app {
+  font-size: 9.8pt;
+  font-weight: bold;
+  color: #d8a657;
+}
+.popup-card.cat-email .popup-app,
+.popup-card.cat-calendar .popup-app { color: #7daea3; }
+.popup-card.cat-email-arrived .popup-app { color: #ea6962; }
+.popup-card.cat-im .popup-app { color: #a9b665; }
+.popup-card.cat-transfer .popup-app { color: #89b482; }
+.popup-card.cat-device-error .popup-app,
+.popup-card.urg-critical .popup-app { color: #ea6962; }
+.popup-card.app-firefox .popup-app { color: #d3869b; }
+.popup-summary {
+  font-weight: bold;
+  color: #ebdbb2;
+  font-size: 11.5pt;
+}
+.popup-body {
+  color: #bdae93;
+  font-size: 10.8pt;
+}
+.popup-dismiss {
+  min-width: 38px;
+  min-height: 38px;
+  padding: 0;
+  border-radius: 12px;
+  background-image: none;
+  background-color: rgba(40, 40, 40, 0.92);
+  color: #ea6962;
+  border: 1px solid rgba(234, 105, 98, 0.30);
+  box-shadow: none;
+  font-size: 13pt;
+  font-weight: bold;
+}
+.popup-dismiss:hover {
+  background-color: rgba(60, 40, 40, 0.95);
+  border-color: rgba(234, 105, 98, 0.65);
+}
+.popup-dismiss:active {
+  background-color: #ea6962;
+  color: #1d2021;
+  border-color: #ea6962;
+}
+.popup-progress trough {
+  min-height: 6px;
+  border-radius: 3px;
+  background-color: #3c3836;
+  border: none;
+}
+.popup-progress progress {
+  min-height: 6px;
+  border-radius: 3px;
+  background-color: #d8a657;
+  border: none;
+}
+.popup-card.app-progress .popup-progress progress {
+  background-color: #a9b665;
+}
+"""
+
+FDO_XML = """
+<node>
+  <interface name="org.freedesktop.Notifications">
+    <method name="GetCapabilities">
+      <arg name="capabilities" type="as" direction="out"/>
+    </method>
+    <method name="Notify">
+      <arg name="app_name" type="s" direction="in"/>
+      <arg name="replaces_id" type="u" direction="in"/>
+      <arg name="app_icon" type="s" direction="in"/>
+      <arg name="summary" type="s" direction="in"/>
+      <arg name="body" type="s" direction="in"/>
+      <arg name="actions" type="as" direction="in"/>
+      <arg name="hints" type="a{sv}" direction="in"/>
+      <arg name="expire_timeout" type="i" direction="in"/>
+      <arg name="id" type="u" direction="out"/>
+    </method>
+    <method name="CloseNotification">
+      <arg name="id" type="u" direction="in"/>
+    </method>
+    <method name="GetServerInformation">
+      <arg name="name" type="s" direction="out"/>
+      <arg name="vendor" type="s" direction="out"/>
+      <arg name="version" type="s" direction="out"/>
+      <arg name="spec_version" type="s" direction="out"/>
+    </method>
+    <signal name="NotificationClosed">
+      <arg name="id" type="u"/>
+      <arg name="reason" type="u"/>
+    </signal>
+    <signal name="ActionInvoked">
+      <arg name="id" type="u"/>
+      <arg name="action_key" type="s"/>
+    </signal>
+  </interface>
+</node>
+"""
+
+MAKO_XML = """
+<node>
+  <interface name="fr.emersion.Mako">
+    <method name="DismissNotifications">
+      <arg name="options" type="a{sv}" direction="in"/>
+    </method>
+    <method name="InvokeAction">
+      <arg name="id" type="u" direction="in"/>
+      <arg name="action" type="s" direction="in"/>
+    </method>
+    <method name="ListNotifications">
+      <arg name="notifications" type="aa{sv}" direction="out"/>
+    </method>
+    <method name="ListHistory">
+      <arg name="notifications" type="aa{sv}" direction="out"/>
+    </method>
+    <method name="Reload"/>
+    <method name="RestoreNotification"/>
+    <method name="SetMode">
+      <arg name="mode" type="s" direction="in"/>
+    </method>
+    <method name="SetModes">
+      <arg name="modes" type="as" direction="in"/>
+    </method>
+    <method name="ListModes">
+      <arg name="modes" type="as" direction="out"/>
+    </method>
+    <property name="Modes" type="as" access="read"/>
+    <property name="Notifications" type="aa{sv}" access="read"/>
+  </interface>
+</node>
+"""
+
+
+# ---------------------------------------------------------------- helpers
+
+def log(msg):
+    print(f'{NAME}: {msg}', file=sys.stderr, flush=True)
+
+
+def runtime_dir():
+    return os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}'
+
+
+def plain_text(s):
+    s = '' if s is None else str(s)
+    s = _TAG_RE.sub(' ', s)
+    s = html.unescape(s)
+    return ' '.join(s.split())
+
+
+def fire(*argv):
+    try:
+        subprocess.Popen(
+            list(argv),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except OSError as e:
+        log(f'exec failed {argv[0]}: {e}')
+
+
+def signal_waybar_badge():
+    try:
+        pidf = os.path.expanduser('~/.cache/omamango/state/waybar.pid')
+        p = int(open(pidf).read().strip())
+        os.kill(p, 42)  # SIGRTMIN+8
+    except Exception:
+        pass
+
+
+def mango_ipc(cmd):
+    sp = os.environ.get('MANGO_INSTANCE_SIGNATURE')
+    if not sp or not os.path.exists(sp):
+        socks = sorted(glob.glob(os.path.join(runtime_dir(), 'mango-*.sock')), key=os.path.getmtime)
+        sp = socks[-1] if socks else None
+    if not sp:
+        return None
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(0.8)
+    try:
+        s.connect(sp)
+        s.sendall((cmd + '\n').encode('utf-8'))
+        s.shutdown(socket.SHUT_WR)
+        chunks = []
+        while True:
+            b = s.recv(65536)
+            if not b:
+                break
+            chunks.append(b)
+        raw = b''.join(chunks).decode('utf-8', 'replace').strip()
+        if not raw:
+            return None
+        try:
+            return json.loads(raw)
+        except ValueError:
+            return raw
+    except Exception:
+        return None
+    finally:
+        s.close()
+
+
+def focus_mango_window(desktop_entry, app_name):
+    data = mango_ipc('get all-clients')
+    if not isinstance(data, dict):
+        return False
+    clients = data.get('clients') or []
+    needles = []
+    for raw in (desktop_entry, app_name):
+        s = (raw or '').strip().lower()
+        if s:
+            needles.append(s)
+            if s.startswith('webapp-'):
+                needles.append(s[len('webapp-'):])
+    if not needles:
+        return False
+    best = None
+    for c in clients:
+        if not isinstance(c, dict):
+            continue
+        aid = str(c.get('appid') or '').lower()
+        title = str(c.get('title') or '').lower()
+        for n in needles:
+            if aid == n or n in aid or (len(n) >= 3 and n in title):
+                best = c
+                break
+        if best is not None:
+            break
+    if best is None or best.get('id') is None:
+        return False
+    cid = int(best['id'])
+    mango_ipc(f'dispatch focusid client,{cid}')
+    return True
+
+
+def get_icon_index():
+    global _icon_index
+    if _icon_index is not None:
+        return _icon_index
+    idx = {}
+    for d in ICON_SEARCH_DIRS:
+        if not os.path.isdir(d):
+            continue
+        try:
+            for fn in os.listdir(d):
+                stem, ext = os.path.splitext(fn)
+                if ext.lower() not in ('.png', '.svg'):
+                    continue
+                k = stem.lower()
+                if k not in idx:
+                    idx[k] = os.path.join(d, fn)
+        except OSError:
+            continue
+    _icon_index = idx
+    return idx
+
+
+def pixbuf_from_image_data(img_tuple):
+    if not isinstance(img_tuple, (tuple, list)) or len(img_tuple) < 7:
+        return None
+    try:
+        w, h, rowstride, has_alpha, bps, channels, raw = img_tuple[:7]
+        if w <= 0 or h <= 0 or w > 4096 or h > 4096 or bps != 8:
+            return None
+        data = bytes(raw)
+        if len(data) < rowstride * (h - 1) + w * channels:
+            return None
+        pb = GdkPixbuf.Pixbuf.new_from_bytes(
+            GLib.Bytes.new(data), GdkPixbuf.Colorspace.RGB,
+            bool(has_alpha), int(bps), int(w), int(h), int(rowstride),
+        )
+        return pb.scale_simple(ICON_PX, ICON_PX, GdkPixbuf.InterpType.BILINEAR)
+    except Exception:
+        return None
+
+
+def pixbuf_from_path(path):
+    if not path:
+        return None
+    if path.startswith('file://'):
+        path = urllib.parse.unquote(urllib.parse.urlparse(path).path)
+    if not os.path.isfile(path):
+        return None
+    try:
+        return GdkPixbuf.Pixbuf.new_from_file_at_scale(path, ICON_PX, ICON_PX, True)
+    except Exception:
+        return None
+
+
+def resolve_pixbuf(app_icon, hints, app_name, desktop_entry):
+    for key in ('image-data', 'image_data', 'icon_data'):
+        if key in hints:
+            pb = pixbuf_from_image_data(hints[key])
+            if pb is not None:
+                return pb
+    for cand in (hints.get('image-path'), hints.get('image_path'), app_icon):
+        if isinstance(cand, str) and (cand.startswith('/') or cand.startswith('file://')):
+            pb = pixbuf_from_path(cand)
+            if pb is not None:
+                return pb
+    # Webapp profile icon
+    de = (desktop_entry or '').strip().lower()
+    if de.startswith('webapp-'):
+        wname = de[len('webapp-'):]
+        pdir = os.path.join(WEBAPPS_PROFILES, wname)
+        for ext in ('png', 'svg', 'webp', 'ico'):
+            pb = pixbuf_from_path(os.path.join(pdir, f'icon.{ext}'))
+            if pb is not None:
+                return pb
+    # Theme icon lookup
+    cands = []
+    if isinstance(app_icon, str) and app_icon and '/' not in app_icon:
+        cands.append(app_icon)
+    if desktop_entry:
+        cands.append(desktop_entry)
+        if de.startswith('webapp-'):
+            cands.append(de[len('webapp-'):])
+    if app_name:
+        cands.append(app_name)
+    idx = get_icon_index()
+    for raw in cands:
+        c = raw.strip().lower()
+        if c in idx:
+            pb = pixbuf_from_path(idx[c])
+            if pb is not None:
+                return pb
+    return None
+
+
+def compute_timeout_ms(urgency, category, expire_timeout):
+    """Match ~/.config/mako/config timeout rules (ignore-timeout=1)."""
+    cat = (category or '').strip().lower()
+    if cat in ('email', 'email.arrived', 'calendar', 'calendar.reminder'):
+        return 0
+    if cat == 'device.error':
+        return 15000
+    if cat == 'transfer.complete':
+        return 7000
+    if cat == 'presence.online':
+        return 2000
+    if urgency == 0:
+        return 3000
+    if urgency == 2:
+        return 15000
+    return 6000
+
+
+def set_class(widget, name, on):
+    ctx = widget.get_style_context()
+    if on:
+        ctx.add_class(name)
+    else:
+        ctx.remove_class(name)
+
+
+def safe_markup(text):
+    """Return valid Pango markup if text parses cleanly, else escaped text."""
+    s = '' if text is None else str(text)
+    if not s:
+        return ''
+    try:
+        Pango.parse_markup(s, -1, '\0')
+        return s
+    except GLib.Error:
+        return GLib.markup_escape_text(s)
+
+
+# ---------------------------------------------------------------- model
+
+class Notif:
+    def __init__(self, nid, app_name, app_icon, summary, body, actions_list, hints, expire_timeout):
+        self.id = int(nid)
+        self.app_name = str(app_name or '')
+        self.app_icon = str(app_icon or '')
+        self.summary = str(summary or '')
+        self.body = str(body or '')
+        self.actions = {}
+        for i in range(0, len(actions_list) - 1, 2):
+            self.actions[str(actions_list[i])] = str(actions_list[i + 1])
+        self.hints = hints or {}
+        self.desktop_entry = str(self.hints.get('desktop-entry') or '')
+        self.category = str(self.hints.get('category') or '')
+        urg = self.hints.get('urgency', 1)
+        try:
+            self.urgency = max(0, min(2, int(urg)))
+        except (TypeError, ValueError):
+            self.urgency = 1
+        self.progress = None
+        if 'value' in self.hints:
+            try:
+                pv = int(self.hints['value'])
+                if 0 <= pv <= 100:
+                    self.progress = pv
+            except (TypeError, ValueError):
+                pass
+        sync = self.hints.get('x-canonical-private-synchronous') or self.hints.get('synchronous')
+        self.sync_tag = str(sync).strip() if isinstance(sync, str) and sync.strip() else ''
+        self.timeout_ms = compute_timeout_ms(self.urgency, self.category, expire_timeout)
+        self.timer_id = 0
+        self.visible = True
+        self.created_at = time.time()
+        self.pixbuf = resolve_pixbuf(self.app_icon, self.hints, self.app_name, self.desktop_entry)
+
+    def to_mako_dict(self):
+        icon = self.app_icon or str(self.hints.get('image-path') or self.hints.get('image_path') or '')
+        return {
+            'id': GLib.Variant('u', self.id),
+            'app-name': GLib.Variant('s', self.app_name),
+            'app-icon': GLib.Variant('s', icon),
+            'category': GLib.Variant('s', self.category),
+            'desktop-entry': GLib.Variant('s', self.desktop_entry),
+            'summary': GLib.Variant('s', self.summary),
+            'body': GLib.Variant('s', self.body),
+            'urgency': GLib.Variant('y', self.urgency),
+            'actions': GLib.Variant('a{ss}', self.actions),
+        }
+
+
+# ---------------------------------------------------------------- daemon
+
+class NotifDaemon:
+    def __init__(self):
+        if not GtkLayerShell.is_supported():
+            raise RuntimeError('compositor does not support wlr-layer-shell')
+        display = Gdk.Display.get_default()
+        if display is None:
+            raise RuntimeError('no display (WAYLAND_DISPLAY unset?)')
+        self.monitor = display.get_primary_monitor() or display.get_monitor(0)
+        self.mon_w, self.mon_h = self._query_monitor_size()
+        self.next_id = 1
+        self.visible_list = []   # list[Notif], newest first
+        self.hidden_active = []  # dismissed/timed-out with actions still invokable from notif-drawer
+        self.history = []        # list[Notif], newest first (for makoctl history / restore)
+        self.modes = ['default']
+        self.conn = None
+        self.fdo_reg_id = 0
+        self.mako_reg_id = 0
+
+        screen = Gdk.Screen.get_default()
+        prov = Gtk.CssProvider()
+        prov.load_from_data(CSS.encode())
+        Gtk.StyleContext.add_provider_for_screen(
+            screen, prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
+        screen.connect('size-changed', lambda *_: GLib.idle_add(self._on_resize))
+        screen.connect('monitors-changed', lambda *_: GLib.idle_add(self._on_resize))
+
+        self.win = self._build_window()
+
+    def _query_monitor_size(self):
+        data = mango_ipc('get all-monitors') or {}
+        for m in data.get('monitors', []):
+            if m.get('active'):
+                return int(m['width']), int(m['height'])
+        if self.monitor is not None:
+            geo = self.monitor.get_geometry()
+            return geo.width, geo.height
+        return 1224, 924
+
+    def _popup_width(self):
+        return min(480, max(280, self.mon_w - 24))
+
+    def _top_margin(self):
+        return 52 if self.mon_w < 760 else 58
+
+    def _build_window(self):
+        win = Gtk.Window()
+        win.set_decorated(False)
+        win.set_app_paintable(True)
+        visual = Gdk.Screen.get_default().get_rgba_visual()
+        if visual is not None:
+            win.set_visual(visual)
+        GtkLayerShell.init_for_window(win)
+        GtkLayerShell.set_namespace(win, 'notifications')
+        GtkLayerShell.set_layer(win, GtkLayerShell.Layer.OVERLAY)
+        if self.monitor is not None:
+            GtkLayerShell.set_monitor(win, self.monitor)
+        GtkLayerShell.set_exclusive_zone(win, -1)
+        GtkLayerShell.set_keyboard_mode(win, GtkLayerShell.KeyboardMode.NONE)
+        GtkLayerShell.set_anchor(win, GtkLayerShell.Edge.TOP, True)
+        GtkLayerShell.set_margin(win, GtkLayerShell.Edge.TOP, self._top_margin())
+
+        self.stack_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.stack_box.get_style_context().add_class('popup-stack')
+        win.add(self.stack_box)
+        return win
+
+    def _on_resize(self):
+        self.mon_w, self.mon_h = self._query_monitor_size()
+        GtkLayerShell.set_margin(self.win, GtkLayerShell.Edge.TOP, self._top_margin())
+        if self.visible_list:
+            self._render()
+        return False
+
+    # -- D-Bus setup
+
+    def start_dbus(self):
+        self.fdo_info = Gio.DBusNodeInfo.new_for_xml(FDO_XML).interfaces[0]
+        self.mako_info = Gio.DBusNodeInfo.new_for_xml(MAKO_XML).interfaces[0]
+        Gio.bus_own_name(
+            Gio.BusType.SESSION,
+            'org.freedesktop.Notifications',
+            Gio.BusNameOwnerFlags.REPLACE | Gio.BusNameOwnerFlags.ALLOW_REPLACEMENT,
+            self._on_bus_acquired,
+            self._on_name_acquired,
+            self._on_name_lost,
+        )
+
+    def _on_bus_acquired(self, conn, _name):
+        self.conn = conn
+        self.fdo_reg_id = conn.register_object(
+            '/org/freedesktop/Notifications',
+            self.fdo_info,
+            self._handle_fdo_call,
+            None,
+            None,
+        )
+        self.mako_reg_id = conn.register_object(
+            '/fr/emersion/Mako',
+            self.mako_info,
+            self._handle_mako_call,
+            self._handle_mako_get_prop,
+            None,
+        )
+
+    def _on_name_acquired(self, _conn, name):
+        log(f'acquired {name}')
+
+    def _on_name_lost(self, _conn, name):
+        log(f'lost {name}; exiting')
+        Gtk.main_quit()
+
+    def _emit_closed(self, nid, reason):
+        if self.conn is None:
+            return
+        try:
+            self.conn.emit_signal(
+                None,
+                '/org/freedesktop/Notifications',
+                'org.freedesktop.Notifications',
+                'NotificationClosed',
+                GLib.Variant('(uu)', (int(nid), int(reason))),
+            )
+        except Exception as e:
+            log(f'emit NotificationClosed failed: {e}')
+
+    def _emit_action(self, nid, action_key):
+        if self.conn is None:
+            return
+        try:
+            self.conn.emit_signal(
+                None,
+                '/org/freedesktop/Notifications',
+                'org.freedesktop.Notifications',
+                'ActionInvoked',
+                GLib.Variant('(us)', (int(nid), str(action_key))),
+            )
+        except Exception as e:
+            log(f'emit ActionInvoked failed: {e}')
+
+    def _emit_mako_props_changed(self, names):
+        if self.conn is None:
+            return
+        try:
+            self.conn.emit_signal(
+                None,
+                '/fr/emersion/Mako',
+                'org.freedesktop.DBus.Properties',
+                'PropertiesChanged',
+                GLib.Variant('(sa{sv}as)', ('fr.emersion.Mako', {}, list(names))),
+            )
+        except Exception:
+            pass
+
+    # -- D-Bus handlers: org.freedesktop.Notifications
+
+    def _handle_fdo_call(self, _conn, _sender, _path, _iface, method, params, invocation):
+        try:
+            if method == 'GetCapabilities':
+                caps = ['body', 'body-markup', 'actions', 'icon-static', 'persistence', 'action-icons']
+                invocation.return_value(GLib.Variant('(as)', (caps,)))
+            elif method == 'GetServerInformation':
+                invocation.return_value(GLib.Variant('(ssss)', (NAME, 'omamango', '1.0', '1.2')))
+            elif method == 'Notify':
+                app_name, replaces_id, app_icon, summary, body, actions, raw_hints, expire_timeout = params.unpack()
+                nid = self.add_notification(
+                    app_name, replaces_id, app_icon, summary, body, actions, raw_hints, expire_timeout,
+                )
+                invocation.return_value(GLib.Variant('(u)', (nid,)))
+            elif method == 'CloseNotification':
+                (nid,) = params.unpack()
+                self.close_notification(nid, reason=3)
+                invocation.return_value(None)
+            else:
+                invocation.return_dbus_error('org.freedesktop.DBus.Error.UnknownMethod', method)
+        except Exception as e:
+            log(f'fdo {method} error: {e}')
+            invocation.return_dbus_error('org.freedesktop.DBus.Error.Failed', str(e))
+
+    # -- D-Bus handlers: fr.emersion.Mako
+
+    def _all_active_for_mako(self):
+        return self.visible_list + self.hidden_active
+
+    def _handle_mako_get_prop(self, _conn, _sender, _path, _iface, prop_name):
+        if prop_name == 'Modes':
+            return GLib.Variant('as', list(self.modes))
+        if prop_name == 'Notifications':
+            return GLib.Variant('aa{sv}', [n.to_mako_dict() for n in self._all_active_for_mako()])
+        return None
+
+    def _handle_mako_call(self, _conn, _sender, _path, _iface, method, params, invocation):
+        try:
+            if method == 'ListNotifications':
+                items = [n.to_mako_dict() for n in self._all_active_for_mako()]
+                invocation.return_value(GLib.Variant('(aa{sv})', (items,)))
+            elif method == 'ListHistory':
+                items = [n.to_mako_dict() for n in self.history]
+                invocation.return_value(GLib.Variant('(aa{sv})', (items,)))
+            elif method == 'ListModes':
+                invocation.return_value(GLib.Variant('(as)', (list(self.modes),)))
+            elif method == 'SetMode':
+                (mode,) = params.unpack()
+                self.modes = [str(mode)] if mode else ['default']
+                self._apply_modes()
+                invocation.return_value(None)
+            elif method == 'SetModes':
+                (modes,) = params.unpack()
+                self.modes = [str(m) for m in modes] or ['default']
+                self._apply_modes()
+                invocation.return_value(None)
+            elif method == 'InvokeAction':
+                nid, action = params.unpack()
+                self.invoke_action(int(nid), str(action))
+                invocation.return_value(None)
+            elif method == 'DismissNotifications':
+                (opts,) = params.unpack()
+                opts = opts or {}
+                if opts.get('all'):
+                    for n in list(self.visible_list) + list(self.hidden_active):
+                        self.dismiss_popup(n.id, keep_actions=False)
+                elif 'id' in opts and int(opts['id']) > 0:
+                    nid = int(opts['id'])
+                    if any(n.id == nid for n in self.visible_list):
+                        self.dismiss_popup(nid, keep_actions=True)
+                    else:
+                        self.close_notification(nid, reason=2)
+                elif self.visible_list:
+                    self.dismiss_popup(self.visible_list[0].id, keep_actions=True)
+                invocation.return_value(None)
+            elif method == 'RestoreNotification':
+                if self.history:
+                    n = self.history.pop(0)
+                    n.visible = True
+                    self.visible_list.insert(0, n)
+                    self._arm_timer(n)
+                    self._render()
+                invocation.return_value(None)
+            elif method == 'Reload':
+                self._render()
+                invocation.return_value(None)
+            else:
+                invocation.return_dbus_error('org.freedesktop.DBus.Error.UnknownMethod', method)
+        except Exception as e:
+            log(f'mako {method} error: {e}')
+            invocation.return_dbus_error('org.freedesktop.DBus.Error.Failed', str(e))
+
+    def _apply_modes(self):
+        if DND_MODE in self.modes:
+            self.win.hide()
+        elif self.visible_list:
+            self._render()
+        self._emit_mako_props_changed(['Modes'])
+
+    # -- lifecycle
+
+    def _cancel_timer(self, n):
+        if n.timer_id:
+            try:
+                GLib.source_remove(n.timer_id)
+            except Exception:
+                pass
+            n.timer_id = 0
+
+    def _arm_timer(self, n):
+        self._cancel_timer(n)
+        if n.timeout_ms > 0:
+            def on_expire(nid=n.id):
+                self.dismiss_popup(nid, keep_actions=True, reason=1)
+                return False
+            n.timer_id = GLib.timeout_add(n.timeout_ms, on_expire)
+
+    def _find_by_id(self, nid):
+        for lst in (self.visible_list, self.hidden_active):
+            for n in lst:
+                if n.id == nid:
+                    return n, lst
+        return None, None
+
+    def _find_by_sync(self, app_name, sync_tag):
+        if not sync_tag:
+            return None, None
+        for lst in (self.visible_list, self.hidden_active):
+            for n in lst:
+                if n.sync_tag == sync_tag and n.app_name == app_name:
+                    return n, lst
+        return None, None
+
+    def _push_history(self, n):
+        self.history = [x for x in self.history if x.id != n.id]
+        self.history.insert(0, n)
+        if len(self.history) > MAX_HISTORY:
+            self.history = self.history[:MAX_HISTORY]
+
+    def add_notification(self, app_name, replaces_id, app_icon, summary, body, actions, hints, expire_timeout):
+        existing = None
+        existing_list = None
+        if replaces_id and int(replaces_id) > 0:
+            existing, existing_list = self._find_by_id(int(replaces_id))
+        sync = (hints or {}).get('x-canonical-private-synchronous') or (hints or {}).get('synchronous')
+        sync_tag = str(sync).strip() if isinstance(sync, str) and sync.strip() else ''
+        if existing is None and sync_tag:
+            existing, existing_list = self._find_by_sync(str(app_name or ''), sync_tag)
+
+        if existing is not None:
+            nid = existing.id
+            self._cancel_timer(existing)
+            existing_list.remove(existing)
+        else:
+            nid = self.next_id
+            self.next_id += 1
+
+        n = Notif(nid, app_name, app_icon, summary, body, actions or [], hints or {}, expire_timeout)
+
+        if DND_MODE in self.modes:
+            n.visible = False
+            if n.actions:
+                self._stash_hidden(n)
+            else:
+                self._push_history(n)
+                self._emit_closed(n.id, 2)
+        else:
+            self.visible_list.insert(0, n)
+            self._arm_timer(n)
+            self._render()
+
+        self._emit_mako_props_changed(['Notifications'])
+        return nid
+
+    def _stash_hidden(self, n):
+        self.hidden_active = [x for x in self.hidden_active if x.id != n.id]
+        self.hidden_active.insert(0, n)
+        while len(self.hidden_active) > MAX_HIDDEN_ACTIONS:
+            evicted = self.hidden_active.pop()
+            self._push_history(evicted)
+            self._emit_closed(evicted.id, 2)
+
+    def dismiss_popup(self, nid, keep_actions=True, reason=2):
+        """Dismiss popup from screen while leaving notification unhandled in notif_store."""
+        n, lst = self._find_by_id(nid)
+        if n is None:
+            return
+        self._cancel_timer(n)
+        lst.remove(n)
+        n.visible = False
+        if keep_actions and n.actions:
+            # Keep D-Bus action invokable if user later opens notif-drawer and taps it
+            self._stash_hidden(n)
+        else:
+            self._push_history(n)
+            self._emit_closed(n.id, reason)
+        self._render()
+        self._emit_mako_props_changed(['Notifications'])
+
+    def close_notification(self, nid, reason=3):
+        n, lst = self._find_by_id(nid)
+        if n is None:
+            return
+        self._cancel_timer(n)
+        lst.remove(n)
+        n.visible = False
+        self._push_history(n)
+        self._emit_closed(n.id, reason)
+        self._render()
+        self._emit_mako_props_changed(['Notifications'])
+
+    def invoke_action(self, nid, action_key):
+        n, lst = self._find_by_id(nid)
+        if n is None:
+            return False
+        self._cancel_timer(n)
+        lst.remove(n)
+        n.visible = False
+        self._push_history(n)
+        self._emit_action(n.id, action_key)
+        self._emit_closed(n.id, 2)
+        self._render()
+        self._emit_mako_props_changed(['Notifications'])
+        return True
+
+    def _mark_store_handled(self, n):
+        """Best-effort mark matching newest unhandled record in notif_store as handled."""
+        if notif_store is None:
+            return
+        try:
+            recs = notif_store.load_all()
+            handled = notif_store.get_handled()
+            want_title = plain_text(n.summary)
+            want_app = (n.app_name or '').strip().lower()
+            want_de = (n.desktop_entry or '').strip().lower()
+            for r in recs:
+                rid = r.get('id')
+                if not rid or rid in handled:
+                    continue
+                if plain_text(r.get('title')) != want_title:
+                    continue
+                r_app = str(r.get('app') or '').strip().lower()
+                r_aid = str(r.get('app_id') or '').strip().lower()
+                r_t = float(r.get('t') or 0)
+                if (r_app == want_app or (want_de and r_aid == want_de)
+                        or abs(r_t - n.created_at) <= 5.0):
+                    notif_store.set_handled(rid, True)
+                    signal_waybar_badge()
+                    return
+        except Exception as e:
+            log(f'mark handled failed: {e}')
+
+    def open_popup(self, nid):
+        """Tap action on popup: open the notification and mark it handled."""
+        n, _ = self._find_by_id(nid)
+        if n is None:
+            return
+        opened = False
+        if 'default' in n.actions:
+            opened = self.invoke_action(nid, 'default')
+        elif 'open' in n.actions:
+            opened = self.invoke_action(nid, 'open')
+        elif len(n.actions) == 1:
+            key = next(iter(n.actions))
+            opened = self.invoke_action(nid, key)
+        else:
+            self.close_notification(nid, reason=2)
+            de = (n.desktop_entry or '').strip()
+            if de.startswith('webapp-'):
+                wname = de[len('webapp-'):]
+                if os.path.isfile(os.path.join(WEBAPPS_APPS_DIR, f'{wname}.env')):
+                    fire('/opt/omamango/webapps/webapp-launch', wname)
+                    opened = True
+            if not opened:
+                opened = focus_mango_window(de, n.app_name)
+        self._mark_store_handled(n)
+
+    # -- rendering
+
+    def _render(self):
+        for child in self.stack_box.get_children():
+            child.destroy()
+
+        shown = self.visible_list[:MAX_VISIBLE]
+        if not shown or DND_MODE in self.modes:
+            self.win.hide()
+            return
+
+        card_w = self._popup_width()
+        for n in shown:
+            self.stack_box.pack_start(self._build_card(n, card_w), False, False, 0)
+
+        GtkLayerShell.set_margin(self.win, GtkLayerShell.Edge.TOP, self._top_margin())
+        self.win.set_size_request(card_w + 24, -1)
+        self.win.show_all()
+        self.win.resize(card_w + 24, 1)
+
+    def _app_label_text(self, n):
+        cat = n.category.lower()
+        app = n.app_name or n.desktop_entry or 'Notification'
+        if cat in ('email', 'email.arrived'):
+            return f'󰇮 {app}'
+        if cat in ('calendar', 'calendar.reminder'):
+            return f' {app}'
+        if cat == 'im.received':
+            return f'󰍡 {app}'
+        if app_glyph_lookup is not None:
+            try:
+                g = app_glyph_lookup(app, n.desktop_entry) or ''
+                if g:
+                    return f'{g} {app}'
+            except Exception:
+                pass
+        return app
+
+    def _card_classes(self, n):
+        cls = ['popup-card']
+        if n.urgency == 0:
+            cls.append('urg-low')
+        elif n.urgency == 2:
+            cls.append('urg-critical')
+        else:
+            cls.append('urg-normal')
+        cat = n.category.lower()
+        if cat == 'email':
+            cls.append('cat-email')
+        elif cat == 'email.arrived':
+            cls.append('cat-email-arrived')
+        elif cat in ('calendar', 'calendar.reminder'):
+            cls.append('cat-calendar')
+        elif cat == 'im.received':
+            cls.append('cat-im')
+        elif cat == 'transfer.complete':
+            cls.append('cat-transfer')
+        elif cat == 'device.error':
+            cls.append('cat-device-error')
+        alow = n.app_name.lower()
+        if alow == 'firefox':
+            cls.append('app-firefox')
+        elif alow == 'progress':
+            cls.append('app-progress')
+        return cls
+
+    def _build_card(self, n, card_w):
+        card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        card.set_size_request(card_w, -1)
+        ctx = card.get_style_context()
+        for c in self._card_classes(n):
+            ctx.add_class(c)
+
+        # Left + middle area inside EventBox -> tap opens, swipe left/right/up dismisses (leaves unhandled)
+        eb = Gtk.EventBox()
+        eb.set_visible_window(False)
+        eb.set_hexpand(True)
+        eb.add_events(
+            Gdk.EventMask.BUTTON_PRESS_MASK
+            | Gdk.EventMask.BUTTON_RELEASE_MASK
+            | Gdk.EventMask.POINTER_MOTION_MASK
+            | Gdk.EventMask.TOUCH_MASK
+        )
+
+        content = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        content.set_hexpand(True)
+        content.get_style_context().add_class('popup-content')
+
+        if n.pixbuf is not None:
+            img = Gtk.Image.new_from_pixbuf(n.pixbuf)
+            img.set_valign(Gtk.Align.CENTER)
+            content.pack_start(img, False, False, 0)
+
+        col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        col.set_hexpand(True)
+        col.set_valign(Gtk.Align.CENTER)
+
+        app_lbl = Gtk.Label(label=self._app_label_text(n))
+        app_lbl.set_xalign(0)
+        app_lbl.set_single_line_mode(True)
+        app_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        app_lbl.get_style_context().add_class('popup-app')
+        col.pack_start(app_lbl, False, False, 0)
+
+        if n.summary:
+            sum_lbl = Gtk.Label()
+            sum_lbl.set_markup(safe_markup(n.summary))
+            sum_lbl.set_xalign(0)
+            sum_lbl.set_line_wrap(True)
+            sum_lbl.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            sum_lbl.set_lines(2)
+            sum_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            sum_lbl.set_max_width_chars(38)
+            sum_lbl.get_style_context().add_class('popup-summary')
+            col.pack_start(sum_lbl, False, False, 0)
+
+        if n.body:
+            body_lbl = Gtk.Label()
+            body_lbl.set_markup(safe_markup(n.body))
+            body_lbl.set_xalign(0)
+            body_lbl.set_line_wrap(True)
+            body_lbl.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            body_lbl.set_lines(3)
+            body_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            body_lbl.set_max_width_chars(38)
+            body_lbl.get_style_context().add_class('popup-body')
+            col.pack_start(body_lbl, False, False, 0)
+
+        if n.progress is not None:
+            pbar = Gtk.ProgressBar()
+            pbar.set_fraction(max(0.0, min(1.0, n.progress / 100.0)))
+            pbar.set_margin_top(4)
+            pbar.get_style_context().add_class('popup-progress')
+            col.pack_start(pbar, False, False, 0)
+
+        content.pack_start(col, True, True, 0)
+        eb.add(content)
+        self._attach_gestures(eb, card, n.id)
+        card.pack_start(eb, True, True, 0)
+
+        # Right-side Dismiss button (leaves notification unhandled)
+        dismiss_btn = Gtk.Button(label='✕')
+        dismiss_btn.set_tooltip_text('Dismiss popup (keep unhandled)')
+        dismiss_btn.set_valign(Gtk.Align.CENTER)
+        dismiss_btn.set_can_focus(False)
+        dismiss_btn.get_style_context().add_class('popup-dismiss')
+        dismiss_btn.connect('clicked', lambda _b, nid=n.id: self.dismiss_popup(nid, keep_actions=True))
+        card.pack_end(dismiss_btn, False, False, 0)
+
+        return card
+
+    def _attach_gestures(self, eb, card, nid):
+        """Tap -> open; swipe left, right, or up -> dismiss (leaving unhandled)."""
+        drag = Gtk.GestureDrag.new(eb)
+        eb._drag = drag  # keep gesture alive with widget
+
+        def is_swipe(dx, dy):
+            horiz = abs(dx) >= SWIPE_DX and abs(dy) <= SWIPE_DY_MAX
+            up = dy <= -SWIPE_UP_DY and abs(dy) > abs(dx)
+            return horiz or up
+
+        def on_update(_g, dx, dy):
+            ready = is_swipe(dx, dy)
+            set_class(card, 'swipe-ready', ready)
+            if abs(dx) > 12 and abs(dx) >= abs(dy):
+                card.set_opacity(max(0.32, 1.0 - abs(dx) / 170.0))
+            elif dy < -12 and abs(dy) > abs(dx):
+                card.set_opacity(max(0.32, 1.0 - abs(dy) / 120.0))
+            else:
+                card.set_opacity(1.0)
+
+        def on_end(_g, dx, dy):
+            card.set_opacity(1.0)
+            set_class(card, 'swipe-ready', False)
+            if is_swipe(dx, dy):
+                self.dismiss_popup(nid, keep_actions=True)
+            elif abs(dx) <= TAP_SLOP and abs(dy) <= TAP_SLOP:
+                self.open_popup(nid)
+
+        def on_cancel(_g, _seq):
+            card.set_opacity(1.0)
+            set_class(card, 'swipe-ready', False)
+
+        drag.connect('drag-update', on_update)
+        drag.connect('drag-end', on_end)
+        drag.connect('cancel', on_cancel)
+
+
+def main():
+    daemon = NotifDaemon()
+    daemon.start_dbus()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            from gi.repository import GLibUnix
+            GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, sig, lambda: (Gtk.main_quit(), GLib.SOURCE_CONTINUE)[1])
+        except Exception:
+            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, lambda: (Gtk.main_quit(), GLib.SOURCE_CONTINUE)[1])
+    Gtk.main()
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

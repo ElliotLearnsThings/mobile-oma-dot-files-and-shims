@@ -1,0 +1,1578 @@
+face "inkpad" {
+  // A drawing pad and a PDF reader on one page, left of the workspace face.
+  //   start    the logo, a name for a new drawing, + new / open… / phone…, and what was open lately
+  //   tabs     drawings (✎) and PDFs (▤) side by side in one bar; one of each shows at a time
+  //   split    the PDF above the pad (side by side when the screen is wide, pad on the right). Drag the divider to share
+  //            the room; drag it (or flick it) to an edge to focus on one; tap it for half and half.
+  //            Focused, the thin bar at the edge brings the other back: tap it or drag it in.
+  //   pad      pen, eraser (whole strokes) and select (drag a box, then drag the box to move it, or ⌫);
+  //            two fingers pan and pinch to zoom (a flick glides on, less the more the pinch zoomed, and zoom
+  //            eases back inside its limits);
+  //            the − 100% + chip zooms in steps, its % fits the drawing or goes back to 100%, all eased;
+  //            ↶ takes back your last stroke. Every stroke is saved as it's drawn.
+  //   ⇪        export: PNG (to Pictures/Inkpad, at 1–3×), PDF or SVG (to Documents/Inkpad/exports), on paper,
+  //            white, dark or no background; save or share. In ≡ on the bar, ⇪ in the no-distraction pill.
+  //   ✦ jev    (mail.py's classifier) looks at the drawing, names it and picks the best of your note
+  //            folders for it, with the PDF beside it as context. New drawings start as untitled-…; when you
+  //            leave one (another tab, ⌂), jev names and files it in the background; ✦ does it now. Each save also writes an .svg
+  //            next to the .ink.json, so the notes show up in Obsidian.
+  //   ⇣        PDFs exported from nvim (md2pdf's :Md2PdfExport, <leader>mE, or :Md2PdfAuto on every :w):
+  //            each export opens here by itself (or reloads, if it's the PDF showing); the ⇣ tab, the
+  //            ⇣ in the no-distraction pill and "⇣ from nvim" on the start screen (the latest 3) list them;
+  //            swipe one sideways to take it off the list (the PDF stays). open… has a ⇣ nvim folder tab.
+  //   ⛶        no-distraction mode (the face starts in it; ⤡ in the pill leaves it): bars and status bar go, the page covers the wallpaper at 80%
+  //            (the slider in the floating pill changes it), only the tools stay, in a small pill.
+  //   ✦ ask    in open…: a search in words for Claude (Haiku), over Obsidian, Inkpad and md2pdf: notes, text in
+  //            PDFs (with pages) and drawings (it looks at them as pictures); "rename …" renames. 📱 on lets
+  //            it search the phone's shared folders too (where the vault's own files are), through a mirror.
+  //            .md notes open in Obsidian. ~/.config/omalauncher/inkpad/ask.py.
+  // Helpers: ~/.config/omalauncher/inkpad/ink.py, and the reusable file explorer in
+  // ~/.config/omalauncher/kit/file-explorer (owl-fs.py, plus the FileExplorer block below).
+  meta { owl: 29 }
+  page: -1
+  requires { pacman: ["python", "poppler"] }
+  padding: 0
+  statusBar: !zen
+  // home holds still while working on a pad or PDF (no page turn, swipe up or long press), so strokes and PDF swipes stay here;
+  // the padlock button toggles it (and cycles it back on after Back or the launcher's [ unlock ] chip let go)
+  lock: locked
+  background: zen ? alpha(background, zenA) : transparent
+
+  let ink = "python3 ~/.config/omalauncher/inkpad/ink.py"
+
+  // ── where we are ──
+  state view = "home" persist          // "home" (start screen) or "work"
+  state tabs = [] persist              // [{k: "pad" | "pdf", p: path, n: name}]
+  state padP = "" persist              // the drawing showing
+  state pdfP = "" persist              // the PDF showing
+  state mode = "split" persist         // "split", "pad" or "pdf"
+  state ratio = 0.55 persist           // the pad's share of the room in split
+  state zen = true                     // starts in no-distraction mode, full screen
+  state zenA = 0.8 persist             // how much the no-distraction page covers the wallpaper
+  state holdLock = true                // toggleable screen lock while working (false lets swipes turn the page)
+  state toOpen = ""
+  state toast = ""
+  state busy = ""
+  state menu = ""                      // "" | "file" | "more" | "export" | "zenOpts" | "zenExport" | "zenTabs" | "zenSave"
+  state xOpen = false                  // the ⇣ exports list
+  state xDrag = 0                      // how far an export row is swiped
+  state xDragging = ""                 // which one
+  state xGone = []                     // swiped away, hidden until exports.json catches up
+
+  // ── the pad ──
+  state tool = "pen"
+  state pen = "foreground" persist
+  state penW = 3 persist
+  state grid = "lines" persist         // "lines", "dots" or "none"
+  state chunks = []                    // [{b: [x0,y0,x1,y1], s: [...]}] up to 200 strokes/chunk (no 1000-stroke list cap)
+  state chunksV = 0                    // ensures open pad reloads into chunks after hot-reload
+  state cur = []
+  state smPt = null                    // running EMA-smoothed pen position while drawing
+  state mine = []                      // ids drawn here this time, newest last, for ↶
+  state panX = 0
+  state panY = 0
+  state panning = false
+  state zoom = 1                       // drawing units → screen: strokes are stored unzoomed
+  state aZ = 1                         // where an eased zoom/pan is heading
+  state aX = 0
+  state aY = 0
+  state anim = false
+  state vX = 0                         // the pan's speed, for the glide after a flick
+  state vY = 0
+  state glide = false
+  state prevPan = null                 // the fingers' midpoint last frame, for the flick's speed
+  state pinchZ0 = 1                    // the zoom when two fingers came down
+  state lastDist = 0
+  state xFmt = "png" persist           // export: png, pdf or svg
+  state xBg = "paper" persist          // paper, white, dark or none
+  state xScale = 2 persist
+  state lastMid = null
+  state down = false
+  state eraserAt = null
+  state erased = []
+  state sel = []
+  state selBox = null
+  state selMoving = false
+  state selStart = [0, 0]
+  state selDX = 0
+  state selDY = 0
+  state peek = 0
+  state twoMoved = 0                   // how far two fingers moved: little, and it was a tap (fullscreen)
+  state delTarget = ""                 // the drawing the delete warning asks about
+  state deleting = ""
+  state pdfPg = 0 persist              // where the PDF is scrolled to, in pages (0 = top of page 1)
+  state pdfPos = [] persist            // [{p: path, g: pages}]: each PDF's place, kept across tabs and restarts
+  state pgV = 0                        // the PDF's scroll speed (pages a second) for the glide after a flick
+  state pgl = false
+  state voiceOn = false persist        // read the feedback aloud (Piper, ~/.local/bin/speak) or just show it
+  state fbBusy = false
+  state fbText = ""
+  state swX = 0                        // how far a finger moved over the PDF: sideways swipes make it big or small
+  state swY = 0
+
+  // ── results of commands ──
+  state loadOut = null
+  state pdfOut = null
+  source said = android.speech
+  source res = file("~/.cache/inkpad/result.json") json
+
+  // what nvim's md2pdf exported (ink.py export writes it), newest first: {last, items: [{p, n, src, at}]}
+  source exports = file("~/.local/state/inkpad/exports.json") json
+  let xItems = (exports.items ?? []).filter(x => !contains(xGone, x.p))
+  source recent = cmd(view == "home" ? "${ink} recent" : "echo null") json
+
+  let wide = (tileWidth ?? 0) > (tileHeight ?? 1)
+  let bodyH = max((tileHeight ?? 700) - (zen ? 0 : 108), 200)
+  let eff = padP == "" ? "pdf" : pdfP == "" ? "pad" : mode
+  let padTab = find(tabs, t => t.p == padP)
+  let pdfTab = find(tabs, t => t.p == pdfP)
+  let pdfInfo = pdfOut ? parseJson(pdfOut) : null
+  let pdfDir = (pdfInfo && pdfInfo.ok) ? pdfInfo.dir : "~/.cache/inkpad/none"
+  source readyTxt = file("${pdfDir}/ready")
+  let pdfReady = min(num(readyTxt, 0), pdfInfo.n ?? 0)
+  let pal = {foreground: foreground, accent: accent, red: red, green: green, yellow: yellow, blue: blue}
+  let penColors = ["foreground", "accent", "red", "green", "yellow", "blue"]
+  let gs = 28
+  let er = 14
+  let strokeCount = sum(chunks, ch => len(ch.s))
+  let selBB = len(sel) == 0 ? null : reduce(chunks, (m, ch) => reduce(ch.s.filter(s => contains(sel, s.id)), (mm, s) => [min(mm[0], s.b[0]), min(mm[1], s.b[1]), max(mm[2], s.b[2]), max(mm[3], s.b[3])], m), [99999, 99999, -99999, -99999])
+  // the look of home's tiles, or nothing but the page in no-distraction mode
+  let fullW = tileWidth ?? 400
+  let locked = holdLock && view == "work" && (padP != "" || pdfP != "") && !fxOpen && delTarget == ""
+  // the launcher's "screen locked [ unlock ]" chip sits at the top middle: keep that part of the bar free
+  let chipGap = locked && !zen ? 240 : 0
+  let showModes = padP != "" && pdfP != "" && !(locked && fullW < 700)
+  let availW = fullW - (zen ? 0 : 2 * gapsOut)
+  let padW = wide && eff == "split" ? (availW - 18) * ratio : availW
+  let pdfW = wide && eff == "split" ? (availW - 18) * (1 - ratio) : availW
+  let tabRoom = max(int(((chipGap > 0 ? fullW / 2 - chipGap / 2 : fullW - (showModes ? 126 : 0) - 44) - 2 * gapsOut - 56 - 40) / 150), 1)
+  let shownTabs = tabs
+  let paneBg = zen ? transparent : alpha(background, tileOpacity)
+  let paneFrost = zen ? 0 : tileFrost
+  let paneBorder = zen ? 0 : borderWidth
+  let minZ = 0.25
+  let maxZ = 6
+  // the pad's size on screen, near enough to zoom around its middle
+  let padH = max((eff == "split" && !wide ? (bodyH - 18) * ratio : eff == "pad" && pdfP != "" ? bodyH - 22 : bodyH) - (zen ? 0 : 44), 100)
+  let inkBB = len(chunks) == 0 ? null : reduce(chunks, (m, ch) => [min(m[0], ch.b[0]), min(m[1], ch.b[1]), max(m[2], ch.b[2]), max(m[3], ch.b[3])], [99999, 99999, -99999, -99999])
+  let fitZ = inkBB == null ? 1 : clamp(min((padW - 64) / max(inkBB[2] - inkBB[0], 1), (padH - 64) / max(inkBB[3] - inkBB[1], 1)), minZ, 3)
+  // only on-screen chunks and strokes are drawn; chunks hold <= 200 strokes each, so no 1000-item list limit
+  let vx0 = -panX / zoom - 40
+  let vx1 = (padW - panX) / zoom + 40
+  let vy0 = -panY / zoom - 40
+  let vy1 = (padH - panY) / zoom + 40
+  let pdfMx = zen ? 0 : 6
+  let pdfH = max(eff == "split" && !wide ? (bodyH - 18) * (1 - ratio) : eff == "pdf" && padP != "" ? bodyH - 22 : bodyH, 100)
+  let ph = (pdfInfo && pdfInfo.ok) ? max(pdfW - 2 * pdfMx, 40) * pdfInfo.aspect + 8 : 800
+  let pgTotal = max(pdfReady, (pdfInfo && pdfInfo.ok) ? (pdfInfo.n ?? 0) : 0)
+  let pgMax = max(pgTotal - (pdfH - 2 * pdfMx + 8) / ph, 0)
+  let curPg = clamp(pdfPg, 0, pgMax)
+  let pgI = max(int(curPg) - 1, 0)
+  let pgSpan = min(max(int(pdfH / ph) + 3, 4), 10)
+  let gStep = gs * zoom * (zoom < 0.5 ? (zoom < 0.3 ? 4 : 2) : 1)
+  let gOX = ((panX % gStep) + gStep) % gStep
+  let gOY = ((panY % gStep) + gStep) % gStep
+
+  // ── opening a file: tab it, show it ──
+  on toOpen {
+    if value != "" {
+      let p = value
+      let isPdf = endsWith(lower(p), ".pdf")
+      let nm = replace(replace(last(split(p, "/")), ".ink.json", ""), ".pdf", "")
+      if find(tabs, t => t.p == p) == null { tabs = tabs + [{k: isPdf ? "pdf" : "pad", p: p, n: nm}] }
+      if isPdf {
+        pdfP = p
+        if mode == "pad" { mode = "split" }
+      } else {
+        padP = p
+        if mode == "pdf" { mode = "split" }
+      }
+      view = "work"
+      fxOpen = false
+      toOpen = ""
+    }
+  }
+  // a new export: open it, or reload it if it's already the PDF showing
+  on exports {
+    let e = value.last
+    if e && e.at != (old.last.at ?? 0) {
+      xGone = xGone.filter(p => p != e.p)
+      if e.p == pdfP {
+        pdfOut = run("${ink} pdf ${sh(pdfP)}")
+        if mode == "pad" { mode = "split" }
+        view = "work"
+      } else {
+        toOpen = e.p
+      }
+      xOpen = false
+      toast = "⇣ ${e.n} from nvim"
+    }
+  }
+  on padP first {
+    chunks = []; chunksV = 1; cur = []; smPt = null; sel = []; mine = []; panX = 0; panY = 0; zoom = 1; anim = false; glide = false
+    if padP != "" { loadOut = run("${ink} load ${sh(padP)}") }
+  }
+  when padP != "" && chunksV == 0 {
+    chunksV = 1
+    loadOut = run("${ink} load ${sh(padP)}")
+  }
+  on loadOut {
+    let d = parseJson(value)
+    if d && d.ok && d.path == padP { chunks = d.chunks ?? [] }
+  }
+  // switching tabs (and first load): save the leaving PDF's place before restoring the arriving one's
+  on pdfP first {
+    if old != "" && old != null {
+      let was = old
+      let at = pdfPg
+      pdfPos = pdfPos.filter(x => x.p != was) + [{p: was, g: at}]
+    }
+    pdfOut = null
+    let saved = find(pdfPos, x => x.p == pdfP)
+    if saved != null { pdfPg = saved.g }
+    else if old != null { pdfPg = 0 }
+    pgl = false
+    pgV = 0
+    if pdfP != "" { pdfOut = run("${ink} pdf ${sh(pdfP)}") }
+  }
+  // ✦ ask: what you say goes to jev with the drawing and the PDF page showing; the short answer comes back as text (and aloud, if ♪ is on)
+  on said.final {
+    if value {
+      fbBusy = true
+      fbText = ""
+      run("${ink} feedback ${sh(padP)} ${sh(pdfP)} ${int(pdfPg) + 1} ${sh(value)} --view ${round(vx0)},${round(vy0)},${round(vx1)},${round(vy1)}${voiceOn ? " --speak" : ""}")
+    }
+  }
+  // what ink.py new / refile answered (it writes result.json; a file source sees every answer)
+  on res {
+    let d = value
+    if d.op == "new" {
+      busy = ""
+      if d.ok {
+        toOpen = d.path
+        toast = (d.by == "haiku" || d.by == "jev") ? "✦ ${replace(d.folder, "/sdcard/Documents/", "")} · ${d.why}" : "✦ haiku names and files it once you've drawn"
+      } else {
+        toast = "couldn't create it: ${d.error}"
+      }
+    }
+    if d.op == "feedback" {
+      fbBusy = false
+      fbText = d.ok ? d.text : "couldn't get feedback: ${d.error}"
+    }
+    if d.op == "save" {
+      if busy == "save" { busy = "" }
+      menu = ""
+      toast = d.ok ? "saved ${replace(last(split(d.path, "/")), ".ink.json", "")} (${d.n})" : "couldn't save: ${d.error}"
+    }
+    if d.op == "image" {
+      if busy == "export" { busy = "" }
+      menu = ""
+      toast = d.ok ? (d.shared ? "⇪ sharing ${last(split(d.path, "/"))}" : "⇪ saved ${replace(replace(d.path, "/sdcard/", ""), "Documents/", "")}") : "couldn't export it: ${d.error}"
+    }
+    if d.op == "refile" {
+      if busy == "file" { busy = "" }
+      menu = ""
+      if d.ok && d.moved {
+        let nm = replace(last(split(d.path, "/")), ".ink.json", "")
+        tabs = tabs.map(t => t.p == d.old ? merge(t, {p: d.path, n: nm}) : t)
+        if padP == d.old { padP = d.path }
+        toast = "✦ ${nm} → ${replace(d.folder, "/sdcard/Documents/", "")} · ${d.why}"
+      } else if !(d.skip ?? false) {
+        toast = "haiku couldn't file it: ${d.error}"
+      }
+    }
+  }
+  // leaving a drawing that haiku hasn't named yet: haiku looks at it, names it and files it, in the background
+  on padP {
+    if old != "" && old != null && old != deleting && startsWith(last(split(old, "/")), "untitled-") {
+      run("${ink} refile ${sh(old)} --context ${sh(pdfP)} --page ${int(pdfPg) + 1} --auto")
+    }
+  }
+  on view {
+    if value == "home" && padP != "" && startsWith(last(split(padP, "/")), "untitled-") {
+      run("${ink} refile ${sh(padP)} --context ${sh(pdfP)} --page ${int(pdfPg) + 1} --auto")
+    }
+  }
+
+  // ════════ reusable file explorer (copy this block, with owl-fs.py; see kit/file-explorer/README.md) ════════
+  // Set fxOpen = true to show it; it sets fxPick = {p: path} when a file is tapped (use `on fxPick`).
+  // fxExts limits the files shown ("pdf,ink.json"; "" for all). "phone…" opens Android's picker; what's
+  // picked is copied to ~/Downloads and comes back the same way, through fxPick.
+  state fxOpen = false
+  state fxDir = "/sdcard/Documents" persist
+  state fxExts = "pdf,ink.json"
+  state fxPick = null
+  state fxBusy = ""
+  source fxLs = cmd(fxOpen ? "python3 ~/.config/omalauncher/kit/file-explorer/owl-fs.py ls ${sh(fxDir)} ${sh(fxExts)}" : "echo null") json
+  source fxRoots = cmd("python3 ~/.config/omalauncher/kit/file-explorer/owl-fs.py roots") every 1h json
+  source fxPicked = file("~/.cache/owl-fs/picked.json") json
+  on fxPicked { fxBusy = ""; if len(value.paths ?? []) > 0 { fxPick = {p: value.paths[0], t: value.t} } }
+
+  // ✦ ask: Claude (Haiku) finds notes, PDF pages and drawings (it looks at them), or renames on request.
+  // ~/.config/omalauncher/inkpad/ask.py; it sees only Obsidian, Inkpad and md2pdf in Documents, and with
+  // 📱 on, a mirror of the phone folders shared with the launcher (where the vault's own files live).
+  state askQ = ""
+  state askOn = false                  // the answer shows in place of the folder
+  state askPhone = true persist        // may search the phone's files (shared folders)
+  state askT = 0                       // the answer being waited for is newer than this
+  source askRes = file("~/.cache/inkpad/ask.json") json
+  let askBusy = askOn && (askRes.t ?? 0) > askT && askRes.state == "busy" || askOn && (askRes.t ?? 0) <= askT
+  on askRes {
+    let d = value
+    if d.state == "done" && len(d.renamed ?? []) > 0 && (d.t ?? 0) > askT {
+      // renamed drawings stay open under their new names
+      let rn = d.renamed
+      tabs = tabs.map(t => find(rn, r => r.old == t.p) == null ? t : merge(t, {p: find(rn, r => r.old == t.p).new, n: replace(replace(last(split(find(rn, r => r.old == t.p).new, "/")), ".ink.json", ""), ".pdf", "")}))
+      let rp = find(rn, r => r.old == padP)
+      if rp != null { padP = rp.new }
+      let rq = find(rn, r => r.old == pdfP)
+      pdfPos = pdfPos.map(x => find(rn, r => r.old == x.p) == null ? x : merge(x, {p: find(rn, r => r.old == x.p).new}))
+      if rq != null { pdfP = rq.new }
+      toast = "✦ renamed ${len(d.renamed)}"
+    }
+  }
+
+  component FileExplorer(title) {
+    Column {
+      gap: 8
+      padding: 14
+      fill: true
+      background: alpha(background, max(tileOpacity, 0.92))
+      frost: max(tileFrost, 16)
+      border: borderWidth
+      borderColor: border
+      radius: 10 * corners
+      Row {
+        align: center
+        gap: 8
+        Text { text: title; style: title; weight: 1 }
+        Text { text: "phone…"; color: accent; padding: [8, 4]; onTap: run("nohup python3 ~/.config/omalauncher/kit/file-explorer/owl-fs.py pick ~/Downloads --out ~/.cache/owl-fs/picked.json >/dev/null 2>&1 &") }
+        Text { text: "✕"; padding: [10, 4]; color: muted; onTap: { fxOpen = false; askOn = false } }
+      }
+      // ✦ ask Claude: a search in words, for notes, PDFs and drawings; "rename …" renames
+      Row {
+        align: center
+        gap: 6
+        padding: [10, 2]
+        radius: 8 * corners
+        background: alpha(accent, askOn ? 0.16 : 0.08)
+        Text { text: "✦"; color: accent }
+        Input {
+          weight: 1
+          text: askQ
+          placeholder: "ask neon: find a note, a pdf page, a drawing… or rename"
+          underline: false
+          onChange: askQ = value
+          onSubmit: {
+            if trim(value) != "" {
+              askQ = value
+              askOn = true
+              askT = askRes.t ?? 0
+              run("nohup python3 ~/.config/omalauncher/inkpad/ask.py ${sh(trim(value))}${askPhone ? " --phone" : ""} --context ${sh(pdfP != "" ? pdfP : padP)} >/dev/null 2>&1 &")
+            }
+          }
+        }
+        if askOn { Text { text: "✕"; color: muted; padding: [8, 4]; onTap: { askOn = false; askQ = "" } } }
+        Text {
+          text: askPhone ? "📱 on" : "📱 off"
+          style: small
+          padding: [8, 4]
+          radius: 6 * corners
+          color: askPhone ? foreground : muted
+          background: askPhone ? alpha(accent, 0.3) : alpha(foreground, 0.07)
+          onTap: { askPhone = !askPhone; toast = askPhone ? "✦ neon may search the phone's shared folders" : "✦ neon searches Linux's files only" }
+        }
+      }
+      if askOn {
+        Column {
+          lazy: true
+          weight: 1
+          gap: 2
+          if askBusy {
+            Text { text: (askRes.answer ?? "") != "" && (askRes.t ?? 0) > askT ? "✦ ${askRes.answer}…" : "✦ neon is looking…"; color: accent; padding: [8, 9] }
+            Text { text: askPhone ? "in Obsidian, Inkpad, md2pdf and the phone's shared folders" : "in Obsidian, Inkpad and md2pdf (Linux's files only)"; style: small; color: muted; padding: [0, 9] }
+          } else {
+            Text { text: askRes.answer ?? ""; color: askRes.state == "error" ? red : foreground; padding: [8, 9] }
+            for f in askRes.files ?? [] key "ask:" + f.p {
+              Row {
+                align: center
+                gap: 10
+                padding: [8, 9]
+                radius: 6 * corners
+                onTap: {
+                  if f.url != "" { url(f.url) }
+                  else if f.phone {
+                    fxBusy = f.n
+                    run("nohup python3 ~/.config/omalauncher/kit/file-explorer/owl-fs.py get ${sh(f.p)} --out ~/.cache/owl-fs/picked.json >/dev/null 2>&1 &")
+                  }
+                  else { fxPick = {p: f.p, t: random(1000000000)} }
+                  askOn = false
+                }
+                Text { text: endsWith(lower(f.n), ".pdf") ? "▤" : endsWith(f.n, ".ink.json") ? "✎" : f.url != "" ? "◆" : "·"; font: mono; color: accent; width: 16 }
+                Column {
+                  gap: 0
+                  weight: 1
+                  Text { text: replace(f.n, ".ink.json", ""); maxLines: 1 }
+                  Text { text: f.why; style: small; color: muted; maxLines: 2 }
+                  Text { text: f.dir + (f.url != "" ? " · opens in Obsidian" : ""); style: small; color: alpha(muted, 0.7); font: mono; maxLines: 1 }
+                }
+              }
+            }
+            if askRes.state == "done" { Text { text: (askRes.cost ?? 0) > 0 ? "${askRes.secs}s · \$${askRes.cost}" : "${askRes.secs}s"; style: small; color: alpha(muted, 0.6); padding: [6, 9] } }
+          }
+        }
+      }
+      if !askOn {
+      Row {
+        scroll: true
+        gap: 6
+        // inkpad's own: where nvim's md2pdf exports go
+        for r in [{n: "⇣ nvim", p: "/sdcard/Documents/md2pdf"}] + (fxRoots.roots ?? []) {
+          Text { text: r.n; style: small; padding: [10, 5]; radius: 8 * corners; background: fxDir == r.p ? alpha(accent, 0.3) : alpha(foreground, 0.08); onTap: fxDir = r.p }
+        }
+      }
+      Row {
+        align: center
+        gap: 6
+        Text { text: "↑"; font: mono; color: (fxLs.parent ?? "") != "" ? accent : muted; padding: [10, 4]; onTap: { if (fxLs.parent ?? "") != "" { fxDir = fxLs.parent } } }
+        Text { text: fxBusy != "" ? "copying ${fxBusy} from the phone…" : fxLs.label ?? fxDir; font: mono; style: small; color: fxBusy != "" ? accent : muted; maxLines: 1; weight: 1 }
+      }
+      Column {
+        lazy: true
+        weight: 1
+        gap: 2
+        for e in fxLs.entries ?? [] key e.p {
+          Row {
+            align: center
+            gap: 10
+            padding: [8, 9]
+            radius: 6 * corners
+            onTap: {
+              if e.d { fxDir = e.p }
+              else if startsWith(e.p, "phone:") {
+                // a shared phone folder: copy the file into Linux first, then it comes back through fxPick
+                fxBusy = e.n
+                run("nohup python3 ~/.config/omalauncher/kit/file-explorer/owl-fs.py get ${sh(e.p)} --out ~/.cache/owl-fs/picked.json >/dev/null 2>&1 &")
+              }
+              else { fxPick = {p: e.p, t: e.m} }
+            }
+            Text { text: e.d ? "▸" : endsWith(lower(e.n), ".pdf") ? "▤" : endsWith(e.n, ".ink.json") ? "✎" : "·"; font: mono; color: e.d ? accent : foreground; width: 16 }
+            Text { text: e.n; maxLines: 1; weight: 1 }
+            if !e.d { Text { text: fmtBytes(e.s); style: small; color: muted } }
+          }
+        }
+        if len(fxLs.entries ?? [1]) == 0 {
+          Column {
+            gap: 10
+            padding: 12
+            fill: width
+            Text { text: fxExts != "" ? "no ${replace(fxExts, ",", " or ")} files here" : "nothing here"; color: muted }
+            Text { text: "Linux sees only the files it saved itself: PDFs that other apps downloaded don't show in these folders. Pick one from the phone, or share a folder with the launcher (settings › permissions) and it shows up above with 📱."; style: small; color: muted }
+            Row {
+              gap: 8
+              Text { text: "[ pick from phone ]"; font: mono; color: background; background: accent; padding: [12, 8]; radius: 6 * corners; onTap: run("nohup python3 ~/.config/omalauncher/kit/file-explorer/owl-fs.py pick ~/Downloads --out ~/.cache/owl-fs/picked.json >/dev/null 2>&1 &") }
+              Text { text: "[ settings ]"; font: mono; padding: [12, 8]; radius: 6 * corners; background: alpha(foreground, 0.1); onTap: launcher("settings") }
+            }
+          }
+        }
+      }
+      }
+    }
+  }
+  // ════════ end of file explorer ════════
+
+  on fxPick { if value != null { toOpen = value.p } }
+
+  // an export from nvim: tap opens it, a sideways swipe takes it off the list
+  component ExportRow(x, where) {
+    Row {
+      gap: 10
+      align: center
+      padding: [6, 8]
+      radius: 6 * corners
+      fill: width
+      background: xDragging == where + x.p ? alpha(background, 0.97) : (x.p == pdfP && where == "list" ? alpha(green, 0.18) : transparent)
+      opacity: xDragging == where + x.p ? max(1 - abs(xDrag) / 400, 0.25) : 1
+      offset: [xDragging == where + x.p ? xDrag : 0, 0]
+      animate offset: spring(0.8, 400)
+      drag: horizontal
+      onDrag: {
+        xDrag = xDragging == where + x.p ? xDrag + dx : dx
+        xDragging = where + x.p
+      }
+      onDragEnd: {
+        if xDragging == where + x.p && (abs(xDrag) > 140 || abs(vx) > 1200) {
+          haptic()
+          xGone = xGone + [x.p]
+          run("${ink} unexport ${sh(x.p)}")
+        }
+        xDragging = ""
+        xDrag = 0
+      }
+      onTap: { xOpen = false; toOpen = x.p }
+      Text { text: "⇣"; font: mono; color: green; width: 16 }
+      Column {
+        gap: 0
+        weight: 1
+        Text { text: x.n; maxLines: 1 }
+        Text { text: x.src != "" ? x.src : "exported"; style: small; color: muted; maxLines: 1 }
+      }
+    }
+  }
+
+  // ── bits ──
+  component Chip(label, on) {
+    Text { text: label; style: small; padding: [10, 5]; radius: 8 * corners; maxLines: 1; color: on ? foreground : muted; background: on ? alpha(accent, 0.3) : alpha(foreground, 0.07) }
+  }
+  component ToolBtn(glyph, on) {
+    Text { text: glyph; font: mono; fontSize: 16; align: center; width: 34; padding: [0, 5]; radius: 8 * corners; color: on ? background : foreground; background: on ? accent : transparent }
+  }
+  component LockBtn(on) {
+    Box {
+      width: 34
+      height: 32
+      radius: 8 * corners
+      align: center
+      background: on ? accent : transparent
+      Canvas {
+        width: 16
+        height: 16
+        let fg = on ? background : foreground
+        if on {
+          arc(8, 5, 3, 270, 180, stroke: fg, width: 1.5, cap: round)
+          line(5, 5, 5, 7.5, stroke: fg, width: 1.5, cap: round)
+          line(11, 5, 11, 7.5, stroke: fg, width: 1.5, cap: round)
+        } else {
+          arc(8, 4, 3, 270, 145, stroke: fg, width: 1.5, cap: round)
+          line(5, 4, 5, 7.5, stroke: fg, width: 1.5, cap: round)
+        }
+        rect(3, 7.5, 10, 7, radius: 1.8, stroke: fg, width: 1.5)
+        circle(8, 11, 1.1, fill: fg)
+      }
+    }
+  }
+  component SaveBtn(on) {
+    Box {
+      width: 34
+      height: 32
+      radius: 8 * corners
+      align: center
+      background: on ? accent : transparent
+      Canvas {
+        width: 16
+        height: 16
+        let fg = on ? background : foreground
+        path([[2.5, 2.5], [11.2, 2.5], [13.5, 4.8], [13.5, 13.5], [2.5, 13.5]], closed: true, stroke: fg, width: 1.4)
+        rect(5, 2.5, 5.5, 3.6, stroke: fg, width: 1.2)
+        rect(4.8, 8.6, 6.4, 4.9, stroke: fg, width: 1.2)
+      }
+    }
+  }
+
+  // the pad's tools: shared by the bar and the no-distraction pill
+  component Tools(compact, w) {
+    Row {
+      scroll: true
+      width: w
+      gap: 4
+      align: center
+      Box { onTap: { tool = "pen"; sel = [] }; ToolBtn { glyph: "✎"; on: tool == "pen" } }
+      Box { onTap: { tool = "erase"; sel = [] }; ToolBtn { glyph: "⌫"; on: tool == "erase" } }
+      Box { onTap: tool = "select"; ToolBtn { glyph: "⬚"; on: tool == "select" } }
+      Box {
+        onTap: {
+          let u = last(mine)
+          if u != null {
+            chunks = chunks.map(ch => merge(ch, {s: ch.s.filter(s => s.id != u)})).filter(ch => len(ch.s) > 0)
+            mine = remove(mine, -1)
+            run("${ink} del ${sh(padP)} ${u}")
+          }
+        }
+        ToolBtn { glyph: "↶"; on: false }
+      }
+      Box { width: 1; height: 20; background: alpha(foreground, 0.15) }
+      for c in penColors {
+        Box {
+          size: 26
+          align: center
+          onTap: { pen = c; if tool != "pen" { tool = "pen" } }
+          Box { size: pen == c ? 20 : 14; radius: 10; background: get(pal, c, foreground); border: pen == c ? 2 : 0; borderColor: foreground }
+        }
+      }
+      if !compact {
+        Box { width: 1; height: 20; background: alpha(foreground, 0.15) }
+        for w in [2, 3, 6] {
+          Box {
+            size: 26
+            align: center
+            onTap: penW = w
+            Box { size: w * 2 + 4; radius: 10; background: penW == w ? accent : alpha(foreground, 0.4) }
+          }
+        }
+        Box { onTap: grid = grid == "lines" ? "dots" : grid == "dots" ? "none" : "lines"; ToolBtn { glyph: grid == "lines" ? "#" : grid == "dots" ? "∷" : "□"; on: false } }
+      }
+      if len(sel) > 0 {
+        Text {
+          text: "⌫ ${len(sel)}"
+          style: small
+          color: red
+          padding: [8, 5]
+          onTap: {
+            let gone = sel
+            chunks = chunks.map(ch => merge(ch, {s: ch.s.filter(s => !contains(gone, s.id))})).filter(ch => len(ch.s) > 0)
+            sel = []
+            run("${ink} del ${sh(padP)} ${sh(join(gone, ","))}")
+          }
+        }
+      }
+    }
+  }
+
+  // ── easing: eased zoom/pan to a target, and the glide after a two-finger flick ──
+  every frame {
+    if pgl {
+      pdfPg = clamp(curPg + pgV * dt, 0, pgMax)
+      pgV = pgV * pow(0.5, dt * 3)
+      if abs(pgV) < 0.05 || pdfPg <= 0 || pdfPg >= pgMax {
+        pgl = false
+        pgV = 0
+        if pdfP != "" {
+          let here = pdfP
+          let at = pdfPg
+          pdfPos = pdfPos.filter(x => x.p != here) + [{p: here, g: at}]
+        }
+      }
+    }
+    if anim {
+      let k = 1 - pow(0.5, dt * 16)
+      zoom = zoom + (aZ - zoom) * k
+      panX = panX + (aX - panX) * k
+      panY = panY + (aY - panY) * k
+      if abs(aZ - zoom) < 0.002 && abs(aX - panX) < 0.4 && abs(aY - panY) < 0.4 { zoom = aZ; panX = aX; panY = aY; anim = false }
+    } else if glide {
+      panX = panX + vX * dt
+      panY = panY + vY * dt
+      let f = pow(0.5, dt * 7)
+      vX = vX * f
+      vY = vY * f
+      if abs(vX) + abs(vY) < 25 { glide = false }
+    }
+    // the flick's speed is the fingers' own, not the pan's: a pinch moves the pan too (around the fingers)
+    if panning && lastMid != null && prevPan != null && dt > 0 {
+      vX = lerp(vX, (lastMid[0] - prevPan[0]) / dt, 0.35)
+      vY = lerp(vY, (lastMid[1] - prevPan[1]) / dt, 0.35)
+    }
+    if panning && lastMid != null { prevPan = lastMid } else if prevPan != null { prevPan = null }
+  }
+
+  // − 100% +: steps zoom around the pad's middle; % fits the drawing, or goes back to 100%
+  component ZoomChip() {
+    Row {
+      gap: 0
+      align: center
+      radius: 14
+      padding: [2, 4]
+      background: alpha(background, 0.8)
+      border: 1
+      borderColor: alpha(foreground, 0.1)
+      Text {
+        text: "−"; font: mono; fontSize: 15; padding: [10, 4]; color: muted
+        onTap: {
+          let bz = anim ? aZ : zoom
+          let nz = clamp(bz / 1.25, minZ, maxZ)
+          aX = padW / 2 - (padW / 2 - (anim ? aX : panX)) / bz * nz
+          aY = padH / 2 - (padH / 2 - (anim ? aY : panY)) / bz * nz
+          aZ = nz; anim = true; glide = false
+        }
+      }
+      Text {
+        text: "${round(zoom * 100)}%"; font: mono; style: small; padding: [6, 4]; align: center; width: 52
+        onTap: {
+          glide = false
+          if abs(zoom - 1) < 0.01 && inkBB != null {
+            aZ = fitZ
+            aX = padW / 2 - (inkBB[0] + inkBB[2]) / 2 * fitZ
+            aY = padH / 2 - (inkBB[1] + inkBB[3]) / 2 * fitZ
+          } else {
+            aX = padW / 2 - (padW / 2 - panX) / zoom
+            aY = padH / 2 - (padH / 2 - panY) / zoom
+            aZ = 1
+          }
+          anim = true
+          haptic("light")
+        }
+      }
+      Text {
+        text: "+"; font: mono; fontSize: 15; padding: [10, 4]; color: muted
+        onTap: {
+          let bz = anim ? aZ : zoom
+          let nz = clamp(bz * 1.25, minZ, maxZ)
+          aX = padW / 2 - (padW / 2 - (anim ? aX : panX)) / bz * nz
+          aY = padH / 2 - (padH / 2 - (anim ? aY : panY)) / bz * nz
+          aZ = nz; anim = true; glide = false
+        }
+      }
+    }
+  }
+
+  // ⇪ the drawing as an image: format, background, size; save it or share it
+  component ExportPanel() {
+    Column {
+      gap: 8
+      padding: 12
+      width: 250
+      Text { text: "⇪ export drawing"; style: label }
+      Row { gap: 6; for f in ["png", "pdf", "svg"] { Box { onTap: xFmt = f; Chip { label: f; on: xFmt == f } } } }
+      Row { gap: 6; for b in ["paper", "white", "dark", "none"] { Box { onTap: xBg = b; Chip { label: b; on: xBg == b } } } }
+      if xFmt == "png" { Row { gap: 6; for z in [1, 2, 3] { Box { onTap: xScale = z; Chip { label: "${z}×"; on: xScale == z } } } } }
+      Text { text: xFmt == "png" ? "to Pictures/Inkpad" : "to Documents/Inkpad/exports"; style: small; color: muted }
+      if strokeCount == 0 { Text { text: "nothing drawn yet"; style: small; color: red } }
+      Row {
+        gap: 8
+        Button { text: busy == "export" ? "…" : "save"; onTap: { if strokeCount > 0 { busy = "export"; run("${ink} image ${sh(padP)} ${xFmt} --bg ${xBg} --scale ${xScale}") } } }
+        Button { text: "share"; onTap: { if strokeCount > 0 { busy = "export"; run("${ink} image ${sh(padP)} ${xFmt} --bg ${xBg} --scale ${xScale} --share") } } }
+      }
+    }
+  }
+
+  // ── the drawing ──
+  component Pad() {
+    Canvas {
+      fill: true
+      clip: true
+      onTouch: {
+        let n = len(touches)
+        if n == 0 {
+          if tool == "pen" && !panning && len(cur) > 0 {
+            let tail = last(cur)
+            let pts = (smPt != null && (abs(smPt[0] - tail[0]) + abs(smPt[1] - tail[1]) > 0.4 / zoom)) ? cur + [[round(smPt[0], 1), round(smPt[1], 1)]] : cur
+            let n0 = len(pts)
+            // 2 light Laplacian passes + 1 Chaikin pass, then a smooth tapered ribbon outline (mirrors ink.py)
+            let s1 = n0 <= 2 ? pts : range(n0).map(i => (i == 0 || i == n0 - 1) ? pts[i] : [0.2 * pts[i - 1][0] + 0.6 * pts[i][0] + 0.2 * pts[i + 1][0], 0.2 * pts[i - 1][1] + 0.6 * pts[i][1] + 0.2 * pts[i + 1][1]])
+            let s2 = n0 <= 2 ? s1 : range(n0).map(i => (i == 0 || i == n0 - 1) ? s1[i] : [0.2 * s1[i - 1][0] + 0.6 * s1[i][0] + 0.2 * s1[i + 1][0], 0.2 * s1[i - 1][1] + 0.6 * s1[i][1] + 0.2 * s1[i + 1][1]])
+            let sp = (n0 >= 3 && n0 <= 150) ? [s2[0]] + flatten(range(n0 - 1).map(i => (i == 0 ? [[0.25 * s2[0][0] + 0.75 * s2[1][0], 0.25 * s2[0][1] + 0.75 * s2[1][1]]] : i == n0 - 2 ? [[0.75 * s2[i][0] + 0.25 * s2[i + 1][0], 0.75 * s2[i][1] + 0.25 * s2[i + 1][1]]] : [[0.75 * s2[i][0] + 0.25 * s2[i + 1][0], 0.75 * s2[i][1] + 0.25 * s2[i + 1][1]], [0.25 * s2[i][0] + 0.75 * s2[i + 1][0], 0.25 * s2[i][1] + 0.75 * s2[i + 1][1]]]))) + [s2[n0 - 1]] : s2
+            let m = len(sp)
+            let segs = m < 2 ? [] : range(m).map(i => i == 0 ? 0 : sqrt(pow(sp[i][0] - sp[i - 1][0], 2) + pow(sp[i][1] - sp[i - 1][1], 2)))
+            let rc = m < 2 ? [] : scan(segs, (acc, d) => acc + d, 0)
+            let cum = len(rc) > m ? drop(rc, 1) : rc
+            let tot = last(cum) ?? 0
+            let br = penW * 0.5
+            let tS = min(tot * 0.16, penW * 2.4)
+            let tE = min(tot * 0.42, penW * 9.5)
+            let rr = (m < 2 || tot <= 0.4) ? [] : range(m).map(i => br * clamp(1.08 - 0.038 * ((i == 0 ? segs[1] : segs[i]) + (i == m - 1 ? segs[i] : segs[i + 1])) * 0.5, 0.80, 1.06) * min(tS > 0.01 && cum[i] < tS ? 0.58 + 0.42 * pow(cum[i] / tS, 2) * (3 - 2 * cum[i] / tS) : 1, tE > 0.01 && tot - cum[i] < tE ? 0.14 + 0.86 * (1 - pow(1 - (tot - cum[i]) / tE, 2)) : 1))
+            let rads = len(rr) == 0 ? [] : range(m).map(i => (i == 0 || i == m - 1) ? rr[i] : 0.25 * rr[i - 1] + 0.5 * rr[i] + 0.25 * rr[i + 1])
+            let rawT = len(rads) == 0 ? [] : range(m).map(i => i == 0 ? [sp[1][0] - sp[0][0], sp[1][1] - sp[0][1]] : i == m - 1 ? [sp[m - 1][0] - sp[m - 2][0], sp[m - 1][1] - sp[m - 2][1]] : (sqrt(pow(sp[i + 1][0] - sp[i - 1][0], 2) + pow(sp[i + 1][1] - sp[i - 1][1], 2)) < (cum[i + 1] - cum[i - 1]) * 0.2 ? [sp[i][0] - sp[i - 1][0], sp[i][1] - sp[i - 1][1]] : [sp[i + 1][0] - sp[i - 1][0], sp[i + 1][1] - sp[i - 1][1]]))
+            let ts = rawT.map(v => sqrt(v[0] * v[0] + v[1] * v[1]) > 0.001 ? [v[0] / sqrt(v[0] * v[0] + v[1] * v[1]), v[1] / sqrt(v[0] * v[0] + v[1] * v[1])] : [1, 0])
+            let ls = len(ts) == 0 ? [] : range(m).map(i => [round(sp[i][0] - ts[i][1] * rads[i], 1), round(sp[i][1] + ts[i][0] * rads[i], 1)])
+            let rs = len(ts) == 0 ? [] : range(m).map(i => [round(sp[i][0] + ts[i][1] * rads[i], 1), round(sp[i][1] - ts[i][0] * rads[i], 1)])
+            let t0 = len(ts) > 0 ? ts[0] : [1, 0]
+            let t1 = len(ts) > 0 ? ts[m - 1] : [1, 0]
+            let r0 = len(rads) > 0 ? rads[0] : br
+            let r1 = len(rads) > 0 ? rads[m - 1] : br
+            let sCap = len(ts) == 0 ? [] : [[round(sp[0][0] + (-0.707 * t0[0] + 0.707 * t0[1]) * r0, 1), round(sp[0][1] + (-0.707 * t0[1] - 0.707 * t0[0]) * r0, 1)], [round(sp[0][0] - t0[0] * r0, 1), round(sp[0][1] - t0[1] * r0, 1)], [round(sp[0][0] + (-0.707 * t0[0] - 0.707 * t0[1]) * r0, 1), round(sp[0][1] + (-0.707 * t0[1] + 0.707 * t0[0]) * r0, 1)]]
+            let eCap = len(ts) == 0 ? [] : [[round(sp[m - 1][0] + t1[0] * r1 * 1.2, 1), round(sp[m - 1][1] + t1[1] * r1 * 1.2, 1)]]
+            let o = len(ts) == 0 ? null : sCap + ls + eCap + reverse(rs)
+            let b = reduce(pts, (bb, q) => [min(bb[0], q[0]), min(bb[1], q[1]), max(bb[2], q[0]), max(bb[3], q[1])], [99999, 99999, -99999, -99999])
+            let sid = random(1000000000)
+            let saved = {id: sid, c: pen, w: penW, p: pts, b: b}
+            let st = merge(saved, {o: o})
+            let nC = len(chunks)
+            if nC == 0 || len(chunks[nC - 1].s) >= 200 {
+              chunks = chunks + [{b: b, s: [st]}]
+            } else {
+              let lc = chunks[nC - 1]
+              chunks = set(chunks, nC - 1, {b: [min(lc.b[0], b[0]), min(lc.b[1], b[1]), max(lc.b[2], b[2]), max(lc.b[3], b[3])], s: lc.s + [st]})
+            }
+            mine = (len(mine) >= 200 ? drop(mine, 1) : mine) + [sid]
+            toast = ""
+            run("${ink} add ${sh(padP)} ${sh(toJson(saved))}")
+          }
+          if tool == "erase" && len(erased) > 0 {
+            let gone = erased
+            run("${ink} del ${sh(padP)} ${sh(join(gone, ","))}")
+          }
+          if tool == "select" && !panning {
+            if selMoving {
+              let dx = round(selDX, 1)
+              let dy = round(selDY, 1)
+              let moved = sel
+              if abs(dx) + abs(dy) > 0 {
+                chunks = chunks.map(ch => any(ch.s, s => contains(moved, s.id)) ? {b: [min(ch.b[0], ch.b[0] + dx), min(ch.b[1], ch.b[1] + dy), max(ch.b[2], ch.b[2] + dx), max(ch.b[3], ch.b[3] + dy)], s: ch.s.map(s => contains(moved, s.id) ? merge(s, {p: s.p.map(q => [round(q[0] + dx, 1), round(q[1] + dy, 1)]), o: s.o == null ? null : s.o.map(q => [round(q[0] + dx, 1), round(q[1] + dy, 1)]), b: [s.b[0] + dx, s.b[1] + dy, s.b[2] + dx, s.b[3] + dy]}) : s)} : ch)
+                run("${ink} move ${sh(padP)} ${sh(join(moved, ","))} ${dx} ${dy}")
+              }
+            } else if selBox != null {
+              let x0 = min(selBox[0], selBox[2])
+              let x1 = max(selBox[0], selBox[2])
+              let y0 = min(selBox[1], selBox[3])
+              let y1 = max(selBox[1], selBox[3])
+              sel = flatten(chunks.filter(ch => ch.b[2] > x0 && ch.b[0] < x1 && ch.b[3] > y0 && ch.b[1] < y1).map(ch => ch.s.filter(s => (s.b[0] + s.b[2]) / 2 > x0 && (s.b[0] + s.b[2]) / 2 < x1 && (s.b[1] + s.b[3]) / 2 > y0 && (s.b[1] + s.b[3]) / 2 < y1).map(s => s.id)))
+            }
+          }
+          if panning && twoMoved < 14 { zen = !zen; menu = ""; haptic("light") }
+          else if panning {
+            if zoom < minZ || zoom > maxZ {
+              // pinched past the limits: ease back inside them, around where the fingers were
+              let nz = clamp(zoom, minZ, maxZ)
+              let cx = lastMid ? lastMid[0] : padW / 2
+              let cy = lastMid ? lastMid[1] : padH / 2
+              aX = cx - (cx - panX) / zoom * nz
+              aY = cy - (cy - panY) / zoom * nz
+              aZ = nz
+              anim = true
+            } else {
+              // pinched as well as moved: the glide fades with how far the zoom went (1.1× → 0.8, 1.4× → 0.2)
+              let zr = zoom / max(pinchZ0, 0.01)
+              let zk = clamp(1 - 2 * (max(zr, 1 / zr) - 1), 0.15, 1)
+              vX = clamp(vX * zk, -4000, 4000); vY = clamp(vY * zk, -4000, 4000)
+              if abs(vX) + abs(vY) > 200 { glide = true }
+            }
+          }
+          cur = []; smPt = null; erased = []; panning = false; lastMid = null; lastDist = 0; down = false; eraserAt = null; twoMoved = 0
+          selMoving = false; selBox = null; selDX = 0; selDY = 0
+        } else if n >= 2 {
+          let mx = (touches[0].x + touches[1].x) / 2
+          let my = (touches[0].y + touches[1].y) / 2
+          let d = max(sqrt(pow(touches[0].x - touches[1].x, 2) + pow(touches[0].y - touches[1].y, 2)), 1)
+          if !panning { anim = false; glide = false; vX = 0; vY = 0; pinchZ0 = zoom }
+          if lastMid != null {
+            // the point under the fingers stays under them as they move apart or together
+            let nz = lastDist > 0 ? clamp(zoom * d / lastDist, minZ * 0.6, maxZ * 1.4) : zoom
+            panX = mx - (lastMid[0] - panX) / zoom * nz
+            panY = my - (lastMid[1] - panY) / zoom * nz
+            zoom = nz
+            twoMoved = twoMoved + abs(mx - lastMid[0]) + abs(my - lastMid[1]) + abs(d - lastDist)
+          }
+          lastMid = [mx, my]
+          lastDist = d
+          panning = true
+          cur = []
+          smPt = null
+          selBox = null
+          selMoving = false
+        } else if !panning {
+          let t = touches[0]
+          if !down { anim = false; glide = false }
+          let px = round((t.x - panX) / zoom, 1)
+          let py = round((t.y - panY) / zoom, 1)
+          let ez = er / zoom
+          if tool == "pen" {
+            let sx = smPt == null ? px : lerp(smPt[0], px, 0.52)
+            let sy = smPt == null ? py : lerp(smPt[1], py, 0.52)
+            smPt = [sx, sy]
+            let rx = round(sx, 1)
+            let ry = round(sy, 1)
+            let lp = last(cur)
+            if len(cur) < 400 && (lp == null || abs(rx - lp[0]) + abs(ry - lp[1]) > 1.5 / zoom) { cur = cur + [[rx, ry]] }
+          } else if tool == "erase" {
+            eraserAt = [t.x, t.y]
+            let hid = flatten(chunks.filter(ch => px > ch.b[0] - ez && px < ch.b[2] + ez && py > ch.b[1] - ez && py < ch.b[3] + ez).map(ch => ch.s.filter(s => px > s.b[0] - ez && px < s.b[2] + ez && py > s.b[1] - ez && py < s.b[3] + ez && any(s.p, q => abs(q[0] - px) < ez && abs(q[1] - py) < ez)).map(s => s.id)))
+            if len(hid) > 0 {
+              chunks = chunks.map(ch => (px > ch.b[0] - ez && px < ch.b[2] + ez && py > ch.b[1] - ez && py < ch.b[3] + ez) ? merge(ch, {s: ch.s.filter(s => !contains(hid, s.id))}) : ch).filter(ch => len(ch.s) > 0)
+              erased = erased + hid
+            }
+          } else {
+            if !down {
+              if selBB != null && px > selBB[0] - 10 / zoom && px < selBB[2] + 10 / zoom && py > selBB[1] - 10 / zoom && py < selBB[3] + 10 / zoom {
+                selMoving = true
+                selStart = [px, py]
+              } else {
+                sel = []
+                selBox = [px, py, px, py]
+              }
+            } else if selMoving {
+              selDX = px - selStart[0]
+              selDY = py - selStart[1]
+            } else if selBox != null {
+              selBox = [selBox[0], selBox[1], px, py]
+            }
+          }
+          down = true
+        }
+      }
+      // the paper
+      if grid == "lines" {
+        for i in range(int(width / gStep) + 2) { line(i * gStep + gOX, 0, i * gStep + gOX, height, stroke: alpha(foreground, 0.07)) }
+        for j in range(int(height / gStep) + 2) { line(0, j * gStep + gOY, width, j * gStep + gOY, stroke: alpha(foreground, 0.07)) }
+      } else if grid == "dots" {
+        for i in range(int(width / gStep) + 2) {
+          for j in range(int(height / gStep) + 2) { circle(i * gStep + gOX, j * gStep + gOY, 1.2, color: alpha(foreground, 0.22)) }
+        }
+      }
+      translate(panX, panY) {
+       scale(zoom, zoom, 0, 0) {
+        for ch in chunks {
+         if ch.b[2] > vx0 && ch.b[0] < vx1 && ch.b[3] > vy0 && ch.b[1] < vy1 {
+          for s in ch.s {
+           if s.b[2] > vx0 && s.b[0] < vx1 && s.b[3] > vy0 && s.b[1] < vy1 {
+            let moving = selMoving && contains(sel, s.id)
+            translate(moving ? selDX : 0, moving ? selDY : 0) {
+              if s.o != null && len(s.o) > 2 {
+                path(s.o, closed: true, fill: get(pal, s.c, foreground))
+              } else if len(s.p) == 1 {
+                circle(s.p[0][0], s.p[0][1], s.w / 2 + 0.5, color: get(pal, s.c, foreground))
+              } else {
+                path(s.p, stroke: get(pal, s.c, foreground), width: s.w, cap: round)
+              }
+            }
+           }
+          }
+         }
+        }
+        if len(cur) == 1 { circle(cur[0][0], cur[0][1], penW / 2 + 0.5, color: get(pal, pen, foreground)) }
+        if len(cur) > 1 { path(cur, stroke: get(pal, pen, foreground), width: penW, cap: round) }
+        if selBB != null {
+          rect(selBB[0] - 8 / zoom + selDX, selBB[1] - 8 / zoom + selDY, selBB[2] - selBB[0] + 16 / zoom, selBB[3] - selBB[1] + 16 / zoom, stroke: accent, width: 1.5 / zoom, radius: 4 / zoom)
+        }
+        if selBox != null {
+          rect(min(selBox[0], selBox[2]), min(selBox[1], selBox[3]), abs(selBox[2] - selBox[0]), abs(selBox[3] - selBox[1]), fill: alpha(accent, 0.1), stroke: accent, width: 1 / zoom)
+        }
+       }
+      }
+      if eraserAt != null { circle(eraserAt[0], eraserAt[1], er, stroke: alpha(foreground, 0.6), width: 1.5) }
+      if strokeCount == 0 && len(cur) == 0 {
+        text("draw here · two fingers pan and pinch · tap with two for full screen", width / 2, height / 2, align: center, color: alpha(foreground, 0.3), size: 13)
+      }
+    }
+  }
+
+  component PadPane() {
+    Column {
+      fill: true
+      gap: 0
+      background: paneBg
+      frost: paneFrost
+      border: paneBorder
+      borderColor: border
+      radius: zen ? 0 : 8 * corners
+      clip: true
+      if !zen {
+        Row {
+          padding: [6, 4]
+          gap: 6
+          align: center
+          Tools { compact: false; w: padW - 140 }
+          Box {
+            width: 34
+            Text { text: "✦"; color: accent; fontSize: 16; padding: [8, 4]; onTap: menu = menu == "file" ? "" : "file" }
+            Popup {
+              visible: menu == "file"
+              onDismiss: menu = ""
+              Column {
+                gap: 8
+                padding: 12
+                width: 260
+                Text { text: "haiku names and files it"; style: label }
+                Text { text: replace(padP, "/sdcard/Documents/", ""); style: small; color: muted; maxLines: 2 }
+                Text { text: pdfP != "" ? "it reads the drawing, and ▤ ${pdfTab.n} beside it" : "it reads the drawing (a pdf beside it helps)"; style: small; color: muted }
+                Button { text: busy == "file" ? "haiku is looking…" : "✦ name & file it"; onTap: { busy = "file"; run("${ink} refile ${sh(padP)} --context ${sh(pdfP)} --page ${int(pdfPg) + 1}") } }
+              }
+            }
+          }
+          Box {
+            width: 34
+            Text { text: "≡"; fontSize: 16; padding: [8, 4]; onTap: menu = menu == "more" ? "" : "more" }
+            Popup {
+              visible: menu == "more"
+              onDismiss: menu = ""
+              Column {
+                gap: 2
+                padding: 6
+                width: 200
+                Text { text: "⇪ export image…"; padding: 10; onTap: menu = "export" }
+                Text { text: "show folder"; padding: 10; onTap: { menu = ""; run("omarchy-files ${sh(join(remove(split(padP, "/"), -1), "/"))}") } }
+                Text { text: "zoom to fit"; padding: 10; onTap: { menu = ""; if inkBB != null { aZ = fitZ; aX = padW / 2 - (inkBB[0] + inkBB[2]) / 2 * fitZ; aY = padH / 2 - (inkBB[1] + inkBB[3]) / 2 * fitZ; anim = true; glide = false } } }
+                Text { text: "back to the middle"; padding: 10; onTap: { menu = ""; aZ = 1; aX = 0; aY = 0; anim = true; glide = false } }
+                Text { text: "clear page (hold)"; padding: 10; color: red; onLongPress: { menu = ""; chunks = []; mine = []; sel = []; run("${ink} clear ${sh(padP)}") } }
+                Text { text: "delete drawing…"; padding: 10; color: red; onTap: { menu = ""; delTarget = padP } }
+              }
+            }
+            Popup {
+              visible: menu == "export"
+              onDismiss: menu = ""
+              ExportPanel { }
+            }
+          }
+        }
+      }
+      Box {
+        weight: 1
+        fill: width
+        align: bottomStart
+        Pad { }
+        if !zen || abs(zoom - 1) > 0.005 || anim { Box { padding: 8; ZoomChip { } } }
+      }
+    }
+  }
+
+  component PdfPane() {
+    Box {
+      fill: true
+      background: paneBg
+      frost: paneFrost
+      border: paneBorder
+      borderColor: border
+      radius: zen ? 0 : 8 * corners
+      clip: true
+      if pdfInfo == null {
+        Text { text: "opening…"; color: muted; padding: 16 }
+      } else if !pdfInfo.ok {
+        Text { text: "couldn't open it: ${pdfInfo.error}"; color: red; padding: 16 }
+      } else {
+        Canvas {
+          fill: true
+          clip: true
+          onPress: {
+            swX = 0; swY = 0
+            if pgl {
+              pgl = false; pgV = 0
+              if pdfP != "" { let here = pdfP; let at = pdfPg; pdfPos = pdfPos.filter(x => x.p != here) + [{p: here, g: at}] }
+            }
+          }
+          onDrag: { swX = swX + dx; swY = swY + dy; pdfPg = clamp(curPg - dy / ph, 0, pgMax) }
+          onDragEnd: {
+            if pdfP != "" {
+              let here = pdfP
+              let at = pdfPg
+              pdfPos = pdfPos.filter(x => x.p != here) + [{p: here, g: at}]
+            }
+            if swX > 90 && abs(swX) > 2 * abs(swY) { mode = "pdf"; pgV = 0; haptic() }
+            else if swX < -90 && abs(swX) > 2 * abs(swY) { if eff == "pdf" && padP != "" { mode = "split"; ratio = (ratio < 0.16 || ratio > 0.86) ? 0.55 : ratio; haptic() } pgV = 0 }
+            else if abs(vy) > 300 { pgV = -vy / ph; pgl = true }
+          }
+          let cw = max(width - 2 * pdfMx, 40)
+          let ch = cw * pdfInfo.aspect
+          let step = ch + 8
+          for i in range(pgI, min(pdfReady, pgI + pgSpan)) {
+            image("${pdfDir}/p-${i + 1}.png", pdfMx, pdfMx + (i - curPg) * step, cw, ch)
+          }
+        }
+        if pdfReady < pdfInfo.n { Text { text: "rendering page ${pdfReady + 1} of ${pdfInfo.n}…"; style: small; color: muted; padding: 6; background: alpha(background, 0.7); radius: 6 } }
+      }
+    }
+  }
+
+  // the divider: drag to share the room, to an edge (or flick) to focus on one, tap for half and half
+  component Divider() {
+    Box {
+      width: wide ? 18 : null
+      height: wide ? null : 18
+      fill: wide ? "height" : "width"
+      align: center
+      onTap: { ratio = 0.5; haptic("light") }
+      onDrag: ratio = clamp(ratio - (wide ? dx / max(availW - 18, 1) : dy / max(bodyH - 18, 1)), 0.04, 0.96)
+      onDragEnd: {
+        let v = wide ? vx : vy
+        if ratio < 0.16 || v > 1800 { mode = "pdf"; haptic() }
+        else if ratio > 0.86 || v < -1800 { mode = "pad"; haptic() }
+      }
+      Box { width: wide ? 4 : 44; height: wide ? 44 : 4; radius: 2; background: alpha(foreground, 0.35) }
+    }
+  }
+
+  // focused on one: a thin bar at the edge brings the other back
+  component Peek(label, atEnd) {
+    Box {
+      height: 22
+      fill: width
+      align: center
+      offset: [0, peek]
+      onTap: { mode = "split"; ratio = (ratio < 0.16 || ratio > 0.86) ? 0.55 : ratio }
+      onDrag: peek = clamp(peek + dy, -80, 80)
+      onDragEnd: { if abs(peek) > 40 || abs(vy) > 900 { mode = "split"; ratio = (ratio < 0.16 || ratio > 0.86) ? 0.55 : ratio }; peek = 0 }
+      Row {
+        gap: 8
+        align: center
+        Box { width: 28; height: 3; radius: 2; background: alpha(foreground, 0.3) }
+        Text { text: label; style: small; color: muted }
+        Box { width: 28; height: 3; radius: 2; background: alpha(foreground, 0.3) }
+      }
+    }
+  }
+
+  // ── the page ──
+  Box {
+    fill: true
+    Column {
+      fill: true
+      gap: zen ? 0 : 6
+      padding: zen ? 0 : [gapsOut, 4, gapsOut, 0]
+      if view == "home" || (padP == "" && pdfP == "") {
+        // ── start ──
+        Column {
+          weight: 1
+          fill: width
+          scroll: true
+          gap: 14
+          padding: [12, 20]
+          Spacer { height: 30 }
+          Column {
+            gap: 0
+            align: center
+            fill: width
+            Row {
+              justify: center
+              fill: width
+              Text {
+                font: mono
+                fontSize: 15
+                color: accent
+                text: """
+                   _       _                    _
+                  (_)_ __ | | ___ __   __ _  __| |
+                  | | '_ \| |/ / '_ \ / _` |/ _` |
+                  | | | | |   <| |_) | (_| | (_| |
+                  |_|_| |_|_|\_\ .__/ \__,_|\__,_|
+                               |_|      ✎
+                """
+              }
+            }
+            Spacer { height: 6 }
+            Text { text: "─── ✎ a pad · ▤ a page · nothing else ───"; font: mono; style: small; color: muted; align: center }
+          }
+          Column {
+            gap: 10
+            padding: 14
+            fill: width
+            background: alpha(background, tileOpacity)
+            frost: tileFrost
+            border: borderWidth
+            borderColor: border
+            radius: 8 * corners
+            Row {
+              gap: 8
+              Box {
+                weight: 1
+                onTap: { busy = "new"; run("${ink} new --context ${sh(pdfP)} --page ${int(pdfPg) + 1}") }
+                Text { text: busy == "new" ? "✦ opening…" : "[ + new drawing ]"; font: mono; align: center; padding: [0, 10]; color: background; background: accent; radius: 6 * corners }
+              }
+              Box {
+                weight: 1
+                onTap: { fxExts = "pdf,ink.json"; fxOpen = true }
+                Text { text: "[ open… ]"; font: mono; align: center; padding: [0, 10]; background: alpha(foreground, 0.1); radius: 6 * corners }
+              }
+            }
+            Text { text: pdfP != "" ? "✦ haiku names and files it from what you draw, and ▤ ${pdfTab.n}" : "✦ haiku names and files it from what you draw"; style: small; color: muted }
+            if toast != "" { Text { text: toast; style: small; color: accent; maxLines: 3; onTap: toast = "" } }
+          }
+          if len(xItems) > 0 {
+            Column {
+              gap: 2
+              fill: width
+              padding: [14, 10]
+              background: alpha(background, tileOpacity)
+              frost: tileFrost
+              border: borderWidth
+              borderColor: border
+              radius: 8 * corners
+              Row {
+                Text { text: "⇣ from nvim"; style: label; color: muted; weight: 1 }
+                if len(xItems) > 3 { Text { text: "all ${len(xItems)} ›"; style: small; color: accent; onTap: xOpen = true } }
+              }
+              for x in take(xItems, 3) key "home:" + x.p {
+                ExportRow { x: x; where: "home:" }
+              }
+            }
+          }
+          if len(recent.items ?? []) > 0 {
+            Column {
+              gap: 2
+              fill: width
+              padding: [14, 10]
+              background: alpha(background, tileOpacity)
+              frost: tileFrost
+              border: borderWidth
+              borderColor: border
+              radius: 8 * corners
+              Text { text: "recent"; style: label; color: muted }
+              for r in recent.items key "recent:" + r.p {
+                Row {
+                  gap: 10
+                  align: center
+                  padding: [4, 8]
+                  onTap: toOpen = r.p
+                  onLongPress: { if !r.pdf { delTarget = r.p } }
+                  Text { text: r.pdf ? "▤" : "✎"; font: mono; color: r.pdf ? blue : accent; width: 16 }
+                  Column {
+                    gap: 0
+                    weight: 1
+                    Text { text: r.n; maxLines: 1 }
+                    Text { text: r.dir; style: small; color: muted; maxLines: 1 }
+                  }
+                }
+              }
+            }
+          }
+          if len(tabs) > 0 {
+            Box { onTap: view = "work"; Text { text: "← back to ${len(tabs)} open tab${len(tabs) == 1 ? "" : "s"}"; color: accent; align: center; padding: 8 } }
+          }
+          Spacer { height: screenInset }
+        }
+      } else {
+        // ── tabs ──
+        if !zen {
+          Row {
+            gap: 6
+            align: center
+            Text { text: "⌂"; fontSize: 18; padding: [8, 4]; color: accent; onTap: { view = "home"; toast = "" } }
+            if len(xItems) > 0 {
+              Row {
+                gap: 4
+                align: center
+                padding: [8, 4]
+                radius: 8 * corners
+                background: xOpen ? alpha(green, 0.25) : alpha(background, tileOpacity)
+                onTap: xOpen = !xOpen
+                Text { text: "⇣"; font: mono; color: green }
+                Text { text: len(xItems) > 1 ? "${len(xItems)}" : "nvim"; style: small }
+              }
+            }
+            Row {
+              gap: 6
+              align: center
+              weight: 1
+              scroll: true
+              // every tab stays: the bar scrolls sideways, and only + opens the file explorer
+              for t in shownTabs key t.p {
+                Row {
+                  gap: 4
+                  align: center
+                  padding: [8, 4, 4, 4]
+                  radius: 8 * corners
+                  background: (t.p == padP || t.p == pdfP) ? alpha(accent, 0.25) : alpha(background, tileOpacity)
+                  border: (t.p == padP && eff != "pdf") || (t.p == pdfP && eff != "pad") ? 1 : 0
+                  borderColor: accent
+                  onTap: { if t.k == "pdf" { pdfP = t.p; if mode == "pad" { mode = "split" } } else { padP = t.p; if mode == "pdf" { mode = "split" } } }
+                  Text { text: t.k == "pdf" ? "▤" : "✎"; font: mono; color: t.k == "pdf" ? blue : accent }
+                  Text { text: len(t.n) > 14 ? take(t.n, 13) + "…" : t.n; style: small; maxLines: 1 }
+                  Text {
+                    text: "×"
+                    color: muted
+                    padding: [6, 0]
+                    onTap: {
+                      let gone = t.p
+                      tabs = tabs.filter(x => x.p != gone)
+                      if padP == gone { padP = (find(tabs, x => x.k == "pad") ?? {p: ""}).p }
+                      if pdfP == gone { pdfP = (find(tabs, x => x.k == "pdf") ?? {p: ""}).p }
+                    }
+                  }
+                }
+              }
+              Text { text: "+"; fontSize: 16; padding: [10, 2]; color: accent; onTap: { fxExts = "pdf,ink.json"; fxOpen = true } }
+            }
+            Spacer { weight: 1 }
+            if showModes {
+              Box { onTap: mode = "pdf"; ToolBtn { glyph: "▤"; on: eff == "pdf" } }
+              Box { onTap: mode = "split"; ToolBtn { glyph: wide ? "◫" : "⬒"; on: eff == "split" } }
+              Box { onTap: mode = "pad"; ToolBtn { glyph: "✎"; on: eff == "pad" } }
+            }
+            Box { onTap: voiceOn = !voiceOn; ToolBtn { glyph: voiceOn ? "♪" : "♩"; on: voiceOn } }
+            Box { onTap: speech("toggle"); ToolBtn { glyph: fbBusy ? "…" : "●"; on: said.listening } }
+            Box { onTap: { holdLock = !holdLock; haptic("light") }; LockBtn { on: holdLock } }
+            Box { onTap: { zen = true; menu = "" }; ToolBtn { glyph: "⛶"; on: false } }
+          }
+          if toast != "" { Text { text: toast; style: small; color: accent; maxLines: 2; padding: [8, 0]; onTap: toast = "" } }
+          if fbText != "" { Text { text: "✦ " + fbText; style: small; color: accent; maxLines: 4; padding: [8, 0]; onTap: fbText = "" } }
+        }
+        // ── the panes ──
+        Box {
+          weight: 1
+          fill: width
+          if eff == "split" {
+            if wide {
+              Row {
+                fill: true
+                gap: 0
+                Box { weight: (1 - ratio) * 100; fill: "height"; PdfPane { } }
+                Divider { }
+                Box { weight: ratio * 100; fill: "height"; PadPane { } }
+              }
+            } else {
+              Column {
+                fill: true
+                gap: 0
+                Box { weight: (1 - ratio) * 100; fill: width; PdfPane { } }
+                Divider { }
+                Box { weight: ratio * 100; fill: width; PadPane { } }
+              }
+            }
+          } else if eff == "pad" {
+            Column {
+              fill: true
+              gap: 0
+              if pdfP != "" { Peek { label: "▤ ${pdfTab.n} · drag down"; atEnd: false } }
+              Box { weight: 1; fill: width; PadPane { } }
+            }
+          } else {
+            Column {
+              fill: true
+              gap: 0
+              Box { weight: 1; fill: width; PdfPane { } }
+              if padP != "" { Peek { label: "✎ ${padTab.n} · drag up"; atEnd: true } }
+            }
+          }
+          // no-distraction mode: the tools as a slim rail on the right side (the top stays clear for the
+          // launcher's lock chip)
+          if zen {
+            // placed with offset rather than a full-size row, so nothing lies over the pad but the rail itself
+            if menu == "zenSave" {
+                Column {
+                  offset: [fullW - 292, 56]
+                  width: 230
+                  gap: 8
+                  padding: 12
+                  radius: 12
+                  background: alpha(background, 0.94)
+                  border: 1
+                  borderColor: alpha(foreground, 0.12)
+                  Text { text: "save drawing"; style: label }
+                  Text { text: replace(padP, "/sdcard/Documents/", ""); style: small; color: muted; maxLines: 2 }
+                  Text { text: "${strokeCount} stroke${strokeCount == 1 ? "" : "s"} · auto-saved"; style: small; color: alpha(muted, 0.75) }
+                  Row {
+                    gap: 8
+                    Button { text: busy == "save" ? "…" : "save"; onTap: { busy = "save"; haptic("light"); run("${ink} sync ${sh(padP)}") } }
+                    Button { text: busy == "file" ? "haiku…" : "✦ file"; onTap: { busy = "file"; haptic("light"); run("${ink} refile ${sh(padP)} --context ${sh(pdfP)} --page ${int(pdfPg) + 1}") } }
+                  }
+                }
+            }
+            if menu == "zenExport" {
+                Column {
+                  offset: [fullW - 312, 56]
+                  radius: 12
+                  background: alpha(background, 0.94)
+                  ExportPanel { }
+                }
+            }
+            if fbText != "" || said.listening {
+                Text {
+                  offset: [12, 56]
+                  width: fullW - 90
+                  text: said.listening ? "listening… ${said.text ?? ""}" : "✦ " + fbText
+                  padding: [10, 8]
+                  radius: 12
+                  color: foreground
+                  background: alpha(background, 0.92)
+                  maxLines: 4
+                  onTap: fbText = ""
+                }
+            }
+            if toast != "" && !said.listening && fbText == "" {
+                Text {
+                  offset: [12, 56]
+                  width: min(fullW - 90, 380)
+                  text: toast
+                  style: small
+                  padding: [10, 7]
+                  radius: 10
+                  color: accent
+                  background: alpha(background, 0.92)
+                  border: 1
+                  borderColor: alpha(accent, 0.25)
+                  maxLines: 2
+                  onTap: toast = ""
+                }
+            }
+            if menu == "zenTabs" {
+                Column {
+                  offset: [fullW - 262, 56]
+                  width: 200
+                  gap: 2
+                  padding: [8, 8]
+                  radius: 12
+                  background: alpha(background, 0.94)
+                  border: 1
+                  borderColor: alpha(foreground, 0.12)
+                  Text { text: "${len(tabs)} open tab${len(tabs) == 1 ? "" : "s"}"; style: small; color: muted; padding: [4, 2] }
+                  Column {
+                    gap: 2
+                    scroll: true
+                    height: min(len(tabs) * 42, max(bodyH - 220, 120))
+                    for t in tabs key t.p {
+                      Row {
+                        gap: 6
+                        align: center
+                        padding: [8, 4, 4, 4]
+                        radius: 8 * corners
+                        background: (t.p == padP || t.p == pdfP) ? alpha(accent, 0.25) : alpha(foreground, 0.06)
+                        onTap: { if t.k == "pdf" { pdfP = t.p; if mode == "pad" { mode = "split" } } else { padP = t.p; if mode == "pdf" { mode = "split" } }; view = "work"; menu = "" }
+                        Text { text: t.k == "pdf" ? "▤" : "✎"; font: mono; color: t.k == "pdf" ? blue : accent }
+                        Text { text: t.n; style: small; maxLines: 1; weight: 1 }
+                        Text {
+                          text: "×"
+                          color: muted
+                          padding: [8, 0]
+                          onTap: {
+                            let gone = t.p
+                            tabs = tabs.filter(x => x.p != gone)
+                            if padP == gone { padP = (find(tabs, x => x.k == "pad") ?? {p: ""}).p }
+                            if pdfP == gone { pdfP = (find(tabs, x => x.k == "pdf") ?? {p: ""}).p }
+                          }
+                        }
+                      }
+                    }
+                  }
+                  Text { text: "+ new / open…"; color: accent; padding: [8, 6]; onTap: { menu = ""; fxExts = "pdf,ink.json"; fxOpen = true } }
+                }
+            }
+            if menu == "zenOpts" {
+                Column {
+                  offset: [fullW - 262, 56]
+                  width: 200
+                  gap: 4
+                  padding: [12, 8]
+                  radius: 12
+                  background: alpha(background, 0.92)
+                  Text { text: "cover the wallpaper ${round(zenA * 100)}%"; style: small; color: muted }
+                  Slider { value: zenA * 100; min: 30; max: 100; step: 5; live: true; onChange: zenA = value / 100 }
+                }
+            }
+              Column {
+                offset: [fullW - 54, 56]
+                gap: 2
+                align: center
+                padding: [4, 8]
+                radius: 18
+                background: alpha(background, 0.85)
+                border: 1
+                borderColor: alpha(foreground, 0.12)
+                Box { onTap: menu = menu == "zenTabs" ? "" : "zenTabs"; ToolBtn { glyph: "☰"; on: menu == "zenTabs" } }
+                Box { width: 20; height: 1; background: alpha(foreground, 0.15) }
+                if eff != "pdf" {
+                  Box { onTap: { tool = "pen"; sel = [] }; ToolBtn { glyph: "✎"; on: tool == "pen" } }
+                  Box { onTap: { tool = "erase"; sel = [] }; ToolBtn { glyph: "⌫"; on: tool == "erase" } }
+                  Box { onTap: tool = "select"; ToolBtn { glyph: "⬚"; on: tool == "select" } }
+                  Box {
+                    onTap: {
+                      let u = last(mine)
+                      if u != null {
+                        chunks = chunks.map(ch => merge(ch, {s: ch.s.filter(s => s.id != u)})).filter(ch => len(ch.s) > 0)
+                        mine = remove(mine, -1)
+                        run("${ink} del ${sh(padP)} ${u}")
+                      }
+                    }
+                    ToolBtn { glyph: "↶"; on: false }
+                  }
+                  if len(sel) > 0 {
+                    Text {
+                      text: "⌫${len(sel)}"
+                      style: small
+                      color: red
+                      padding: [0, 6]
+                      onTap: {
+                        let gone = sel
+                        chunks = chunks.map(ch => merge(ch, {s: ch.s.filter(s => !contains(gone, s.id))})).filter(ch => len(ch.s) > 0)
+                        sel = []
+                        run("${ink} del ${sh(padP)} ${sh(join(gone, ","))}")
+                      }
+                    }
+                  }
+                  Box { width: 20; height: 1; background: alpha(foreground, 0.15) }
+                  for c in penColors {
+                    Box {
+                      size: 30
+                      align: center
+                      onTap: { pen = c; if tool != "pen" { tool = "pen" } }
+                      Box { size: pen == c ? 20 : 14; radius: 10; background: get(pal, c, foreground); border: pen == c ? 2 : 0; borderColor: foreground }
+                    }
+                  }
+                  Box { width: 20; height: 1; background: alpha(foreground, 0.15) }
+                }
+                Box { onTap: speech("toggle"); ToolBtn { glyph: fbBusy ? "…" : "●"; on: said.listening } }
+                Box { onTap: voiceOn = !voiceOn; ToolBtn { glyph: voiceOn ? "♪" : "♩"; on: voiceOn } }
+                if len(xItems) > 0 { Box { onTap: xOpen = !xOpen; ToolBtn { glyph: "⇣"; on: xOpen } } }
+                if eff != "pdf" { Box { onTap: menu = menu == "zenSave" ? "" : "zenSave"; SaveBtn { on: menu == "zenSave" } } }
+                if eff != "pdf" { Box { onTap: menu = menu == "zenExport" ? "" : "zenExport"; ToolBtn { glyph: "⇪"; on: menu == "zenExport" } } }
+                Box { onTap: menu = menu == "zenOpts" ? "" : "zenOpts"; ToolBtn { glyph: "◐"; on: menu == "zenOpts" } }
+                Box { onTap: { holdLock = !holdLock; haptic("light") }; LockBtn { on: holdLock } }
+                Box { onTap: { zen = false; menu = "" }; ToolBtn { glyph: "⤡"; on: false } }
+              }
+          }
+        }
+        if !zen { Spacer { height: screenInset } }
+      }
+    }
+    if delTarget != "" {
+      Box {
+        fill: true
+        align: center
+        background: alpha(black, 0.55)
+        onTap: delTarget = ""
+        Column {
+          width: min(fullW - 48, 340)
+          gap: 12
+          padding: 18
+          background: alpha(background, 0.97)
+          border: borderWidth
+          borderColor: red
+          radius: 10 * corners
+          onTap: { }
+          Text { text: "delete this drawing?"; style: title; color: red }
+          Text { text: replace(last(split(delTarget, "/")), ".ink.json", ""); font: mono; maxLines: 2 }
+          Text { text: "The drawing and its .svg are deleted from ${replace(join(remove(split(delTarget, "/"), -1), "/"), "/sdcard/Documents/", "")}. This can't be undone."; style: small; color: muted }
+          Row {
+            gap: 10
+            Text { text: "cancel"; align: center; weight: 1; padding: [0, 10]; radius: 6 * corners; background: alpha(foreground, 0.1); onTap: delTarget = "" }
+            Text {
+              text: "delete"
+              align: center
+              weight: 1
+              padding: [0, 10]
+              radius: 6 * corners
+              color: background
+              background: red
+              onTap: {
+                let p = delTarget
+                deleting = p
+                run("${ink} rm ${sh(p)}")
+                tabs = tabs.filter(t => t.p != p)
+                if padP == p {
+                  chunks = []
+                  padP = (find(tabs, t => t.k == "pad") ?? {p: ""}).p
+                }
+                toast = "deleted ${replace(last(split(p, "/")), ".ink.json", "")}"
+                delTarget = ""
+                haptic()
+              }
+            }
+          }
+        }
+      }
+    }
+    if xOpen {
+      Box {
+        fill: true
+        align: center
+        background: alpha(black, 0.45)
+        onTap: xOpen = false
+        Column {
+          width: min(fullW - 48, 380)
+          gap: 2
+          padding: 14
+          background: alpha(background, 0.97)
+          border: borderWidth
+          borderColor: border
+          radius: 10 * corners
+          onTap: { }
+          Row {
+            align: center
+            padding: [0, 0, 6, 0]
+            Text { text: "⇣ from nvim"; style: title; weight: 1 }
+            Text { text: "×"; fontSize: 18; color: muted; padding: [0, 6]; onTap: xOpen = false }
+          }
+          for x in xItems key "list:" + x.p {
+            ExportRow { x: x; where: "list:" }
+          }
+          if len(xItems) == 0 { Text { text: "nothing exported yet"; color: muted; padding: [6, 8] } }
+          Text { text: "swipe one away to take it off the list · :Md2PdfExport or <leader>mE in nvim · :Md2PdfAuto on every save"; style: small; color: muted; padding: [8, 8, 0, 8] }
+        }
+      }
+    }
+    if fxOpen {
+      Column {
+        fill: true
+        padding: [12, 40, 12, 12]
+        FileExplorer { title: "open"; weight: 1 }
+        Spacer { height: screenInset }
+      }
+    }
+  }
+}

@@ -1,0 +1,26 @@
+app "hyprland" {
+  meta { owl: 29 }
+  title: "Hyprland"
+  icon: """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+    <rect width="256" height="256" rx="56" fill="#11111b"/>
+    <path d="M60 196V60l68 70 68-70v136" fill="none" stroke="#89b4fa" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="128" cy="176" r="14" fill="#a6e3a1"/>
+  </svg>"""
+  state tick = 0
+  state last = ""
+  source st = cmd("/opt/omahypr/hypr-window status; echo ${tick}")
+  on st first { last = value }
+  Column {
+    gap: 14
+    padding: [24, 20]
+    Text { text: "Hyprland as its own window"; fontSize: 22 }
+    Text { text: "Zero-copy buffers work in a full window (not inside a home tile). Start it here; it appears as a separate window and stays in your recents."; fontSize: 14; opacity: 0.8 }
+    Text { text: contains(last, "running") ? "● running" : "○ stopped"; fontSize: 20 }
+    Row {
+      gap: 10
+      Button { text: "Start"; onTap: { run("/opt/omahypr/hypr-window start"); tick = tick + 1 } }
+      Button { text: "Restart"; onTap: { run("/opt/omahypr/hypr-window restart"); tick = tick + 1 } }
+      Button { text: "Stop"; onTap: { run("/opt/omahypr/hypr-window stop"); tick = tick + 1 } }
+    }
+  }
+}

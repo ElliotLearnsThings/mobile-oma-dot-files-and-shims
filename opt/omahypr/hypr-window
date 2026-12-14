@@ -1,0 +1,15 @@
+#!/bin/sh
+# hypr-window [start|restart|stop|status]
+# Hyprland as its OWN window on the launcher (a SurfaceView window: zero-copy buffers work there, not inside a home tile).
+# The hypr home page (hypr.owl) must not also start one: ~/.cache/omahypr/closed makes it show its start button instead.
+dir="$HOME/.cache/omahypr"; mkdir -p "$dir"
+running() { pgrep -x Hyprland >/dev/null; }
+case "${1:-start}" in
+  status) running && echo running || echo stopped ;;
+  stop) touch "$dir/closed"; pkill -TERM -x Hyprland 2>/dev/null; echo stopped > "$dir/state" ;;
+  start|restart)
+    [ "${1:-start}" = start ] && running && { echo running; exit 0; }
+    touch "$dir/closed" "$dir/keep"
+    setsid nohup /opt/omahypr/hypr-tile </dev/null >"$dir/window.log" 2>&1 &
+    echo started ;;
+esac

@@ -1,0 +1,22 @@
+widget "wallet" {
+  meta { owl: 19 }
+  size: 6x3
+  minSize: 4x3
+  fps: 6
+
+  onTap: androidApp("com.google.android.apps.walletnfcrel")
+
+  Column {
+    padding: 8
+      Text { font: mono; fontSize: 15; maxLines: 1; spans: ["                        Swedbank  ", {text: ["❂","✺","✹","✸"][floor(time * 0.8) % 4], color: "#ffc34d"}] }
+      Text { font: mono; fontSize: 15; maxLines: 1; spans: ["            ", {text: pad("", 10, ["█","▓","▒","▓"][floor(time * 1.2 + 0.0) % 4]), color: "#ff6a2e"}, " ", {text: pad("", 6, ["█","▓","▒","▓"][floor(time * 1.2 + 0.5) % 4]), color: "#ff6a2e"}] }
+      Text { font: mono; fontSize: 15; maxLines: 1; spans: ["        ", {text: pad("", 26, ["█","▓","▒","▓"][floor(time * 1.2 + 1.0) % 4]), color: "#ff6a2e"}] }
+      Text { font: mono; fontSize: 15; maxLines: 1; spans: [{text: ["    ",")   ","))  ",")))"][floor(time * 1) % 4] + "  ", color: "white"}, {text: pad("", 28, ["█","▓","▒","▓"][floor(time * 1.2 + 1.5) % 4]), color: "#ff6a2e"}] }
+      Text { font: mono; fontSize: 15; maxLines: 1; spans: ["  ", {text: pad("", 32, ["█","▓","▒","▓"][floor(time * 1.2 + 2.0) % 4]), color: "#ff6a2e"}] }
+      Text { font: mono; fontSize: 15; maxLines: 1; spans: ["      ", {text: pad("", 26, ["█","▓","▒","▓"][floor(time * 1.2 + 2.5) % 4]), color: "#ff6a2e"}] }
+      Text { font: mono; fontSize: 15; maxLines: 1; spans: ["        ", {text: pad("", 8, ["█","▓","▒","▓"][floor(time * 1.2 + 3.0) % 4]), color: "#ff6a2e"}, "  ", {text: pad("", 3, ["█","▓","▒","▓"][floor(time * 1.2 + 3.2) % 4]), color: "#ff6a2e"}, "  ", {text: pad("", 8, ["█","▓","▒","▓"][floor(time * 1.2 + 3.4) % 4]), color: "#ff6a2e"}] }
+      Text { font: mono; fontSize: 15; maxLines: 1; spans: ["            ", {text: pad("", 4, ["█","▓","▒","▓"][floor(time * 1.2 + 3.6) % 4]), color: "#ff6a2e"}, " ", {text: pad("", 6, ["█","▓","▒","▓"][floor(time * 1.2 + 3.8) % 4]), color: "#ff6a2e"}, {text: "              debit", color: "white"}, {text: floor(time * 0.8) % 2 == 0 ? "_" : " ", color: "white"}] }
+      Text { font: mono; fontSize: 15; maxLines: 1; spans: ["              ", {text: pad("", 6, ["█","▓","▒","▓"][floor(time * 1.2 + 4.0) % 4]), color: "#ff6a2e"}, "  ", {text: pad("", 10, ["█","▓","▒","▓"][floor(time * 1.2 + 4.2) % 4]), color: "#ff6a2e"}] }
+      Text { font: mono; fontSize: 15; maxLines: 1; spans: ["              ", {text: pad("", 6, ["█","▓","▒","▓"][floor(time * 1.2 + 4.5) % 4]), color: "#ff6a2e"}, {text: "                  ", color: "white"}, {text: "●", color: "#eb001b"}, {text: "●", color: "#f79e1b"}] }
+  }
+}

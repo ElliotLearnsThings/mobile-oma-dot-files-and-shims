@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Maps
+Exec=/opt/omamango/webapps/webapp-launch maps
+StartupWMClass=webapp-maps
+Categories=Network;WebBrowser;
+Terminal=false
+Icon=/root/.local/share/webapps/maps/icon.png

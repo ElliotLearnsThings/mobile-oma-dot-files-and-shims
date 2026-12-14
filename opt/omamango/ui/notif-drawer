@@ -1,0 +1,1207 @@
+#!/usr/bin/env python3
+"""notif-drawer: touch-friendly notification history drawer on a wlr-layer-shell compositor.
+
+Reads the persistent history store (notif_store.py), not makoctl history. Three tabs
+(open / current / handled), one section per app, swipe left = handled, swipe right = toggle current (or restore from handled).
+
+Usage:
+  notif-drawer [toggle|show|hide|status|dnd] [--no-fork]
+
+  toggle   open the drawer if closed, close it (SIGTERM to its pid) if open (default)
+  show     open the drawer; --no-fork runs it in the foreground for debugging
+  hide     close the drawer if open
+  status   print open/closed and the do-not-disturb state
+  dnd      toggle do-not-disturb (only if mako defines the mode in its config)
+
+Env:
+  NOTIF_NO_BACKDROP=1   do not create the tap-to-close dimmer behind the drawer
+  NOTIF_HISTORY_DIR     read by notif_store (default ~/.local/share/notif-history)
+  XDG_RUNTIME_DIR       pidfile location (notif-drawer.pid); falls back to /run/user/<uid>
+"""
+import argparse
+import datetime
+import glob
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+import gi
+gi.require_version('Gtk', '3.0')
+gi.require_version('Gdk', '3.0')
+gi.require_version('GtkLayerShell', '0.1')
+from gi.repository import Gtk, Gdk, GLib, GdkPixbuf, GtkLayerShell, Pango  # noqa: E402
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import notif_store  # noqa: E402
+
+sys.path.insert(0, '/opt/omamango/notify')
+try:
+    from app_icons import lookup as app_glyph_lookup
+except Exception:  # glyphs are optional
+    app_glyph_lookup = None
+
+NAME = 'notif-drawer'
+SELF = os.path.abspath(__file__)
+DRAWER_FRACTION = 0.74
+ANIM_MS = 140
+ANIM_FRAMES = 7          # smooth ease-out slide; disable with NOTIF_ANIM=0
+ANIM_ENABLED = os.environ.get('NOTIF_ANIM', '0') == '1'
+POLL_MS = 2000           # store signature check; no subprocess or JSON unless it changed
+DND_MODE = 'do-not-disturb'
+TAP_SLOP = 16            # px: a drag shorter than this on both axes is a tap
+SWIPE_DX = 80            # px: effortless one-thumb swipe distance
+SWIPE_DY = 55            # ... if vertical movement stays below this
+HINT_DX = 18             # px: colour hint starts here
+ICON_PX = 36
+MAX_PER_APP = 50
+
+CSS = """
+window { background-color: transparent; }
+.drawer {
+  background-color: rgba(29, 32, 33, 0.96);
+  color: #e2d3ba;
+  font-family: 'GeistMono Nerd Font', 'Symbols Nerd Font', monospace;
+  font-size: 13.5pt;
+  border-radius: 24px;
+  border: 1.5px solid rgba(216, 166, 87, 0.38);
+  padding: 18px 18px 8px 18px;
+}
+.title { font-size: 16pt; font-weight: bold; color: #ebdbb2; }
+button {
+  min-height: 46px;
+  min-width: 46px;
+  border-radius: 13px;
+  background-image: none;
+  background-color: #282828;
+  color: #d4be98;
+  border: 1px solid rgba(212, 190, 152, 0.14);
+  box-shadow: none;
+  padding: 0 10px;
+}
+button:hover { background-color: #32302f; }
+button.dnd-on { background-color: #d8a657; color: #1d2021; border-color: #d8a657; font-weight: bold; }
+button:checked, button:checked:hover { background-image: none; background-color: #d8a657; color: #1d2021; border-color: #d8a657; font-weight: bold; }
+button:checked label { color: #1d2021; }
+button.small { min-height: 42px; min-width: 48px; font-size: 11pt; padding: 0 14px; border-radius: 12px; }
+button.action { min-width: 48px; min-height: 48px; font-size: 16pt; border-radius: 14px; background-color: #32302f; }
+button.action-current-on { background-color: #283a40; color: #7daea3; border-color: #7daea3; }
+button.close-pill { color: #ea6962; border-color: rgba(234, 105, 98, 0.28); }
+button.handle { background-color: transparent; border: none; min-height: 48px; }
+button.handle:hover { background-color: transparent; }
+entry {
+  min-height: 50px;
+  font-size: 14pt;
+  border-radius: 14px;
+  background-color: #282828;
+  color: #ebdbb2;
+  border: 1px solid rgba(212, 190, 152, 0.16);
+  padding: 0 14px;
+}
+entry:focus { border-color: #d8a657; }
+.card {
+  background-color: #282828;
+  border: 1px solid rgba(212, 190, 152, 0.10);
+  border-radius: 16px;
+  min-height: 64px;
+}
+.card.hint-done { background-color: #324027; border-color: #a9b665; }
+.card.hint-back { background-color: #283a40; border-color: #7daea3; }
+.card.hint-current { background-color: #283a40; border-color: #7daea3; }
+.card-title { font-weight: bold; color: #ebdbb2; }
+.card-text { color: #bdae93; font-size: 12.5pt; }
+.handled-card { background-color: rgba(40, 40, 40, 0.65); }
+.handled-card .card-title, .handled-card .card-text { color: #928374; }
+.age { color: #928374; font-size: 11pt; }
+.tag { color: #d8a657; font-size: 10.5pt; }
+.tag-current { color: #7daea3; font-size: 10.5pt; font-weight: bold; }
+.stripe-current { background-color: #d8a657; border-radius: 16px 0 0 16px; }
+.stripe-pinned { background-color: #7daea3; border-radius: 16px 0 0 16px; }
+.stripe-handled { background-color: #504945; border-radius: 16px 0 0 16px; }
+.group-title { color: #d8a657; font-weight: bold; font-size: 13pt; }
+.app-glyph { font-family: 'Symbols Nerd Font Mono'; font-size: 18pt; color: #d8a657; }
+.empty-title { font-size: 17pt; font-weight: bold; color: #d8a657; }
+.empty-sub { color: #928374; }
+.handle-bar { min-width: 96px; min-height: 5px; border-radius: 3px; background-color: #665c54; }
+.backdrop { background-color: rgba(0, 0, 0, 0.45); }
+scrollbar { opacity: 0; min-width: 0; min-height: 0; }
+"""
+
+
+# ---------------------------------------------------------------- pidfile / processes
+
+def runtime_dir():
+    return os.environ.get('XDG_RUNTIME_DIR') or '/run/user/%d' % os.getuid()
+
+
+def pidfile_path():
+    return os.path.join(runtime_dir(), NAME + '.pid')
+
+
+def read_text(path):
+    try:
+        with open(path, encoding='utf-8', errors='replace') as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def is_our_drawer(pid):
+    """True only if pid is alive and its cmdline mentions notif-drawer."""
+    try:
+        os.kill(pid, 0)
+        with open('/proc/%d/cmdline' % pid, 'rb') as f:
+            cmd = f.read()
+    except OSError:
+        return False
+    return b'notif-drawer' in cmd
+
+
+def read_pid():
+    raw = read_text(pidfile_path())
+    try:
+        pid = int(raw.strip())
+    except (AttributeError, ValueError):
+        return None
+    return pid if is_our_drawer(pid) else None
+
+
+def write_pid(pid):
+    path = pidfile_path()
+    tmp = path + '.%d.tmp' % os.getpid()
+    try:
+        with open(tmp, 'w') as f:
+            f.write('%d\n' % pid)
+        os.replace(tmp, path)
+    except OSError as e:
+        print('%s: cannot write pidfile: %s' % (NAME, e), file=sys.stderr)
+
+
+def release_pidfile():
+    raw = read_text(pidfile_path())
+    try:
+        if raw is not None and int(raw.strip()) == os.getpid():
+            os.unlink(pidfile_path())
+    except (ValueError, OSError):
+        pass
+
+
+def start_detached():
+    """Start a foreground drawer in its own session (setsid), detached from this shell."""
+    proc = subprocess.Popen(
+        [sys.executable, SELF, 'show', '--no-fork'],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True, close_fds=True, env=os.environ.copy())
+    write_pid(proc.pid)
+    return proc.pid
+
+
+def signal_drawer(pid):
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError as e:
+        print('%s: could not signal %d: %s' % (NAME, pid, e), file=sys.stderr)
+        return False
+    return True
+
+
+def fire(*argv):
+    """Start a command and do not wait for it."""
+    try:
+        subprocess.Popen(list(argv), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+    except OSError as e:
+        print('%s: %s: %s' % (NAME, argv[0], e), file=sys.stderr)
+
+
+# ---------------------------------------------------------------- makoctl (tap and DND only)
+
+def makoctl(*args):
+    """Run makoctl; returns (returncode, stdout). returncode -1 if it could not run."""
+    try:
+        r = subprocess.run(['makoctl', *args], stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, timeout=1, text=True)
+    except (OSError, subprocess.TimeoutExpired):
+        return -1, ''
+    return r.returncode, r.stdout
+
+
+def run_makoctl(*args):
+    rc, _ = makoctl(*args)
+    return rc
+
+
+def mako_default_id(app, title):
+    """Id of an active mako notification from this app with this summary that has a
+    default action, else None. Only called on tap."""
+    rc, out = makoctl('list', '-j')
+    if rc != 0:
+        return None
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return None
+    if isinstance(data, dict):
+        data = data.get('data')
+    if isinstance(data, list) and data and isinstance(data[0], list):
+        data = data[0]
+    if not isinstance(data, list):
+        return None
+    for n in data:
+        if not isinstance(n, dict):
+            continue
+        if n.get('app_name') != app or n.get('summary') != title:
+            continue
+        acts = n.get('actions') or {}
+        has_default = 'default' in acts if isinstance(acts, (dict, list)) else False
+        if has_default:
+            try:
+                return int(n['id'])
+            except (KeyError, TypeError, ValueError):
+                return None
+    return None
+
+
+def focus_window(app_id):
+    """Focus the window of app_id on the running compositor. Returns True if a command was sent.
+
+    Hyprland: hyprctl dispatch focuswindow class:<re>. Mango (mmsg) is not handled: its
+    dispatch list has no verified focus-by-app-id command (focusid takes a client id).
+    """
+    if not app_id:
+        return False
+    if os.environ.get('HYPRLAND_INSTANCE_SIGNATURE') and shutil.which('hyprctl'):
+        fire('hyprctl', 'dispatch', 'focuswindow', 'class:^(%s)$' % re.escape(app_id))
+        return True
+    return False
+
+
+def open_notification(rec):
+    """Tap action: invoke mako's default action if mako still has it, else launch webapp or focus window."""
+    nid = mako_default_id(rec.get('app') or '', rec.get('title') or '')
+    if nid is not None:
+        fire('makoctl', 'invoke', '-n', str(nid), 'default')
+        return True
+    app_id = str(rec.get('app_id') or '')
+    if app_id.startswith('webapp-'):
+        wname = app_id[len('webapp-'):]
+        if os.path.isfile('/opt/omamango/webapps/apps/%s.env' % wname):
+            fire('/opt/omamango/webapps/webapp-launch', wname)
+            return True
+    return focus_window(app_id)
+
+
+# ---------------------------------------------------------------- DND (mako config)
+
+def dnd_is_on():
+    rc, out = makoctl('mode')
+    return rc == 0 and DND_MODE in out.split()
+
+
+def mako_config_paths():
+    """Config of the running mako (its -c argument, read-only /proc look), else the user's."""
+    paths = []
+    for d in os.listdir('/proc'):
+        if not d.isdigit():
+            continue
+        comm = read_text('/proc/%s/comm' % d)
+        if comm is None or comm.strip() != 'mako':
+            continue
+        try:
+            with open('/proc/%s/cmdline' % d, 'rb') as f:
+                argv = f.read().split(b'\0')
+        except OSError:
+            continue
+        for i, a in enumerate(argv):
+            if a in (b'-c', b'--config') and i + 1 < len(argv):
+                paths.append(argv[i + 1].decode(errors='replace'))
+            elif a.startswith(b'--config='):
+                paths.append(a[len(b'--config='):].decode(errors='replace'))
+    if not paths:
+        xdg = os.environ.get('XDG_CONFIG_HOME') or os.path.join(os.path.expanduser('~'), '.config')
+        paths.append(os.path.join(xdg, 'mako', 'config'))
+    return paths
+
+
+def mako_has_dnd_mode():
+    pat = re.compile(r'^\s*\[mode=' + re.escape(DND_MODE) + r'\]\s*$', re.M)
+    for p in mako_config_paths():
+        text = read_text(p)
+        if text and pat.search(text):
+            return True
+    return False
+
+
+# ---------------------------------------------------------------- record helpers
+
+def one_line(value):
+    return ' '.join(str(value or '').split())
+
+
+def matches(rec, q):
+    """q is lower-case and non-empty: substring match on app, title or text."""
+    for field in ('app', 'title', 'text'):
+        if q in str(rec.get(field) or '').lower():
+            return True
+    return False
+
+
+def fmt_age(t, now=None):
+    """'now', '5m', '2h', 'yesterday', '3d', then a date."""
+    now = time.time() if now is None else now
+    try:
+        t = float(t)
+    except (TypeError, ValueError):
+        return ''
+    d = now - t
+    if d < 60:
+        return 'now'
+    if d < 3600:
+        return '%dm' % (d // 60)
+    lt = time.localtime(t)
+    days = (datetime.date.fromtimestamp(now) - datetime.date(lt.tm_year, lt.tm_mon, lt.tm_mday)).days
+    if days <= 0:
+        return '%dh' % (d // 3600)
+    if days == 1:
+        return 'yesterday'
+    if days < 7:
+        return '%dd' % days
+    return time.strftime('%d %b', lt)
+
+
+def make_icon(path):
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        pb = GdkPixbuf.Pixbuf.new_from_file_at_size(path, ICON_PX, ICON_PX)
+    except GLib.Error:
+        return None
+    img = Gtk.Image.new_from_pixbuf(pb)
+    img.set_valign(Gtk.Align.CENTER)
+    return img
+
+
+def set_class(widget, name, on):
+    ctx = widget.get_style_context()
+    if on:
+        ctx.add_class(name)
+    else:
+        ctx.remove_class(name)
+
+
+# ---------------------------------------------------------------- UI
+
+class Drawer:
+    def __init__(self, use_backdrop):
+        if not GtkLayerShell.is_supported():
+            raise RuntimeError('compositor does not support wlr-layer-shell')
+        display = Gdk.Display.get_default()
+        if display is None:
+            raise RuntimeError('no display (WAYLAND_DISPLAY unset?)')
+        self.monitor = display.get_primary_monitor() or display.get_monitor(0)
+        if self.monitor is not None:
+            geo = self.monitor.get_geometry()
+            mon_w, mon_h = geo.width, geo.height
+        else:
+            mon_w, mon_h = 1080, 1920
+        self.mon_w, self.mon_h = self._query_monitor_size(mon_w, mon_h)
+        self.kbd_shown = False
+        self.kbd_opened_by_us = False
+        self._last_kbd_state = None
+        self._kbd_timer_id = 0
+        self._calc_layout()
+        self.margin = -self.height if ANIM_ENABLED else self.target_top
+        self.closing = False
+        self.anim_id = 0
+        self.records = []        # newest first, from notif_store.load_all()
+        self.handled = set()     # ids, from notif_store.get_handled()
+        self.current = set()     # ids pinned as current, from notif_store.get_current()
+        self.last_sig = None
+        self.tab = 'open'
+        self.shown_query = ''
+        self.rebuild_pending = 0
+        self.dnd_ok = mako_has_dnd_mode()
+
+        screen = Gdk.Screen.get_default()
+        static = Gtk.CssProvider()
+        static.load_from_data(CSS.encode())
+        Gtk.StyleContext.add_provider_for_screen(
+            screen, static, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        self.backdrop = self.build_backdrop() if use_backdrop else None
+        self.win = self.build_drawer(self.mon_w)
+        screen.connect('size-changed', lambda *_: GLib.idle_add(self._on_screen_resize))
+        screen.connect('monitors-changed', lambda *_: GLib.idle_add(self._on_screen_resize))
+
+    def _mango_ipc(self, cmd):
+        sp = os.environ.get('MANGO_INSTANCE_SIGNATURE')
+        if not sp or not os.path.exists(sp):
+            socks = sorted(glob.glob(os.path.join(runtime_dir(), 'mango-*.sock')), key=os.path.getmtime)
+            sp = socks[-1] if socks else None
+        if not sp:
+            return None
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(0.8)
+        try:
+            s.connect(sp)
+            s.sendall((cmd + '\n').encode('utf-8'))
+            s.shutdown(socket.SHUT_WR)
+            chunks = []
+            while True:
+                b = s.recv(65536)
+                if not b:
+                    break
+                chunks.append(b)
+            return json.loads(b''.join(chunks).decode('utf-8', 'replace'))
+        except Exception:
+            return None
+        finally:
+            s.close()
+
+    def _query_monitor_size(self, fb_w, fb_h):
+        data = self._mango_ipc('get all-monitors') or {}
+        for m in data.get('monitors', []):
+            if m.get('active'):
+                return int(m['width']), int(m['height'])
+        return fb_w, fb_h
+
+    def _query_kbd_shown(self):
+        data = self._mango_ipc('get all-layers')
+        if data is not None:
+            return any(l.get('name') == 'wvkbd' for l in data.get('layers', []))
+        return self._read_kbd_state_file()
+
+    def _state_dir(self):
+        return os.environ.get('OMA_STATE') or os.path.expanduser('~/.cache/omamango/state')
+
+    def _read_kbd_state_file(self):
+        raw = read_text(os.path.join(self._state_dir(), 'kbd'))
+        return (raw or '').strip() == 'shown'
+
+    def _kbd_suppressed(self):
+        return os.path.exists(os.path.join(self._state_dir(), 'kbd-auto-suppressed'))
+
+    def _calc_layout(self):
+        bar_top = 48
+        self.width = min(720, max(280, self.mon_w - 24))
+        self.side_margin = max(12, (self.mon_w - self.width) // 2)
+        if self.kbd_shown:
+            self.kb_h = 490 if self.mon_w < self.mon_h else 460
+            avail_h = max(200, self.mon_h - self.kb_h - bar_top - 14)
+            self.height = min(560, avail_h)
+            self.target_top = bar_top + 6
+        else:
+            self.kb_h = 0
+            self.height = max(240, min(720, int(self.mon_h * DRAWER_FRACTION)))
+            self.target_top = bar_top + 8
+
+    def _apply_layout(self):
+        if self.closing:
+            return
+        self._calc_layout()
+        if self.backdrop is not None:
+            GtkLayerShell.set_margin(self.backdrop, GtkLayerShell.Edge.BOTTOM, self.kb_h)
+            self.backdrop.queue_resize()
+        GtkLayerShell.set_margin(self.win, GtkLayerShell.Edge.LEFT, self.side_margin)
+        GtkLayerShell.set_margin(self.win, GtkLayerShell.Edge.RIGHT, self.side_margin)
+        self.set_margin(self.target_top)
+        self.win.set_default_size(self.width, self.height)
+        self.win.set_size_request(-1, self.height)
+        self.win.resize(self.width, self.height)
+
+    def _sync_kbd(self, use_ipc=False):
+        if self.closing:
+            return False
+        shown = self._query_kbd_shown() if use_ipc else self._read_kbd_state_file()
+        if shown != self.kbd_shown:
+            self.kbd_shown = shown
+            self._apply_layout()
+        return not use_ipc
+
+    def _on_screen_resize(self):
+        if self.closing:
+            return False
+        self.mon_w, self.mon_h = self._query_monitor_size(self.mon_w, self.mon_h)
+        self.kbd_shown = self._query_kbd_shown()
+        self._apply_layout()
+        return False
+
+    # -- windows
+
+    def layer_window(self, namespace):
+        win = Gtk.Window()
+        win.set_decorated(False)
+        win.set_app_paintable(True)
+        visual = Gdk.Screen.get_default().get_rgba_visual()
+        if visual is not None:
+            win.set_visual(visual)
+        GtkLayerShell.init_for_window(win)
+        GtkLayerShell.set_namespace(win, namespace)
+        GtkLayerShell.set_layer(win, GtkLayerShell.Layer.OVERLAY)
+        if self.monitor is not None:
+            GtkLayerShell.set_monitor(win, self.monitor)
+        GtkLayerShell.set_exclusive_zone(win, -1)
+        return win
+
+    def build_backdrop(self):
+        bd = self.layer_window(NAME + '-backdrop')
+        for edge in (GtkLayerShell.Edge.TOP, GtkLayerShell.Edge.BOTTOM,
+                     GtkLayerShell.Edge.LEFT, GtkLayerShell.Edge.RIGHT):
+            GtkLayerShell.set_anchor(bd, edge, True)
+        GtkLayerShell.set_keyboard_mode(bd, GtkLayerShell.KeyboardMode.NONE)
+        ev = Gtk.EventBox()
+        ev.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.TOUCH_MASK)
+        child = Gtk.Box()
+        child.set_hexpand(True)
+        child.set_vexpand(True)
+        child.get_style_context().add_class('backdrop')
+        ev.add(child)
+        ev.connect('button-press-event', lambda *_: (self.close(), True)[1])
+        ev.connect('touch-event', lambda _w, e: (self.close(), True)[1] if e.type == Gdk.EventType.TOUCH_BEGIN else False)
+        bd.add(ev)
+        return bd
+
+    def build_drawer(self, mon_w):
+        win = self.layer_window(NAME)
+        for edge in (GtkLayerShell.Edge.TOP, GtkLayerShell.Edge.LEFT, GtkLayerShell.Edge.RIGHT):
+            GtkLayerShell.set_anchor(win, edge, True)
+        GtkLayerShell.set_keyboard_mode(win, GtkLayerShell.KeyboardMode.ON_DEMAND)
+        GtkLayerShell.set_margin(win, GtkLayerShell.Edge.TOP, self.margin)
+        GtkLayerShell.set_margin(win, GtkLayerShell.Edge.LEFT, self.side_margin)
+        GtkLayerShell.set_margin(win, GtkLayerShell.Edge.RIGHT, self.side_margin)
+        win.set_default_size(self.width, self.height)
+        win.set_size_request(-1, self.height)
+        win.connect('key-press-event', self.on_key)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        root.get_style_context().add_class('drawer')
+        root.set_vexpand(True)
+        root.pack_start(self.build_header(), False, False, 0)
+
+        # Collapsible search bar: hidden by default so notifications get maximum screen space
+        self.search_revealer = Gtk.Revealer()
+        self.search_revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_DOWN)
+        self.search_revealer.set_transition_duration(120)
+        self.search_revealer.set_reveal_child(False)
+        search_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.search = Gtk.SearchEntry()
+        self.search.set_placeholder_text('Search notifications...')
+        self.search.set_can_focus(False)
+        self.search.set_hexpand(True)
+        self.search.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.TOUCH_MASK)
+        self.search.connect('button-press-event', self.on_search_press)
+        self.search.connect('touch-event', self.on_search_touch)
+        self.search.connect('search-changed', self.on_search_changed)
+        search_row.pack_start(self.search, True, True, 0)
+        kbd_b = Gtk.Button(label='󰌌')
+        kbd_b.set_tooltip_text('Toggle on-screen keyboard')
+        kbd_b.connect('clicked', self.on_kbd_toggle)
+        search_row.pack_end(kbd_b, False, False, 0)
+        self.search_revealer.add(search_row)
+        root.pack_start(self.search_revealer, False, False, 0)
+
+        root.pack_start(self.build_tabs(), False, False, 0)
+
+        self.scroll = Gtk.ScrolledWindow()
+        self.scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.scroll.set_overlay_scrolling(True)
+        self.scroll.set_kinetic_scrolling(True)
+        self.scroll.set_vexpand(True)
+        self.stack = Gtk.Stack()
+        self.stack.set_transition_type(Gtk.StackTransitionType.NONE)
+        self.pages = {}
+        for name in ('open', 'current', 'handled', 'search'):
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+            box.set_margin_bottom(12)
+            self.pages[name] = box
+            self.stack.add_named(box, name)
+        self.scroll.add(self.stack)
+        root.pack_start(self.scroll, True, True, 0)
+
+        root.pack_start(self.build_handle(), False, False, 0)
+        win.add(root)
+        return win
+
+    def build_header(self):
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        title = Gtk.Label(label='Notifications')
+        title.set_xalign(0)
+        title.set_ellipsize(Pango.EllipsizeMode.END)
+        title.get_style_context().add_class('title')
+        header.pack_start(title, True, True, 0)
+
+        close_b = Gtk.Button(label='✕')
+        close_b.get_style_context().add_class('close-pill')
+        close_b.connect('clicked', lambda *_: self.close())
+        header.pack_end(close_b, False, False, 0)
+
+        clear = Gtk.Button(label='󰎟')
+        clear.set_tooltip_text('Clear all')
+        clear.connect('clicked', self.on_clear_all)
+        header.pack_end(clear, False, False, 0)
+
+        self.dnd_btn = Gtk.Button(label='󰂚')
+        self.dnd_btn.set_tooltip_text('Toggle Do Not Disturb')
+        self.dnd_btn.connect('clicked', self.on_dnd)
+        header.pack_end(self.dnd_btn, False, False, 0)
+
+        apps_b = Gtk.Button(label='󰀻')
+        apps_b.set_tooltip_text('Open Apps')
+        apps_b.connect('clicked', self.on_open_apps)
+        header.pack_end(apps_b, False, False, 0)
+
+        search_b = Gtk.Button(label='󰍉')
+        search_b.set_tooltip_text('Search notifications')
+        search_b.connect('clicked', self.on_toggle_search)
+        header.pack_end(search_b, False, False, 0)
+        return header
+
+    def on_open_apps(self, _btn):
+        self.close()
+        fire('/opt/omamango/ui/mango-launcher', 'show')
+
+    def on_toggle_search(self, _btn):
+        show = not self.search_revealer.get_reveal_child()
+        self.search_revealer.set_reveal_child(show)
+        if show:
+            GtkLayerShell.set_keyboard_mode(self.win, GtkLayerShell.KeyboardMode.EXCLUSIVE)
+            self.search.set_can_focus(True)
+            self.search.grab_focus()
+            if not self._kbd_suppressed():
+                self.kbd_opened_by_us = True
+                fire('/root/.config/mango/bar/kbd-set', 'show')
+                GLib.timeout_add(160, self._sync_kbd, True)
+        else:
+            self.search.set_text('')
+            self.search.set_can_focus(False)
+            GtkLayerShell.set_keyboard_mode(self.win, GtkLayerShell.KeyboardMode.ON_DEMAND)
+            if self.kbd_opened_by_us or self.kbd_shown:
+                self.kbd_opened_by_us = False
+                fire('/root/.config/mango/bar/kbd-set', 'hide')
+                GLib.timeout_add(160, self._sync_kbd, True)
+
+    def on_kbd_toggle(self, _btn):
+        want_show = not self._query_kbd_shown()
+        if want_show and self.search_revealer.get_reveal_child():
+            GtkLayerShell.set_keyboard_mode(self.win, GtkLayerShell.KeyboardMode.EXCLUSIVE)
+            self.search.set_can_focus(True)
+            self.search.grab_focus()
+        fire('/root/.config/mango/bar/kbd-set', 'show' if want_show else 'hide')
+        self.kbd_opened_by_us = want_show
+        GLib.timeout_add(160, self._sync_kbd, True)
+
+    def build_tabs(self):
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.tab_btns = {}
+        for name in ('open', 'current', 'handled'):
+            b = Gtk.ToggleButton(label=name.capitalize())
+            b.set_hexpand(True)
+            if name == self.tab:
+                b.set_active(True)
+            self.tab_btns[name] = b
+            row.pack_start(b, True, True, 0)
+        for name, b in self.tab_btns.items():
+            b.connect('toggled', self.on_tab_toggled, name)
+        return row
+
+    def build_handle(self):
+        handle = Gtk.Button()
+        handle.get_style_context().add_class('handle')
+        bar = Gtk.Box()
+        bar.get_style_context().add_class('handle-bar')
+        bar.set_halign(Gtk.Align.CENTER)
+        bar.set_valign(Gtk.Align.CENTER)
+        handle.add(bar)
+        handle.connect('clicked', lambda *_: self.close())
+        drag = Gtk.GestureDrag.new(handle)
+        handle._drag = drag
+        def on_upd(_g, _dx, dy):
+            if not self.closing and dy < 0:
+                self.set_margin(max(-self.height, dy))
+        def on_end(_g, _dx, dy):
+            if self.closing:
+                return
+            if dy < -56:
+                self.close()
+            else:
+                self.animate(0)
+        drag.connect('drag-update', on_upd)
+        drag.connect('drag-end', on_end)
+        return handle
+
+    # -- state / data
+
+    def update_dnd(self):
+        on = dnd_is_on()
+        self.dnd_btn.set_label('󰂛' if on else '󰂚')
+        ctx = self.dnd_btn.get_style_context()
+        if on:
+            ctx.add_class('dnd-on')
+        else:
+            ctx.remove_class('dnd-on')
+        self.dnd_btn.set_sensitive(self.dnd_ok)
+        self.dnd_btn.set_tooltip_text(
+            None if self.dnd_ok else 'mako has no do-not-disturb mode in its config')
+
+    def query(self):
+        return self.search.get_text().strip().lower()
+
+    def reload(self, sig):
+        """sig is taken before the reads so a change during them is seen by the next poll."""
+        self.last_sig = sig
+        self.records = notif_store.load_all()
+        self.handled = notif_store.get_handled()
+        self.current = notif_store.get_current()
+
+    def poll(self):
+        if self.closing:
+            return False
+        try:
+            sig = notif_store.snapshot_sig()
+        except Exception as e:  # store briefly unreadable: try again next tick
+            print('%s: store: %s' % (NAME, e), file=sys.stderr)
+            return True
+        if sig != self.last_sig:
+            self.reload(sig)
+            self.rebuild()
+        return True
+
+    def schedule_rebuild(self):
+        if not self.rebuild_pending:
+            self.rebuild_pending = GLib.idle_add(self._do_rebuild)
+
+    def _do_rebuild(self):
+        self.rebuild_pending = 0
+        self.rebuild()
+        return False
+
+    def set_card_handled(self, rec, flag):
+        rid = rec.get('id')
+        if flag:
+            self.handled.add(rid)
+            self.current.discard(rid)
+        else:
+            self.handled.discard(rid)
+        try:
+            notif_store.set_handled(rid, flag)
+        except Exception as e:
+            print('%s: set_handled: %s' % (NAME, e), file=sys.stderr)
+        self.schedule_rebuild()
+
+    def set_card_current(self, rec, flag):
+        rid = rec.get('id')
+        if flag:
+            self.current.add(rid)
+            self.handled.discard(rid)
+        else:
+            self.current.discard(rid)
+        try:
+            notif_store.set_current(rid, flag)
+        except Exception as e:
+            print('%s: set_current: %s' % (NAME, e), file=sys.stderr)
+        self.schedule_rebuild()
+
+    def rebuild(self, reset_scroll=False):
+        vadj = self.scroll.get_vadjustment()
+        keep = 0 if reset_scroll else vadj.get_value()
+        q = self.query()
+        self.shown_query = q
+        # Open = all current AND unhandled notifications together (current pinned first)
+        open_all = [r for r in self.records if r.get('id') not in self.handled]
+        open_recs = sorted(open_all, key=lambda r: 0 if r.get('id') in self.current else 1)
+        current_recs = [r for r in open_all if r.get('id') in self.current]
+        history = [r for r in self.records if r.get('id') in self.handled]
+        counts = {'open': len(open_recs), 'current': len(current_recs), 'handled': len(history)}
+        for name, btn in self.tab_btns.items():
+            btn.set_label('%s %d' % (name.capitalize(), counts.get(name, 0)))
+        self.fill(self.pages['open'], open_recs, 'open', 'Nothing new')
+        self.fill(self.pages['current'], current_recs, 'current', 'No current items')
+        self.fill(self.pages['handled'], history, 'handled', 'Nothing handled yet')
+        found = [r for r in self.records if matches(r, q)] if q else []
+        self.fill(self.pages['search'], found, 'search', 'No matches')
+        self.stack.set_visible_child_name('search' if q else self.tab)
+        GLib.idle_add(self._restore_scroll, keep)
+
+    def _restore_scroll(self, value):
+        self.scroll.get_vadjustment().set_value(value)
+        return False
+
+    def fill(self, box, recs, mode, empty_text):
+        for child in box.get_children():
+            child.destroy()
+        if not recs:
+            wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            wrap.set_margin_top(48)
+            t = Gtk.Label(label=empty_text)
+            t.get_style_context().add_class('empty-title')
+            wrap.pack_start(t, False, False, 0)
+            box.pack_start(wrap, False, False, 0)
+        else:
+            groups = {}
+            for r in recs:
+                groups.setdefault(one_line(r.get('app')) or 'Unknown app', []).append(r)
+            for app, its in groups.items():
+                box.pack_start(self.make_section(app, its[:MAX_PER_APP], mode), False, False, 0)
+        box.show_all()
+
+    # -- widgets
+
+    def make_section(self, app, its, mode):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        glyph = ''
+        if app_glyph_lookup is not None:
+            try:
+                glyph = app_glyph_lookup(app, its[0].get('app_id')) or ''
+            except Exception:
+                glyph = ''
+        if glyph:
+            g = Gtk.Label(label=glyph)
+            g.get_style_context().add_class('app-glyph')
+            head.pack_start(g, False, False, 0)
+        name = Gtk.Label(label='%s  ·  %d' % (app, len(its)))
+        name.set_xalign(0)
+        name.set_ellipsize(Pango.EllipsizeMode.END)
+        name.set_hexpand(True)
+        name.get_style_context().add_class('group-title')
+        head.pack_start(name, True, True, 0)
+        if mode in ('open', 'current', 'handled'):
+            flag = mode != 'handled'
+            btn = Gtk.Button(label='mark all' if flag else 'restore all')
+            btn.get_style_context().add_class('small')
+            btn.connect('clicked', lambda _b, its=its, flag=flag: self.set_many(its, flag))
+            head.pack_end(btn, False, False, 0)
+        box.pack_start(head, False, False, 0)
+        for r in its:
+            box.pack_start(self.make_card(r), False, False, 0)
+        return box
+
+    def make_card(self, rec):
+        rid = rec.get('id')
+        handled = rid in self.handled
+        is_current = (not handled) and (rid in self.current)
+        outer = Gtk.EventBox()
+        card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        ctx = card.get_style_context()
+        ctx.add_class('card')
+        if handled:
+            ctx.add_class('handled-card')
+
+        stripe = Gtk.Box()
+        stripe.set_size_request(8, -1)
+        stripe_cls = 'stripe-handled' if handled else ('stripe-pinned' if is_current else 'stripe-current')
+        stripe.get_style_context().add_class(stripe_cls)
+        card.pack_start(stripe, False, False, 0)
+
+        body = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        body.set_margin_start(12)
+        body.set_margin_end(10)
+        body.set_margin_top(10)
+        body.set_margin_bottom(10)
+        icon = make_icon(rec.get('icon'))
+        if icon is not None:
+            body.pack_start(icon, False, False, 0)
+
+        col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        col.set_hexpand(True)
+        col.set_valign(Gtk.Align.CENTER)
+
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        title = Gtk.Label(label=one_line(rec.get('title')) or '(no title)')
+        title.set_xalign(0)
+        title.set_single_line_mode(True)
+        title.set_ellipsize(Pango.EllipsizeMode.END)
+        title.set_hexpand(True)
+        title.get_style_context().add_class('card-title')
+        top.pack_start(title, True, True, 0)
+        age = Gtk.Label(label=fmt_age(rec.get('t')))
+        age.get_style_context().add_class('age')
+        top.pack_end(age, False, False, 0)
+        if handled:
+            tag = Gtk.Label(label='handled')
+            tag.get_style_context().add_class('tag')
+            top.pack_end(tag, False, False, 0)
+        elif is_current:
+            tag = Gtk.Label(label='current')
+            tag.get_style_context().add_class('tag-current')
+            top.pack_end(tag, False, False, 0)
+        col.pack_start(top, False, False, 0)
+
+        text = Gtk.Label(label=one_line(rec.get('text')))
+        text.set_xalign(0)
+        text.set_line_wrap(True)
+        text.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        text.set_lines(3)
+        text.set_ellipsize(Pango.EllipsizeMode.END)
+        text.get_style_context().add_class('card-text')
+        col.pack_start(text, False, False, 0)
+        body.pack_start(col, True, True, 0)
+
+        act = Gtk.Button(label='↺' if handled else '✓')  # restore / mark handled
+        act.get_style_context().add_class('action')
+        act.set_valign(Gtk.Align.CENTER)
+        act.connect('clicked', lambda _b, r=rec, h=handled: self.set_card_handled(r, not h))
+        body.pack_end(act, False, False, 0)
+
+        if not handled:
+            cur_btn = Gtk.Button(label='★' if is_current else '☆')
+            cur_btn.set_tooltip_text('Remove from Current' if is_current else 'Add to Current')
+            cur_btn.get_style_context().add_class('action')
+            if is_current:
+                cur_btn.get_style_context().add_class('action-current-on')
+            cur_btn.set_valign(Gtk.Align.CENTER)
+            cur_btn.connect('clicked', lambda _b, r=rec, c=is_current: self.set_card_current(r, not c))
+            body.pack_end(cur_btn, False, False, 0)
+
+        card.pack_start(body, True, True, 0)
+        outer.add(card)
+        self.attach_swipe(outer, card, rec)
+        return outer
+
+    def attach_swipe(self, outer, card, rec):
+        """Swipe left = mark handled, swipe right = toggle current (or restore if handled); short drag = tap."""
+        drag = Gtk.GestureDrag.new(outer)
+        outer.drag = drag  # keep the gesture alive with its widget
+
+        def hint(dx, dy):
+            handled = rec.get('id') in self.handled
+            ok = abs(dy) < SWIPE_DY
+            set_class(card, 'hint-done', ok and dx <= -HINT_DX and not handled)
+            set_class(card, 'hint-current', ok and dx >= HINT_DX and not handled)
+            set_class(card, 'hint-back', ok and dx >= HINT_DX and handled)
+
+        def on_update(_g, dx, dy):
+            hint(dx, dy)
+
+        def on_end(_g, dx, dy):
+            hint(0, 0)
+            self.on_drag_end(rec, dx, dy)
+
+        drag.connect('drag-update', on_update)
+        drag.connect('drag-end', on_end)
+
+    def on_drag_end(self, rec, dx, dy):
+        if abs(dx) <= TAP_SLOP and abs(dy) <= TAP_SLOP:
+            self.on_card_tap(rec)
+            return
+        if abs(dx) > SWIPE_DX and abs(dy) < SWIPE_DY:
+            rid = rec.get('id')
+            handled = rid in self.handled
+            if not handled:
+                if dx < 0:
+                    self.set_card_handled(rec, True)
+                else:
+                    self.set_card_current(rec, rid not in self.current)
+            elif dx > 0 and handled:
+                self.set_card_handled(rec, False)
+
+    def set_many(self, recs, flag):
+        for r in recs:
+            if (r.get('id') in self.handled) != flag:
+                self.set_card_handled(r, flag)
+
+    # -- actions
+
+    def on_card_tap(self, rec):
+        if self.closing:
+            return
+        open_notification(rec)
+        self.set_card_handled(rec, True)
+        self.close()
+
+    def on_clear_all(self, _btn):
+        for r in self.records:
+            if r.get('id') not in self.handled:
+                self.set_card_handled(r, True)
+
+    def on_dnd(self, _btn):
+        if self.dnd_ok:
+            run_makoctl('mode', '-t', DND_MODE)
+            self.update_dnd()
+
+    def on_tab_toggled(self, btn, name):
+        if btn.get_active():
+            if self.tab != name:
+                self.tab = name
+                for other, b in self.tab_btns.items():
+                    if other != name and b.get_active():
+                        b.set_active(False)
+                self.rebuild(reset_scroll=True)
+        elif self.tab == name:
+            btn.set_active(True)  # tapping the active tab keeps it selected
+
+    def on_search_press(self, entry, _ev):
+        GtkLayerShell.set_keyboard_mode(self.win, GtkLayerShell.KeyboardMode.EXCLUSIVE)
+        entry.set_can_focus(True)
+        entry.grab_focus()
+        if not self._kbd_suppressed() and not self.kbd_shown:
+            self.kbd_opened_by_us = True
+            fire('/root/.config/mango/bar/kbd-set', 'show')
+            GLib.timeout_add(160, self._sync_kbd, True)
+        return False
+
+    def on_search_touch(self, entry, ev):
+        if ev.type == Gdk.EventType.TOUCH_BEGIN:
+            self.on_search_press(entry, ev)
+        return False
+
+    def on_search_changed(self, _entry):
+        self.rebuild(reset_scroll=self.query() != self.shown_query)
+
+    def on_key(self, _win, ev):
+        if ev.keyval == Gdk.KEY_Escape:
+            self.close()
+            return True
+        return False
+
+    # -- open / close with slide animation
+
+    def set_margin(self, value):
+        self.margin = value
+        GtkLayerShell.set_margin(self.win, GtkLayerShell.Edge.TOP, int(round(value)))
+        self.win.queue_resize()
+
+    def animate(self, end, done=None):
+        if self.anim_id:
+            GLib.source_remove(self.anim_id)
+            self.anim_id = 0
+        if not ANIM_ENABLED:
+            self.set_margin(end)
+            if done:
+                done()
+            return
+        start = self.margin
+        step = {'n': 0}
+
+        def tick():
+            step['n'] += 1
+            t = min(1.0, step['n'] / float(ANIM_FRAMES))
+            eased = 1.0 - (1.0 - t) ** 3  # ease-out cubic
+            self.set_margin(start + (end - start) * eased)
+            if t >= 1.0:
+                self.anim_id = 0
+                if done:
+                    done()
+                return False
+            return True
+
+        self.anim_id = GLib.timeout_add(ANIM_MS // ANIM_FRAMES, tick)
+
+    def open(self):
+        self.update_dnd()
+        # Hide any open soft keyboard from the app underneath so the drawer opens unobstructed
+        if self._query_kbd_shown():
+            fire('/root/.config/mango/bar/kbd-set', 'hide')
+        self.kbd_shown = False
+        self._apply_layout()
+        if self.backdrop is not None:
+            self.backdrop.show_all()
+        self.win.show_all()
+        self.animate(self.target_top)
+        self._kbd_timer_id = GLib.timeout_add(180, self._sync_kbd, False)
+
+    def close(self):
+        if self.closing:
+            return
+        self.closing = True
+        if self._kbd_timer_id:
+            GLib.source_remove(self._kbd_timer_id)
+            self._kbd_timer_id = 0
+        if self.kbd_opened_by_us or self.search_revealer.get_reveal_child():
+            self.kbd_opened_by_us = False
+            fire('/root/.config/mango/bar/kbd-set', 'hide')
+        self.animate(-self.height, self.finish)
+
+    def finish(self):
+        if self.backdrop is not None:
+            self.backdrop.destroy()
+            self.backdrop = None
+        self.win.destroy()
+        release_pidfile()
+        Gtk.main_quit()
+        return False
+
+
+def run_foreground(use_backdrop):
+    cur = read_pid()
+    if cur and cur != os.getpid():
+        print('%s: already open (pid %d)' % (NAME, cur))
+        return 0
+    write_pid(os.getpid())
+    try:
+        app = Drawer(use_backdrop)
+    except Exception as e:
+        print('%s: %s' % (NAME, e), file=sys.stderr)
+        release_pidfile()
+        return 1
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig,
+                             lambda: (app.close(), GLib.SOURCE_CONTINUE)[1])
+    app.poll()
+    GLib.timeout_add(POLL_MS, app.poll)
+    app.open()
+    Gtk.main()
+    release_pidfile()
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog=NAME, description='touch notification history drawer')
+    ap.add_argument('command', nargs='?', default='toggle',
+                    choices=['toggle', 'show', 'hide', 'status', 'dnd'])
+    ap.add_argument('--no-fork', action='store_true',
+                    help='show: run in the foreground (debugging)')
+    args = ap.parse_args(argv)
+    use_backdrop = os.environ.get('NOTIF_NO_BACKDROP', '').lower() not in ('1', 'true', 'yes')
+
+    if args.command == 'status':
+        pid = read_pid()
+        print('open (pid %d)' % pid if pid else 'closed')
+        note = '' if mako_has_dnd_mode() else ' (mako has no do-not-disturb mode configured)'
+        print('dnd: %s%s' % ('on' if dnd_is_on() else 'off', note))
+        return 0
+
+    if args.command == 'dnd':
+        if mako_has_dnd_mode():
+            run_makoctl('mode', '-t', DND_MODE)
+        else:
+            print('%s: mako has no do-not-disturb mode configured; not toggling' % NAME)
+        print('dnd: %s' % ('on' if dnd_is_on() else 'off'))
+        return 0
+
+    if args.command == 'hide':
+        pid = read_pid()
+        if pid:
+            signal_drawer(pid)
+            print('closing (pid %d)' % pid)
+        else:
+            print('closed')
+        return 0
+
+    if args.command == 'toggle':
+        pid = read_pid()
+        if pid:
+            signal_drawer(pid)
+            print('closing (pid %d)' % pid)
+        else:
+            print('opened (pid %d)' % start_detached())
+        return 0
+
+    # show
+    if args.no_fork:
+        return run_foreground(use_backdrop)
+    pid = read_pid()
+    if pid:
+        print('already open (pid %d)' % pid)
+    else:
+        print('opened (pid %d)' % start_detached())
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

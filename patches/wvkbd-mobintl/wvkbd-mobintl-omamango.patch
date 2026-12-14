@@ -1,0 +1,4210 @@
+diff --git a/drw.c b/drw.c
+index 89ec8d8..180b818 100644
+--- a/drw.c
++++ b/drw.c
+@@ -124,6 +124,518 @@ drwsurf_flip(struct drwsurf *ds)
+     drwsurf_backport(ds);
+ }
+ 
++static void
++rounded_rect_path(cairo_t *cr, double x, double y, double w, double h, double r)
++{
++    if (r < 0.0) r = 0.0;
++    if (r > w * 0.5) r = w * 0.5;
++    if (r > h * 0.5) r = h * 0.5;
++    if (r <= 0.01) {
++        cairo_rectangle(cr, x, y, w, h);
++        return;
++    }
++    double deg = M_PI / 180.0;
++    cairo_new_sub_path(cr);
++    cairo_arc(cr, x + w - r, y + r, r, -90.0 * deg, 0.0 * deg);
++    cairo_arc(cr, x + w - r, y + h - r, r, 0.0 * deg, 90.0 * deg);
++    cairo_arc(cr, x + r, y + h - r, r, 90.0 * deg, 180.0 * deg);
++    cairo_arc(cr, x + r, y + r, r, 180.0 * deg, 270.0 * deg);
++    cairo_close_path(cr);
++}
++
++void
++drw_draw_hline(struct drwsurf *ds, double r, double g, double b, double a,
++               uint32_t x, uint32_t y, uint32_t w)
++{
++    drwsurf_flip(ds);
++    struct drwbuf *d = ds->back_buffer;
++    drwsurf_damage(ds, x, y, w, 2);
++
++    cairo_save(d->cairo);
++    cairo_set_operator(d->cairo, CAIRO_OPERATOR_OVER);
++    cairo_set_source_rgba(d->cairo, r, g, b, a);
++    cairo_rectangle(d->cairo, (double)x, (double)y, (double)w, 1.0);
++    cairo_fill(d->cairo);
++    cairo_restore(d->cairo);
++}
++
++void
++drw_draw_key_cap(struct drwsurf *ds, Color bg, Color fill, uint32_t x,
++                 uint32_t y, uint32_t w, uint32_t h,
++                 const struct key_style_opts *opts,
++                 double *out_cx, double *out_cy, double *out_cw,
++                 double *out_ch)
++{
++    drwsurf_flip(ds);
++    struct drwbuf *d = ds->back_buffer;
++    drwsurf_damage(ds, x, y, w, h);
++
++    cairo_t *cr = d->cairo;
++    cairo_save(cr);
++
++    if (!opts->swipe && opts->clear_cell) {
++        cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
++        cairo_set_source_rgba(cr, bg.bgra[2] / 255.0, bg.bgra[1] / 255.0,
++                              bg.bgra[0] / 255.0, bg.bgra[3] / 255.0);
++        cairo_rectangle(cr, (double)x, (double)y, (double)w, (double)h);
++        cairo_fill(cr);
++
++        if (opts->top_edge) {
++            cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
++            cairo_set_source_rgba(cr, 212.0 / 255.0, 190.0 / 255.0, 152.0 / 255.0, 0.14);
++            cairo_rectangle(cr, (double)x, (double)y, (double)w, 1.0);
++            cairo_fill(cr);
++        }
++        if (opts->toolbar_sep && h > 1) {
++            cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
++            cairo_set_source_rgba(cr, 212.0 / 255.0, 190.0 / 255.0, 152.0 / 255.0, 0.09);
++            cairo_rectangle(cr, (double)x, (double)(y + h - 1), (double)w, 1.0);
++            cairo_fill(cr);
++        }
++    }
++
++    double cx = (double)x + opts->pad_left;
++    double cy = (double)y + opts->pad_top;
++    double cw = (double)w - opts->pad_left - opts->pad_right;
++    double ch = (double)h - opts->pad_top - opts->pad_bottom;
++    if (cw < 4.0) cw = 4.0;
++    if (ch < 4.0) ch = 4.0;
++
++    double shadow_off = (opts->toolbar || opts->pressed) ? 0.0 : 2.0;
++    if (!opts->toolbar) {
++        ch -= 1.5;
++        if (ch < 4.0) ch = 4.0;
++        if (opts->pressed)
++            cy += 1.5;
++    }
++
++    double r = opts->rounding;
++    if (r > cw * 0.5) r = cw * 0.5;
++    if (r > ch * 0.5) r = ch * 0.5;
++
++    if (out_cx) *out_cx = cx;
++    if (out_cy) *out_cy = cy;
++    if (out_cw) *out_cw = cw;
++    if (out_ch) *out_ch = ch;
++
++    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
++
++    if (opts->swipe) {
++        rounded_rect_path(cr, cx, cy, cw, ch, r);
++        cairo_set_source_rgba(cr, fill.bgra[2] / 255.0, fill.bgra[1] / 255.0,
++                              fill.bgra[0] / 255.0, fill.bgra[3] / 255.0);
++        cairo_fill(cr);
++        cairo_restore(cr);
++        return;
++    }
++
++    /* Key cap surface with subtle tactile vertical tone */
++    double fr = fill.bgra[2] / 255.0;
++    double fg = fill.bgra[1] / 255.0;
++    double fb = fill.bgra[0] / 255.0;
++    double fa = fill.bgra[3] / 255.0;
++
++    /* Samsung One UI signature crisp bottom lip shadow (scales smoothly with key opacity) */
++    if (!opts->toolbar && !opts->pressed) {
++        double shadow_a = 0.46 * fa * fa;
++        if (shadow_a > 0.02) {
++            rounded_rect_path(cr, cx, cy + shadow_off, cw, ch, r);
++            cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, shadow_a);
++            cairo_fill(cr);
++        }
++    }
++
++    /* Use SOURCE for the cap fill so translucent mode keeps true target opacity
++     * (no alpha compounding against the background or bottom lip shadow). */
++    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
++    rounded_rect_path(cr, cx, cy, cw, ch, r);
++    if (!opts->toolbar && !opts->pressed) {
++        cairo_pattern_t *pat = cairo_pattern_create_linear(0.0, cy, 0.0, cy + ch);
++        double tr = fmin(1.0, fr + 0.022);
++        double tg = fmin(1.0, fg + 0.020);
++        double tb = fmin(1.0, fb + 0.018);
++        double br = fmax(0.0, fr - 0.014);
++        double bg_c = fmax(0.0, fg - 0.013);
++        double bb = fmax(0.0, fb - 0.012);
++        cairo_pattern_add_color_stop_rgba(pat, 0.0, tr, tg, tb, fa);
++        cairo_pattern_add_color_stop_rgba(pat, 1.0, br, bg_c, bb, fa);
++        cairo_set_source(cr, pat);
++        cairo_fill(cr);
++        cairo_pattern_destroy(pat);
++    } else {
++        cairo_set_source_rgba(cr, fr, fg, fb, fa);
++        cairo_fill(cr);
++    }
++
++    /* Subtle top bevel / frosted-glass rim highlight */
++    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
++    if (!opts->pressed) {
++        double ir = r > 0.5 ? r - 0.5 : 0.0;
++        rounded_rect_path(cr, cx + 0.5, cy + 0.5, cw - 1.0, ch - 1.0, ir);
++        cairo_set_line_width(cr, 0.85);
++        if (opts->toolbar) {
++            double ta = (fa < 0.85) ? 0.14 : 0.07;
++            cairo_set_source_rgba(cr, 212.0 / 255.0, 190.0 / 255.0, 152.0 / 255.0, ta);
++            cairo_stroke(cr);
++        } else {
++            cairo_pattern_t *rim = cairo_pattern_create_linear(0.0, cy, 0.0, cy + ch);
++            bool glass = (fa < 0.85);
++            double top_a = opts->accent ? 0.24 : (glass ? 0.20 : 0.095);
++            double bot_a = opts->accent ? 0.04 : (glass ? 0.07 : 0.015);
++            cairo_pattern_add_color_stop_rgba(rim, 0.0, 235.0 / 255.0, 219.0 / 255.0, 178.0 / 255.0, top_a);
++            cairo_pattern_add_color_stop_rgba(rim, 0.55, 235.0 / 255.0, 219.0 / 255.0, 178.0 / 255.0, bot_a);
++            cairo_pattern_add_color_stop_rgba(rim, 1.0, 235.0 / 255.0, 219.0 / 255.0, 178.0 / 255.0, glass ? 0.05 : 0.0);
++            cairo_set_source(cr, rim);
++            cairo_stroke(cr);
++            cairo_pattern_destroy(rim);
++        }
++    }
++
++    cairo_restore(cr);
++}
++
++void
++drw_draw_text_styled(struct drwsurf *ds, Color color, double cx, double cy,
++                     double cw, double ch, const char *label,
++                     PangoFontDescription *base_font, double size_scale,
++                     PangoWeight weight, double y_offset, double alpha_mul)
++{
++    if (!label || !label[0])
++        return;
++
++    drwsurf_flip(ds);
++    struct drwbuf *d = ds->back_buffer;
++
++    cairo_save(d->cairo);
++    cairo_set_operator(d->cairo, CAIRO_OPERATOR_OVER);
++
++    PangoFontDescription *fd = pango_font_description_copy(base_font);
++    int base_sz = pango_font_description_get_size(fd);
++    if (base_sz <= 0) base_sz = 14 * PANGO_SCALE;
++    double target_sz = (double)base_sz * size_scale;
++    if (pango_font_description_get_size_is_absolute(fd))
++        pango_font_description_set_absolute_size(fd, target_sz);
++    else
++        pango_font_description_set_size(fd, (int)llround(target_sz));
++    if (weight > 0)
++        pango_font_description_set_weight(fd, weight);
++
++    pango_layout_set_font_description(d->layout, fd);
++    pango_layout_set_width(d->layout, -1);
++    pango_layout_set_height(d->layout, -1);
++    pango_layout_set_text(d->layout, label, -1);
++
++    int tw = 0, th = 0;
++    pango_layout_get_pixel_size(d->layout, &tw, &th);
++
++    double max_w = cw - 8.0;
++    if (max_w > 8.0 && tw > max_w) {
++        double fit = max_w / (double)tw;
++        double shrunk = target_sz * fit;
++        if (pango_font_description_get_size_is_absolute(fd))
++            pango_font_description_set_absolute_size(fd, shrunk);
++        else
++            pango_font_description_set_size(fd, (int)llround(shrunk));
++        pango_layout_set_font_description(d->layout, fd);
++        pango_layout_get_pixel_size(d->layout, &tw, &th);
++    }
++
++    cairo_set_source_rgba(
++        d->cairo, color.bgra[2] / 255.0, color.bgra[1] / 255.0,
++        color.bgra[0] / 255.0, (color.bgra[3] / 255.0) * alpha_mul);
++
++    double tx = cx + (cw - (double)tw) * 0.5;
++    double ty = cy + (ch - (double)th) * 0.5 + y_offset;
++    cairo_move_to(d->cairo, tx, ty);
++    pango_cairo_show_layout(d->cairo, d->layout);
++
++    pango_font_description_free(fd);
++    cairo_restore(d->cairo);
++}
++
++void
++drw_draw_sublabel(struct drwsurf *ds, Color color, double cx, double cy,
++                  double cw, double ch, const char *label,
++                  PangoFontDescription *base_font, double size_scale)
++{
++    if (!label || !label[0] || cw < 28.0 || ch < 34.0)
++        return;
++
++    drwsurf_flip(ds);
++    struct drwbuf *d = ds->back_buffer;
++
++    cairo_save(d->cairo);
++    cairo_set_operator(d->cairo, CAIRO_OPERATOR_OVER);
++
++    PangoFontDescription *fd = pango_font_description_copy(base_font);
++    int base_sz = pango_font_description_get_size(fd);
++    if (base_sz <= 0) base_sz = 14 * PANGO_SCALE;
++    double target_sz = (double)base_sz * size_scale;
++    if (pango_font_description_get_size_is_absolute(fd))
++        pango_font_description_set_absolute_size(fd, target_sz);
++    else
++        pango_font_description_set_size(fd, (int)llround(target_sz));
++    pango_font_description_set_weight(fd, PANGO_WEIGHT_NORMAL);
++
++    pango_layout_set_font_description(d->layout, fd);
++    pango_layout_set_width(d->layout, -1);
++    pango_layout_set_height(d->layout, -1);
++    pango_layout_set_text(d->layout, label, -1);
++
++    int tw = 0, th = 0;
++    pango_layout_get_pixel_size(d->layout, &tw, &th);
++
++    double mr = fmax(5.0, fmin(9.0, cw * 0.11));
++    double mt = fmax(3.0, fmin(5.5, ch * 0.07));
++    double tx = cx + cw - mr - (double)tw;
++    double ty = cy + mt;
++
++    cairo_set_source_rgba(
++        d->cairo, color.bgra[2] / 255.0, color.bgra[1] / 255.0,
++        color.bgra[0] / 255.0, (color.bgra[3] / 255.0) * 0.44);
++    cairo_move_to(d->cairo, tx, ty);
++    pango_cairo_show_layout(d->cairo, d->layout);
++
++    pango_font_description_free(fd);
++    cairo_restore(d->cairo);
++}
++
++void
++drw_draw_icon(struct drwsurf *ds, Color color, double cx, double cy,
++              double cw, double ch, enum key_icon_type icon)
++{
++    if (icon == IconNone)
++        return;
++
++    drwsurf_flip(ds);
++    struct drwbuf *d = ds->back_buffer;
++    cairo_t *cr = d->cairo;
++
++    cairo_save(cr);
++    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
++    cairo_set_source_rgba(cr, color.bgra[2] / 255.0, color.bgra[1] / 255.0,
++                          color.bgra[0] / 255.0, color.bgra[3] / 255.0);
++    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
++    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
++
++    double m = fmin(cw, ch);
++    double s = fmax(9.5, fmin(19.0, m * 0.27));
++    double lw = fmax(1.65, fmin(2.35, s * 0.125));
++    double mx = cx + cw * 0.5;
++    double my = cy + ch * 0.5;
++
++    switch (icon) {
++    case IconShift:
++    case IconShiftActive:
++    case IconCapsLock: {
++        double oy = (icon == IconCapsLock) ? -s * 0.14 : 0.0;
++        double y0 = my + oy;
++        cairo_new_path(cr);
++        cairo_move_to(cr, mx, y0 - s * 0.62);
++        cairo_line_to(cr, mx - s * 0.68, y0 + s * 0.04);
++        cairo_line_to(cr, mx - s * 0.30, y0 + s * 0.04);
++        cairo_line_to(cr, mx - s * 0.30, y0 + s * 0.54);
++        cairo_line_to(cr, mx + s * 0.30, y0 + s * 0.54);
++        cairo_line_to(cr, mx + s * 0.30, y0 + s * 0.04);
++        cairo_line_to(cr, mx + s * 0.68, y0 + s * 0.04);
++        cairo_close_path(cr);
++        if (icon == IconShift) {
++            cairo_set_line_width(cr, lw);
++            cairo_stroke(cr);
++        } else {
++            cairo_fill_preserve(cr);
++            cairo_set_line_width(cr, lw * 0.55);
++            cairo_stroke(cr);
++        }
++        if (icon == IconCapsLock) {
++            cairo_new_path(cr);
++            cairo_move_to(cr, mx - s * 0.36, y0 + s * 0.78);
++            cairo_line_to(cr, mx + s * 0.36, y0 + s * 0.78);
++            cairo_set_line_width(cr, lw * 1.05);
++            cairo_stroke(cr);
++        }
++        break;
++    }
++    case IconBackspace: {
++        double bw = s * 1.48;
++        double bh = s * 0.98;
++        double left = mx - bw * 0.5;
++        double shoulder = mx - bw * 0.15;
++        double right = mx + bw * 0.5;
++        double top = my - bh * 0.5;
++        double bot = my + bh * 0.5;
++        double rr = s * 0.16;
++
++        cairo_new_path(cr);
++        cairo_move_to(cr, left, my);
++        cairo_line_to(cr, shoulder, top);
++        cairo_line_to(cr, right - rr, top);
++        cairo_arc(cr, right - rr, top + rr, rr, -M_PI * 0.5, 0.0);
++        cairo_line_to(cr, right, bot - rr);
++        cairo_arc(cr, right - rr, bot - rr, rr, 0.0, M_PI * 0.5);
++        cairo_line_to(cr, shoulder, bot);
++        cairo_close_path(cr);
++        cairo_set_line_width(cr, lw);
++        cairo_stroke(cr);
++
++        double xcx = mx + bw * 0.14;
++        double xr = s * 0.21;
++        cairo_new_path(cr);
++        cairo_move_to(cr, xcx - xr, my - xr);
++        cairo_line_to(cr, xcx + xr, my + xr);
++        cairo_move_to(cr, xcx + xr, my - xr);
++        cairo_line_to(cr, xcx - xr, my + xr);
++        cairo_set_line_width(cr, lw);
++        cairo_stroke(cr);
++        break;
++    }
++    case IconEnter: {
++        double sx = mx + s * 0.58;
++        double sy_top = my - s * 0.42;
++        double sy_bot = my + s * 0.20;
++        double ex = mx - s * 0.56;
++        double cr_rad = s * 0.20;
++        double ah = s * 0.32;
++
++        cairo_new_path(cr);
++        cairo_move_to(cr, sx, sy_top);
++        cairo_line_to(cr, sx, sy_bot - cr_rad);
++        cairo_arc(cr, sx - cr_rad, sy_bot - cr_rad, cr_rad, 0.0, M_PI * 0.5);
++        cairo_line_to(cr, ex, sy_bot);
++        cairo_set_line_width(cr, lw * 1.15);
++        cairo_stroke(cr);
++
++        cairo_new_path(cr);
++        cairo_move_to(cr, ex + ah, sy_bot - ah);
++        cairo_line_to(cr, ex, sy_bot);
++        cairo_line_to(cr, ex + ah, sy_bot + ah);
++        cairo_set_line_width(cr, lw * 1.15);
++        cairo_stroke(cr);
++        break;
++    }
++    case IconLeft:
++    case IconRight:
++    case IconUp:
++    case IconDown: {
++        double al = s * 0.48;
++        double ah = s * 0.30;
++        cairo_set_line_width(cr, lw * 0.92);
++        if (icon == IconLeft || icon == IconRight) {
++            double dir = (icon == IconRight) ? 1.0 : -1.0;
++            double tip = mx + dir * al;
++            double tail = mx - dir * al;
++            cairo_move_to(cr, tail, my);
++            cairo_line_to(cr, tip, my);
++            cairo_move_to(cr, tip - dir * ah, my - ah);
++            cairo_line_to(cr, tip, my);
++            cairo_line_to(cr, tip - dir * ah, my + ah);
++        } else {
++            double dir = (icon == IconDown) ? 1.0 : -1.0;
++            double tip = my + dir * al;
++            double tail = my - dir * al;
++            cairo_move_to(cr, mx, tail);
++            cairo_line_to(cr, mx, tip);
++            cairo_move_to(cr, mx - ah, tip - dir * ah);
++            cairo_line_to(cr, mx, tip);
++            cairo_line_to(cr, mx + ah, tip - dir * ah);
++        }
++        cairo_stroke(cr);
++        break;
++    }
++    case IconPaste: {
++        /* Sleek rounded clipboard icon */
++        double pw = s * 0.92;
++        double ph = s * 1.08;
++        double px = mx - pw * 0.5;
++        double py = my - ph * 0.44;
++        double pr = s * 0.16;
++        cairo_set_line_width(cr, lw * 0.92);
++        rounded_rect_path(cr, px, py, pw, ph, pr);
++        cairo_stroke(cr);
++
++        /* Top clip tab */
++        double tw = pw * 0.46;
++        double th = s * 0.22;
++        rounded_rect_path(cr, mx - tw * 0.5, py - th * 0.55, tw, th, th * 0.4);
++        cairo_fill(cr);
++
++        /* Two subtle lines inside */
++        double lx1 = mx - pw * 0.24;
++        double lx2 = mx + pw * 0.24;
++        cairo_new_path(cr);
++        cairo_move_to(cr, lx1, my + s * 0.02);
++        cairo_line_to(cr, lx2, my + s * 0.02);
++        cairo_move_to(cr, lx1, my + s * 0.30);
++        cairo_line_to(cr, mx + pw * 0.10, my + s * 0.30);
++        cairo_set_line_width(cr, lw * 0.80);
++        cairo_stroke(cr);
++        break;
++    }
++    case IconMic: {
++        /* Crisp capsule microphone + cradle + stand */
++        double mw = s * 0.44;
++        double mh = s * 0.72;
++        double my_top = my - s * 0.56;
++        rounded_rect_path(cr, mx - mw * 0.5, my_top, mw, mh, mw * 0.5);
++        cairo_fill(cr);
++
++        /* U-shaped cradle around lower half of capsule */
++        double cr_r = s * 0.42;
++        double cr_cy = my - s * 0.04;
++        cairo_set_line_width(cr, lw * 0.95);
++        cairo_new_path(cr);
++        cairo_arc(cr, mx, cr_cy, cr_r, 0.0, M_PI);
++        cairo_stroke(cr);
++
++        /* Stem + base */
++        double stem_top = cr_cy + cr_r;
++        double stem_bot = my + s * 0.62;
++        cairo_new_path(cr);
++        cairo_move_to(cr, mx, stem_top);
++        cairo_line_to(cr, mx, stem_bot);
++        cairo_move_to(cr, mx - s * 0.28, stem_bot);
++        cairo_line_to(cr, mx + s * 0.28, stem_bot);
++        cairo_stroke(cr);
++        break;
++    }
++    case IconHideKbd: {
++        /* Mini keyboard outline + downward pull-down chevron */
++        double kw = s * 1.24;
++        double kh = s * 0.66;
++        double kx = mx - kw * 0.5;
++        double ky = my - s * 0.54;
++        cairo_set_line_width(cr, lw * 0.90);
++        rounded_rect_path(cr, kx, ky, kw, kh, s * 0.14);
++        cairo_stroke(cr);
++
++        /* Subtle key dots inside mini keyboard */
++        double dot_r = fmax(1.0, lw * 0.45);
++        double dot_y = ky + kh * 0.48;
++        for (int i = -1; i <= 1; i++) {
++            cairo_new_path(cr);
++            cairo_arc(cr, mx + i * (kw * 0.25), dot_y, dot_r, 0.0, 2.0 * M_PI);
++            cairo_fill(cr);
++        }
++
++        /* Downward chevron underneath */
++        double cy_top = my + s * 0.26;
++        double cw_half = s * 0.34;
++        double ch_chev = s * 0.28;
++        cairo_set_line_width(cr, lw * 1.0);
++        cairo_new_path(cr);
++        cairo_move_to(cr, mx - cw_half, cy_top);
++        cairo_line_to(cr, mx, cy_top + ch_chev);
++        cairo_line_to(cr, mx + cw_half, cy_top);
++        cairo_stroke(cr);
++        break;
++    }
++    default:
++        break;
++    }
++
++    cairo_restore(cr);
++}
++
+ void
+ drw_draw_text(struct drwsurf *ds, Color color, uint32_t x, uint32_t y,
+               uint32_t w, uint32_t h, uint32_t b, const char *label,
+@@ -233,6 +745,84 @@ drw_over_rectangle(struct drwsurf *d, Color color, uint32_t x, uint32_t y,
+     drw_do_rectangle(d, color, x, y, w, h, true, rounding);
+ }
+ 
++void
++drw_draw_opacity_hud(struct drwsurf *ds, double cx, double cy, double h,
++                     uint8_t alpha, PangoFontDescription *font)
++{
++    drwsurf_flip(ds);
++    struct drwbuf *d = ds->back_buffer;
++
++    double pill_w = 54.0;
++    double pill_h = (h < 120.0) ? 120.0 : h;
++    double px = cx - pill_w * 0.5;
++    double py = cy - pill_h * 0.5;
++    if (px < 4.0) px = 4.0;
++    if (py < 4.0) py = 4.0;
++
++    drwsurf_damage(ds, (uint32_t)floor(px - 2), (uint32_t)floor(py - 2),
++                   (uint32_t)ceil(pill_w + 4), (uint32_t)ceil(pill_h + 4));
++
++    cairo_save(d->cairo);
++    cairo_set_operator(d->cairo, CAIRO_OPERATOR_OVER);
++
++    /* Dark Gruvbox glass pill backdrop */
++    rounded_rect_path(d->cairo, px, py, pill_w, pill_h, 14.0);
++    cairo_set_source_rgba(d->cairo, 29.0 / 255.0, 32.0 / 255.0, 33.0 / 255.0, 0.92);
++    cairo_fill_preserve(d->cairo);
++    cairo_set_source_rgba(d->cairo, 216.0 / 255.0, 166.0 / 255.0, 87.0 / 255.0, 0.55);
++    cairo_set_line_width(d->cairo, 1.5);
++    cairo_stroke(d->cairo);
++
++    /* Vertical slider track */
++    double track_w = 8.0;
++    double track_x = px + (pill_w - track_w) * 0.5;
++    double track_y = py + 14.0;
++    double track_h = pill_h - 46.0;
++    if (track_h < 40.0) track_h = 40.0;
++
++    rounded_rect_path(d->cairo, track_x, track_y, track_w, track_h, 4.0);
++    cairo_set_source_rgba(d->cairo, 60.0 / 255.0, 56.0 / 255.0, 54.0 / 255.0, 0.95);
++    cairo_fill(d->cairo);
++
++    double frac = ((double)alpha - 28.0) / (255.0 - 28.0);
++    if (frac < 0.0) frac = 0.0;
++    if (frac > 1.0) frac = 1.0;
++    double fill_h = track_h * frac;
++    if (fill_h >= 2.0) {
++        rounded_rect_path(d->cairo, track_x, track_y + (track_h - fill_h), track_w, fill_h, 4.0);
++        cairo_set_source_rgba(d->cairo, 216.0 / 255.0, 166.0 / 255.0, 87.0 / 255.0, 0.98);
++        cairo_fill(d->cairo);
++    }
++
++    /* Thumb dot */
++    double thumb_y = track_y + (track_h - fill_h);
++    cairo_arc(d->cairo, cx, thumb_y, 7.0, 0.0, 2.0 * M_PI);
++    cairo_set_source_rgba(d->cairo, 235.0 / 255.0, 219.0 / 255.0, 178.0 / 255.0, 1.0);
++    cairo_fill(d->cairo);
++
++    /* Percentage text */
++    char pct[16];
++    int pval = (int)lround((double)alpha * 100.0 / 255.0);
++    snprintf(pct, sizeof(pct), "%d%%", pval);
++
++    PangoLayout *layout = d->layout;
++    PangoFontDescription *fd = font ? pango_font_description_copy(font)
++                                    : pango_font_description_from_string("monospace 11");
++    pango_font_description_set_size(fd, (int)(10.5 * PANGO_SCALE));
++    pango_font_description_set_weight(fd, PANGO_WEIGHT_BOLD);
++    pango_layout_set_font_description(layout, fd);
++    pango_layout_set_text(layout, pct, -1);
++
++    int tw = 0, th = 0;
++    pango_layout_get_pixel_size(layout, &tw, &th);
++    cairo_set_source_rgba(d->cairo, 235.0 / 255.0, 219.0 / 255.0, 178.0 / 255.0, 0.98);
++    cairo_move_to(d->cairo, px + (pill_w - tw) * 0.5, py + pill_h - th - 9.0);
++    pango_cairo_show_layout(d->cairo, layout);
++
++    pango_font_description_free(fd);
++    cairo_restore(d->cairo);
++}
++
+ uint32_t
+ setup_buffer(struct drwsurf *drwsurf, struct drwbuf *drwbuf)
+ {
+@@ -276,7 +866,7 @@ setup_buffer(struct drwsurf *drwsurf, struct drwbuf *drwbuf)
+         cairo_destroy(drwbuf->cairo);
+     drwbuf->cairo = cairo_create(drwbuf->cairo_surf);
+     cairo_scale(drwbuf->cairo, drwsurf->scale, drwsurf->scale);
+-    cairo_set_antialias(drwbuf->cairo, CAIRO_ANTIALIAS_NONE);
++    cairo_set_antialias(drwbuf->cairo, CAIRO_ANTIALIAS_DEFAULT);
+     drwbuf->layout = pango_cairo_create_layout(drwbuf->cairo);
+     pango_layout_set_auto_dir(drwbuf->layout, false);
+     cairo_save(drwbuf->cairo);
+diff --git a/drw.h b/drw.h
+index 060cb00..9c00c87 100644
+--- a/drw.h
++++ b/drw.h
+@@ -41,6 +41,34 @@ typedef union {
+ 	uint32_t color;
+ } Color;
+ 
++enum key_icon_type {
++	IconNone = 0,
++	IconShift,
++	IconShiftActive,
++	IconCapsLock,
++	IconBackspace,
++	IconEnter,
++	IconLeft,
++	IconRight,
++	IconUp,
++	IconDown,
++	IconPaste,
++	IconMic,
++	IconHideKbd,
++};
++
++struct key_style_opts {
++	double pad_left, pad_right, pad_top, pad_bottom;
++	double rounding;
++	bool pressed;
++	bool swipe;
++	bool toolbar;
++	bool accent;
++	bool clear_cell;
++	bool top_edge;
++	bool toolbar_sep;
++};
++
+ void drw_do_clear(struct drwsurf *ds, uint32_t x, uint32_t y,
+                       uint32_t w, uint32_t h);
+ void drw_do_rectangle(struct drwsurf *ds, Color color, uint32_t x, uint32_t y,
+@@ -50,6 +78,25 @@ void drw_fill_rectangle(struct drwsurf *ds, Color color, uint32_t x, uint32_t y,
+ void drw_over_rectangle(struct drwsurf *ds, Color color, uint32_t x, uint32_t y,
+                         uint32_t w, uint32_t h, int rounding);
+ 
++void drw_draw_hline(struct drwsurf *ds, double r, double g, double b, double a,
++                    uint32_t x, uint32_t y, uint32_t w);
++void drw_draw_key_cap(struct drwsurf *ds, Color bg, Color fill, uint32_t x,
++                      uint32_t y, uint32_t w, uint32_t h,
++                      const struct key_style_opts *opts,
++                      double *out_cx, double *out_cy, double *out_cw,
++                      double *out_ch);
++void drw_draw_text_styled(struct drwsurf *ds, Color color, double cx, double cy,
++                          double cw, double ch, const char *label,
++                          PangoFontDescription *base_font, double size_scale,
++                          PangoWeight weight, double y_offset, double alpha_mul);
++void drw_draw_sublabel(struct drwsurf *ds, Color color, double cx, double cy,
++                       double cw, double ch, const char *label,
++                       PangoFontDescription *base_font, double size_scale);
++void drw_draw_icon(struct drwsurf *ds, Color color, double cx, double cy,
++                   double cw, double ch, enum key_icon_type icon);
++void drw_draw_opacity_hud(struct drwsurf *ds, double cx, double cy, double h,
++                          uint8_t alpha, PangoFontDescription *font);
++
+ void drw_draw_text(struct drwsurf *ds, Color color, uint32_t x, uint32_t y,
+                    uint32_t w, uint32_t h, uint32_t b, const char *label,
+                    PangoFontDescription *font_description);
+diff --git a/keyboard.c b/keyboard.c
+index ea3be7e..814f761 100644
+--- a/keyboard.c
++++ b/keyboard.c
+@@ -1,10 +1,17 @@
++#include <stdlib.h>
+ #include "proto/virtual-keyboard-unstable-v1-client-protocol.h"
+ #include <linux/input-event-codes.h>
+ #include <stddef.h>
+ #include <stdio.h>
+ #include <sys/mman.h>
+ #include <ctype.h>
++#include <math.h>
++#include <string.h>
+ #include <time.h>
++#include <arpa/inet.h>
++#include <sys/socket.h>
++#include <sys/wait.h>
++#include <unistd.h>
+ #include "keyboard.h"
+ #include <linux/input-event-codes.h>
+ 
+@@ -23,6 +30,106 @@
+ #endif
+ #include KEYMAP
+ 
++static int haptic_fd = -1;
++static struct sockaddr_in haptic_addr;
++static int haptic_port = 0;
++static time_t haptic_last_probe = 0;
++
++void
++kbd_haptic(char level)
++{
++    const char *env_en = getenv("OMA_HAPTIC");
++    if (env_en && strcmp(env_en, "0") == 0)
++        return;
++
++    time_t now = time(NULL);
++    if (haptic_port <= 0 && (now - haptic_last_probe) >= 2) {
++        haptic_last_probe = now;
++        const char *rt = getenv("XDG_RUNTIME_DIR");
++        char path[256];
++        snprintf(path, sizeof(path), "%s/haptic.port", (rt && rt[0]) ? rt : "/run/user/0");
++        FILE *f = fopen(path, "r");
++        if (f) {
++            int p = 0;
++            if (fscanf(f, "%d", &p) == 1 && p > 0 && p <= 65535) {
++                haptic_port = p;
++                memset(&haptic_addr, 0, sizeof(haptic_addr));
++                haptic_addr.sin_family = AF_INET;
++                haptic_addr.sin_port = htons((uint16_t)p);
++                haptic_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++            }
++            fclose(f);
++        }
++    }
++    if (haptic_port <= 0)
++        return;
++
++    if (haptic_fd < 0) {
++        haptic_fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
++        if (haptic_fd < 0)
++            return;
++    }
++    (void)sendto(haptic_fd, &level, 1, MSG_DONTWAIT,
++                 (struct sockaddr *)&haptic_addr, sizeof(haptic_addr));
++}
++
++static void
++kbd_spawn_dictate(void)
++{
++    pid_t p = fork();
++    if (p == 0) {
++        pid_t p2 = fork();
++        if (p2 == 0) {
++            execl("/opt/omamango/oma-dictate", "oma-dictate", "toggle", (char *)NULL);
++            _exit(127);
++        }
++        _exit(0);
++    } else if (p > 0) {
++        waitpid(p, NULL, 0);
++    }
++}
++
++static void
++kbd_spawn_mode_cycle(void)
++{
++    pid_t p = fork();
++    if (p == 0) {
++        pid_t p2 = fork();
++        if (p2 == 0) {
++            execl("/opt/omamango/kbd-mode", "kbd-mode", "cycle", (char *)NULL);
++            _exit(127);
++        }
++        _exit(0);
++    } else if (p > 0) {
++        waitpid(p, NULL, 0);
++    }
++}
++
++void
++kbd_load_mode_label(struct kbd *kb)
++{
++    char path[256], buf[64] = {0};
++    const char *st = getenv("OMA_STATE");
++    if (st && st[0]) {
++        snprintf(path, sizeof(path), "%s/kbd-mode", st);
++    } else {
++        const char *home = getenv("HOME");
++        snprintf(path, sizeof(path), "%s/.cache/omamango/state/kbd-mode", (home && home[0]) ? home : "/root");
++    }
++    FILE *f = fopen(path, "r");
++    if (f) {
++        if (fscanf(f, "%63s", buf) != 1)
++            buf[0] = '\0';
++        fclose(f);
++    }
++    const char *lbl = "Glass";
++    if (strcmp(buf, "pan") == 0) lbl = "Pan";
++    else if (strcmp(buf, "pan-full") == 0) lbl = "Pan+";
++    else if (strcmp(buf, "pan-translucent") == 0) lbl = "PanG";
++    else if (strcmp(buf, "resize") == 0) lbl = "Rsz";
++    snprintf(kb->kbd_mode_label, sizeof(kb->kbd_mode_label), "%s", lbl);
++}
++
+ void
+ kbd_switch_layout(struct kbd *kb, struct layout *l, size_t layer_index)
+ {
+@@ -33,6 +140,8 @@ kbd_switch_layout(struct kbd *kb, struct layout *l, size_t layer_index)
+     }
+     kb->layer_index = layer_index;
+     kb->layout = l;
++    if (l && l->name)
++        kbd_save_input_ctx(l->name);
+     if (kb->debug)
+         fprintf(stderr, "Switching to layout %s, layer_index %ld\n",
+                 kb->layout->name, layer_index);
+@@ -199,15 +308,18 @@ kbd_init(struct kbd *kb, struct layout *layouts, char *layer_names_list,
+ 
+     kb->layout = &kb->layouts[layer];
+     kb->last_abc_layout = &kb->layouts[layer];
++    kbd_load_mode_label(kb);
+ 
+     /* upload keymap */
+     create_and_upload_keymap(kb, kb->layout->keymap_name, 0);
+ }
+ 
+ void
+-kbd_init_layout(struct layout *l, uint32_t width, uint32_t height)
++kbd_init_layout(struct layout *l, uint32_t width, uint32_t height, uint32_t pad_x)
+ {
+-    uint32_t x = 0, y = 0;
++    uint32_t usable_w = (width > pad_x * 2 + 40) ? (width - pad_x * 2) : width;
++    uint32_t start_x = (width > pad_x * 2 + 40) ? pad_x : 0;
++    uint32_t x = start_x, y = 0;
+     uint8_t rows = kbd_get_rows(l);
+ 
+     l->keyheight = height / rows;
+@@ -218,16 +330,16 @@ kbd_init_layout(struct layout *l, uint32_t width, uint32_t height)
+     while (k->type != Last) {
+         if (k->type == EndRow) {
+             y += l->keyheight;
+-            x = 0;
++            x = start_x;
+             rowwidth = 0.0;
+             rowlength = kbd_get_row_length(k + 1);
+         } else if (k->width > 0) {
+             k->x = x;
+             k->y = y;
+-            k->w = ((double)width / rowlength) * k->width;
++            k->w = ((double)usable_w / rowlength) * k->width;
+             x += k->w;
+             rowwidth += k->width;
+-            if (x < (rowwidth / rowlength) * (double)width) {
++            if (x < start_x + (rowwidth / rowlength) * (double)usable_w) {
+                 k->w++;
+                 x++;
+             }
+@@ -266,6 +378,81 @@ kbd_get_key(struct kbd *kb, uint32_t x, uint32_t y)
+     return NULL;
+ }
+ 
++struct key *
++kbd_get_center_pad(struct kbd *kb, uint32_t x, uint32_t y)
++{
++    struct layout *l = kb->layout;
++    if (!l || !l->keys)
++        return NULL;
++    struct key *k = l->keys;
++    while (k->type != Last) {
++        if (k->type == Pad && k->width >= 2.0 &&
++            k->x > kb->w / 5 && (k->x + k->w) < (kb->w * 4 / 5) &&
++            x >= k->x && y >= k->y && x < k->x + k->w && y < k->y + k->h) {
++            return k;
++        }
++        k++;
++    }
++    return NULL;
++}
++
++void
++kbd_set_alpha(struct kbd *kb, uint8_t alpha, uint8_t bg_alpha)
++{
++    kb->cur_alpha = alpha;
++    kb->cur_bg_alpha = bg_alpha;
++    kb->schemes[0].bg.bgra[3] = bg_alpha;
++    kb->schemes[0].fg.bgra[3] = alpha;
++    kb->schemes[0].high.bgra[3] = alpha;
++    kb->schemes[1].bg.bgra[3] = bg_alpha;
++    kb->schemes[1].fg.bgra[3] = alpha;
++    kb->schemes[1].high.bgra[3] = alpha;
++}
++
++static void
++kbd_alpha_path(char *buf, size_t n)
++{
++    const char *st = getenv("OMA_STATE");
++    if (st && st[0]) {
++        snprintf(buf, n, "%s/kbd-alpha", st);
++    } else {
++        const char *home = getenv("HOME");
++        snprintf(buf, n, "%s/.cache/omamango/state/kbd-alpha", (home && home[0]) ? home : "/root");
++    }
++}
++
++void
++kbd_save_alpha(uint8_t alpha, uint8_t bg_alpha)
++{
++    char path[256], tmp[280];
++    kbd_alpha_path(path, sizeof(path));
++    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
++    FILE *f = fopen(tmp, "w");
++    if (!f)
++        return;
++    fprintf(f, "%u %u\n", (unsigned)alpha, (unsigned)bg_alpha);
++    fclose(f);
++    rename(tmp, path);
++}
++
++bool
++kbd_load_alpha(uint8_t *alpha, uint8_t *bg_alpha)
++{
++    char path[256];
++    kbd_alpha_path(path, sizeof(path));
++    FILE *f = fopen(path, "r");
++    if (!f)
++        return false;
++    unsigned a = 0, b = 0;
++    bool ok = (fscanf(f, "%u %u", &a, &b) == 2 && a >= 28 && a <= 255 && b >= 12 && b <= 255);
++    fclose(f);
++    if (ok) {
++        *alpha = (uint8_t)a;
++        *bg_alpha = (uint8_t)b;
++    }
++    return ok;
++}
++
+ size_t
+ kbd_get_layer_index(struct kbd *kb, struct layout *l)
+ {
+@@ -319,6 +506,12 @@ kbd_unpress_key(struct kbd *kb, uint32_t time)
+                 kb->mods ^= Shift;
+                 zwp_virtual_keyboard_v1_key(kb->vkbd, time, KEY_TAB,
+                                             WL_KEYBOARD_KEY_STATE_RELEASED);
++            } else if (kb->space_deferred && kb->last_press->code == KEY_SPACE) {
++                if (!kb->scrubbed) {
++                    zwp_virtual_keyboard_v1_key(kb->vkbd, time, KEY_SPACE, WL_KEYBOARD_KEY_STATE_PRESSED);
++                    zwp_virtual_keyboard_v1_key(kb->vkbd, time, KEY_SPACE, WL_KEYBOARD_KEY_STATE_RELEASED);
++                }
++                kb->space_deferred = false;
+             } else {
+                 zwp_virtual_keyboard_v1_key(kb->vkbd, time,
+                                             unlatch_shift && kb->last_press->shift_code ?
+@@ -370,13 +563,14 @@ void
+ kbd_release_key(struct kbd *kb, uint32_t time)
+ {
+     kbd_unpress_key(kb, time);
+-    if (kb->print_intersect && kb->last_swipe) {
++    if (kb->print_intersect && kb->swiping) {
+         printf("\n");
+         // Important so autocompleted words get typed in time
+         fflush(stdout);
+         kbd_draw_layout(kb);
+-        kb->last_swipe = NULL;
+     }
++    kb->swiping = false;
++    kb->last_swipe = NULL;
+ 
+     kbd_clear_last_popup(kb);
+ }
+@@ -384,6 +578,24 @@ kbd_release_key(struct kbd *kb, uint32_t time)
+ void
+ kbd_motion_key(struct kbd *kb, uint32_t time, uint32_t x, uint32_t y)
+ {
++    if (kb->last_press && kb->space_deferred) {
++        /* sliding on the held space bar moves the cursor: one arrow key per ~14 px */
++        const int step = 14;
++        if (kb->scrub_x < 0) {
++            kb->scrub_x = (int)x;
++            return;
++        }
++        while (abs((int)x - kb->scrub_x) >= step) {
++            const int key = ((int)x > kb->scrub_x) ? KEY_RIGHT : KEY_LEFT;
++            kb->scrub_x += ((int)x > kb->scrub_x) ? step : -step;
++            kb->scrubbed = true;
++            kbd_haptic('1');
++            zwp_virtual_keyboard_v1_key(kb->vkbd, time, key, WL_KEYBOARD_KEY_STATE_PRESSED);
++            zwp_virtual_keyboard_v1_key(kb->vkbd, time, key, WL_KEYBOARD_KEY_STATE_RELEASED);
++        }
++        return;
++    }
++
+     struct key *intersect_key;
+     intersect_key = kbd_get_key(kb, x, y);
+ 
+@@ -395,6 +607,11 @@ kbd_motion_key(struct kbd *kb, uint32_t time, uint32_t x, uint32_t y)
+     // Output intersecting keys
+     // (for external 'swiping'-based accelerators).
+     if (kb->print_intersect) {
++        if (kb->last_press && !kb->swiping) {
++            /* the swipe starts: its first key was typed as a normal press; hand it to the filter too */
++            kbd_print_key_stdout(kb, kb->last_press);
++            kb->swiping = true;
++        }
+         if (kb->last_press) {
+             kbd_unpress_key(kb, time);
+             // Redraw last press as a swipe.
+@@ -417,6 +634,13 @@ kbd_motion_key(struct kbd *kb, uint32_t time, uint32_t x, uint32_t y)
+ void
+ kbd_press_key(struct kbd *kb, struct key *k, uint32_t time)
+ {
++    if (k->type != Pad && k->type != EndRow && k->type != Last) {
++        bool strong = (k->scheme == 1 || k->type == Mod || k->type == Layout ||
++                       k->type == Dictate || k->type == HideKbd || k->type == KbdMode ||
++                       k->code == KEY_ENTER || k->code == KEY_BACKSPACE);
++        kbd_haptic(strong ? '2' : '1');
++    }
++
+     if ((kb->compose == 1) && (k->type != Compose) && (k->type != Mod)) {
+         if ((k->type == NextLayer) || (k->type == BackLayer) ||
+             ((k->type == Code) && (k->code == KEY_SPACE))) {
+@@ -460,12 +684,17 @@ kbd_press_key(struct kbd *kb, struct key *k, uint32_t time)
+             zwp_virtual_keyboard_v1_modifiers(kb->vkbd, kb->mods ^ Shift, 0, 0, 0);
+             zwp_virtual_keyboard_v1_key(kb->vkbd, time, KEY_TAB,
+                                         WL_KEYBOARD_KEY_STATE_PRESSED);
++        } else if (k->code == KEY_SPACE && !k->code_mod && !(kb->mods & (Ctrl | Alt | Super))) {
++            /* space is typed on release, unless the finger slides: then it moves the cursor like on a phone keyboard */
++            kb->space_deferred = true;
++            kb->scrubbed = false;
++            kb->scrub_x = -1;
+         } else {
+             zwp_virtual_keyboard_v1_key(kb->vkbd, time, (kb->mods & Shift) && k->shift_code ?
+                                         k->shift_code : k->code,
+                                         WL_KEYBOARD_KEY_STATE_PRESSED);
+         }
+-        if (kb->print || kb->print_intersect)
++        if (kb->print)
+             kbd_print_key_stdout(kb, k);
+         if (kb->compose) {
+             if (kb->debug)
+@@ -556,9 +785,26 @@ kbd_press_key(struct kbd *kb, struct key *k, uint32_t time)
+         zwp_virtual_keyboard_v1_modifiers(kb->vkbd, kb->mods, 0, 0, 0);
+         zwp_virtual_keyboard_v1_key(kb->vkbd, time, 127, // COMP key
+                                     WL_KEYBOARD_KEY_STATE_PRESSED);
+-        if (kb->print || kb->print_intersect)
++        if (kb->print)
+             kbd_print_key_stdout(kb, k);
+         break;
++    case Dictate:
++        kb->last_swipe = kb->last_press = k;
++        kb->last_press_offset = time - monotime();
++        if (kb->layout && kb->layout->name)
++            kbd_save_input_ctx(kb->layout->name);
++        kbd_draw_key(kb, k, Press);
++        kbd_spawn_dictate();
++        break;
++    case HideKbd:
++        kbd_request_hide();
++        break;
++    case KbdMode:
++        kb->last_swipe = kb->last_press = k;
++        kb->last_press_offset = time - monotime();
++        kbd_draw_key(kb, k, Press);
++        kbd_spawn_mode_cycle();
++        break;
+     default:
+         break;
+     }
+@@ -640,44 +886,220 @@ kbd_clear_last_popup(struct kbd *kb)
+     }
+ }
+ 
++static int
++utf8_char_count(const char *s)
++{
++    int n = 0;
++    if (!s) return 0;
++    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
++        if ((*p & 0xC0) != 0x80)
++            n++;
++    }
++    return n;
++}
++
++static bool
++is_case_pair(const char *lo, const char *hi)
++{
++    if (!lo || !hi) return false;
++    if (lo[0] && !lo[1] && hi[0] && !hi[1]) {
++        unsigned char a = (unsigned char)lo[0];
++        unsigned char b = (unsigned char)hi[0];
++        return isalpha(a) && (toupper(a) == b);
++    }
++    if ((unsigned char)lo[0] == 0xC3 && (unsigned char)hi[0] == 0xC3 &&
++        lo[1] && !lo[2] && hi[1] && !hi[2]) {
++        unsigned char a = (unsigned char)lo[1];
++        unsigned char b = (unsigned char)hi[1];
++        return (a >= 0xA0 && a <= 0xBE && b == (unsigned char)(a - 0x20));
++    }
++    return false;
++}
++
++static bool
++layout_has_toolbar(struct layout *l)
++{
++    if (!l || !l->keys) return false;
++    if (l->name && (strcmp(l->name, "nav") == 0 || strcmp(l->name, "emoji") == 0))
++        return false;
++    struct key *k = l->keys;
++    bool saw_key = false;
++    while (k->type != Last && k->type != EndRow) {
++        if (k->type != Pad) {
++            saw_key = true;
++            if (k->scheme != 1)
++                return false;
++        }
++        k++;
++    }
++    return saw_key;
++}
++
++static enum key_icon_type
++key_get_icon(struct kbd *kb, struct key *k, bool is_pressed)
++{
++    if (k->type == Mod && k->code == Shift) {
++        if (kb->mods & CapsLock)
++            return IconCapsLock;
++        if ((kb->mods & Shift) || is_pressed)
++            return IconShiftActive;
++        return IconShift;
++    }
++    if (k->type == Dictate)
++        return IconMic;
++    if (k->type == HideKbd)
++        return IconHideKbd;
++    if (k->type == Code) {
++        switch (k->code) {
++        case KEY_BACKSPACE: return IconBackspace;
++        case KEY_ENTER:     return IconEnter;
++        case KEY_LEFT:      return IconLeft;
++        case KEY_RIGHT:     return IconRight;
++        case KEY_UP:        return IconUp;
++        case KEY_DOWN:      return IconDown;
++        case KEY_F23:       return IconPaste;
++        default:            break;
++        }
++    }
++    return IconNone;
++}
++
+ void
+ kbd_draw_key(struct kbd *kb, struct key *k, enum key_draw_type type)
+ {
+-    const char *label = ((kb->mods & Shift)||((kb->mods & CapsLock) && 
+-        strlen(k->label) == 1 && isalpha(k->label[0]))) ? k->shift_label : k->label;
++    bool shifted = ((kb->mods & Shift) != 0) ||
++                   (((kb->mods & CapsLock) != 0) && strlen(k->label) == 1 &&
++                    isalpha((unsigned char)k->label[0]));
++    const char *label = shifted ? k->shift_label : k->label;
++    if (k->type == KbdMode && kb->kbd_mode_label[0])
++        label = kb->kbd_mode_label;
+     if (kb->debug)
+         fprintf(stderr, "Draw key +%d+%d %dx%d -> %s\n", k->x, k->y, k->w, k->h,
+                 label);
+     struct clr_scheme *scheme = &kb->schemes[k->scheme];
++    Color canvas_bg = kb->schemes[0].bg;
++
++    bool has_tb = layout_has_toolbar(kb->layout);
++    bool is_toolbar = has_tb && (k->y == 0) && (k->scheme == 1);
++    bool is_enter = (k->type == Code && k->code == KEY_ENTER);
++    bool is_dictate = (k->type == Dictate);
++    bool is_pressed = (type == Press);
++    bool is_swipe = (type == Swipe);
++
++    double px = (k->w < 72) ? 2.5 : 3.5;
++    double py = (k->h < 70) ? 3.5 : 5.0;
++    if (is_toolbar) {
++        py = (k->h < 70) ? 7.5 : 12.5;
++        px = (k->w < 72) ? 2.5 : 3.5;
++    }
+ 
+-    switch (type) {
+-    case None:
+-    case Unpress:
+-        draw_inset(kb->surf, k->x, k->y, k->w, k->h, KBD_KEY_BORDER,
+-                   scheme->fg, scheme->rounding);
+-        drw_draw_text(kb->surf, scheme->text, k->x, k->y, k->w, k->h,
+-                  KBD_KEY_BORDER, label, scheme->font_description);
+-        break;
+-    case Press:
+-        draw_inset(kb->surf, k->x, k->y, k->w, k->h, KBD_KEY_BORDER,
+-                   kb->show_highlight ? scheme->high : scheme->fg,
+-                   scheme->rounding);
+-        drw_draw_text(kb->surf,
+-                  kb->show_highlight ? scheme->text_press : scheme->text,
+-                  k->x, k->y, k->w, k->h, KBD_KEY_BORDER, label,
+-                  scheme->font_description);
+-        break;
+-    case Swipe:
+-        draw_over_inset(kb->surf, k->x, k->y, k->w, k->h, KBD_KEY_BORDER,
+-                        scheme->swipe, scheme->rounding);
+-        drw_draw_text(kb->surf, scheme->text_swipe, k->x, k->y, k->w, k->h,
+-                  KBD_KEY_BORDER, label, scheme->font_description);
+-        break;
+-    default:
+-        drw_draw_text(kb->surf, scheme->text, k->x, k->y, k->w, k->h,
+-                  KBD_KEY_BORDER, label, scheme->font_description);
++    struct key_style_opts opts = {0};
++    opts.pad_left = px + (k->x <= kb->active_pad_x + 1 ? 3.0 : 0.0);
++    opts.pad_right = px + (k->x + k->w >= kb->w - kb->active_pad_x - 2 ? 3.0 : 0.0);
++    opts.pad_top = py + (k->y == 0 ? 1.5 : 0.0);
++    opts.pad_bottom = py + (k->y + k->h >= kb->h - 6 ? 3.0 : 0.0);
++    opts.rounding = is_toolbar ? 10.0 : (double)scheme->rounding;
++    opts.pressed = is_pressed;
++    opts.swipe = is_swipe;
++    opts.toolbar = is_toolbar;
++    opts.accent = is_enter;
++    opts.clear_cell = (kb->corner_radius == 0) && (type == Press || type == Unpress);
++    opts.top_edge = (k->y == 0);
++    opts.toolbar_sep = is_toolbar;
++
++    Color fill_clr;
++    Color fg_clr;
++    if (is_swipe) {
++        fill_clr = scheme->swipe;
++        fg_clr = scheme->text_swipe;
++    } else if (is_pressed) {
++        if (is_enter && kb->show_highlight) {
++            fill_clr.bgra[2] = 0xeb;
++            fill_clr.bgra[1] = 0xc2;
++            fill_clr.bgra[0] = 0x76;
++            fill_clr.bgra[3] = kb->schemes[0].high.bgra[3];
++            fg_clr = kb->schemes[0].text_press;
++        } else {
++            fill_clr = kb->show_highlight ? scheme->high : scheme->fg;
++            fg_clr = kb->show_highlight ? scheme->text_press : scheme->text;
++        }
++    } else if (is_dictate && kb->dictate_state == 1) {
++        /* Recording: vibrant Gruvbox red pill */
++        fill_clr.bgra[2] = 0xea;
++        fill_clr.bgra[1] = 0x69;
++        fill_clr.bgra[0] = 0x62;
++        fill_clr.bgra[3] = 0xff;
++        fg_clr = kb->schemes[0].text_press;
++    } else if (is_dictate && kb->dictate_state == 2) {
++        /* Transcribing: warm Gruvbox amber pill */
++        fill_clr.bgra[2] = 0xd8;
++        fill_clr.bgra[1] = 0xa6;
++        fill_clr.bgra[0] = 0x57;
++        fill_clr.bgra[3] = 0xff;
++        fg_clr = kb->schemes[0].text_press;
++    } else if (is_enter) {
++        fill_clr = kb->schemes[0].high;
++        fg_clr = kb->schemes[0].text_press;
++    } else {
++        fill_clr = scheme->fg;
++        if (is_toolbar) {
++            /* Subtle low-profile toolbar pill */
++            fill_clr.bgra[3] = (uint8_t)((int)fill_clr.bgra[3] * 82 / 100);
++        }
++        fg_clr = scheme->text;
+     }
+ 
++    double cx = 0, cy = 0, cw = 0, ch = 0;
++    drw_draw_key_cap(kb->surf, canvas_bg, fill_clr, k->x, k->y, k->w, k->h,
++                     &opts, &cx, &cy, &cw, &ch);
++
++    enum key_icon_type icon = key_get_icon(kb, k, is_pressed);
++    if (icon != IconNone) {
++        drw_draw_icon(kb->surf, fg_clr, cx, cy, cw, ch, icon);
++    } else if (k->type == Code && k->code == KEY_SPACE && !shifted &&
++               (!label || !label[0])) {
++        if (cw > 210.0) {
++            const char *lang = (kb->layout && kb->layout->keymap_name &&
++                                strcmp(kb->layout->keymap_name, "swedish") == 0)
++                                   ? "Svenska"
++                                   : "English";
++            drw_draw_text_styled(kb->surf, fg_clr, cx, cy, cw, ch, lang,
++                                 scheme->font_description, 0.78,
++                                 PANGO_WEIGHT_NORMAL, 0.0, 0.42);
++        }
++    } else if (label && label[0]) {
++        bool show_sub = (k->scheme == 0) && (k->type == Code) &&
++                        (k->code != KEY_SPACE) && k->label && k->shift_label &&
++                        k->label[0] && k->shift_label[0] &&
++                        strcmp(k->label, k->shift_label) != 0 &&
++                        !is_case_pair(k->label, k->shift_label);
++
++        int chars = utf8_char_count(label);
++        double scale = 1.0;
++        PangoWeight weight = PANGO_WEIGHT_NORMAL;
++        if (k->scheme == 1 || chars > 1) {
++            scale = is_toolbar ? 0.78 : 0.84;
++            weight = PANGO_WEIGHT_MEDIUM;
++        } else if (k->type == Copy) {
++            scale = 1.32;
++        } else if (label[0] >= '0' && label[0] <= '9' && !label[1]) {
++            scale = 1.18;
++            weight = PANGO_WEIGHT_NORMAL;
++        } else {
++            scale = 1.32;
++            weight = PANGO_WEIGHT_NORMAL;
++        }
++
++        double y_off = show_sub ? 2.5 : 0.0;
++        drw_draw_text_styled(kb->surf, fg_clr, cx, cy, cw, ch, label,
++                             scheme->font_description, scale, weight, y_off, 1.0);
++
++        if (show_sub && !is_swipe) {
++            const char *sub = shifted ? k->label : k->shift_label;
++            drw_draw_sublabel(kb->surf, fg_clr, cx, cy, cw, ch, sub,
++                              scheme->font_description, 0.60);
++        }
++    }
+ 
+     if (kb->show_popup && (type == Press || type == Unpress)) {
+         kbd_clear_last_popup(kb);
+@@ -713,6 +1135,12 @@ kbd_draw_layout(struct kbd *kb)
+         drw_fill_rectangle(d, kb->schemes[0].bg, 0, 0, kb->w, kb->h, kb->corner_radius);
+     } else {
+         drw_fill_rectangle(d, kb->schemes[0].bg, 0, 0, kb->w, kb->h, 0);
++        drw_draw_hline(d, 212.0 / 255.0, 190.0 / 255.0, 152.0 / 255.0, 0.14,
++                       0, 0, kb->w);
++        if (layout_has_toolbar(kb->layout) && kb->layout->keyheight > 1) {
++            drw_draw_hline(d, 212.0 / 255.0, 190.0 / 255.0, 152.0 / 255.0, 0.09,
++                           0, kb->layout->keyheight - 1, kb->w);
++        }
+     }
+ 
+     while (next_key->type != Last) {
+@@ -728,6 +1156,11 @@ kbd_draw_layout(struct kbd *kb)
+         }
+         next_key++;
+     }
++    if (kb->opacity_dragging) {
++        double cx = (kb->opacity_drag_x > 0) ? (double)kb->opacity_drag_x : (double)kb->w * 0.5;
++        drw_draw_opacity_hud(d, cx, (double)kb->h * 0.5, (double)kb->h * 0.58,
++                             kb->cur_alpha, kb->schemes[0].font_description);
++    }
+ }
+ 
+ void
+@@ -736,6 +1169,12 @@ kbd_resize(struct kbd *kb, struct layout *layouts, uint8_t layoutcount)
+     fprintf(stderr, "Resize %dx%d %f, %d layouts\n", kb->w, kb->h, kb->scale,
+             layoutcount);
+ 
++    int want_pad = kb->landscape ? (kb->pad_x_landscape > 0 ? kb->pad_x_landscape : kb->pad_x)
++                                 : kb->pad_x;
++    if (want_pad < 0) want_pad = 0;
++    if ((uint32_t)want_pad > kb->w / 6) want_pad = (int)(kb->w / 6);
++    kb->active_pad_x = (uint32_t)want_pad;
++
+     drwsurf_resize(kb->surf, kb->w, kb->h, kb->scale);
+     drwsurf_resize(kb->popup_surf, kb->w, kb->h * 2, kb->scale);
+     for (int i = 0; i < layoutcount; i++) {
+@@ -747,7 +1186,7 @@ kbd_resize(struct kbd *kb, struct layout *layouts, uint8_t layoutcount)
+                 fprintf(stderr, "Initialising unnamed layout %d, keymap %s\n",
+                         i, layouts[i].keymap_name);
+         }
+-        kbd_init_layout(&layouts[i], kb->w, kb->h);
++        kbd_init_layout(&layouts[i], kb->w, kb->h, kb->active_pad_x);
+     }
+     kbd_draw_layout(kb);
+ }
+diff --git a/keyboard.h b/keyboard.h
+index f1cf4c0..3b7ba20 100644
+--- a/keyboard.h
++++ b/keyboard.h
+@@ -24,6 +24,9 @@ enum key_type {
+ 	NextLayer, // Layout switch to the next layout in the layers sequence
+ 	Compose,   // Compose modifier key, switches to a specific associated layout
+ 	           // upon next keypress
++	Dictate,   // Toggle local Whisper dictation (oma-dictate)
++	HideKbd,   // Dismiss/pull down the soft keyboard
++	KbdMode,   // Cycle keyboard layout mode (kbd-mode cycle)
+ 	EndRow,    // Incidates the end of a key row
+ 	Last,      // Indicated the end of a layout
+ };
+@@ -114,6 +117,10 @@ struct kbd {
+ 	uint8_t compose;
+ 	struct key *last_press;
+ 	struct key *last_swipe;
++	bool swiping; // the current touch has moved off its first key (swipe typing prints the path only then)
++	bool space_deferred; // the space bar is held and not typed yet: it is typed on release unless the finger scrubs the cursor
++	bool scrubbed;
++	int scrub_x;
+ 	struct layout *prevlayout; //the previous layout, needed to keep track of keymap changes
+ 	size_t layer_index;
+ 	struct layout *last_abc_layout; //the last alphabetical layout to fall back to (may be further away than prevlayout)
+@@ -129,6 +136,15 @@ struct kbd {
+ 	struct drwsurf *popup_surf;
+ 	struct zwp_virtual_keyboard_v1 *vkbd;
+ 
++	int dictate_state; // 0=idle, 1=recording, 2=transcribing
++	char kbd_mode_label[16];
++	int pad_x;
++	int pad_x_landscape;
++	uint32_t active_pad_x;
++	uint8_t cur_alpha;
++	uint8_t cur_bg_alpha;
++	bool opacity_dragging;
++	int opacity_drag_x;
+ 	uint32_t last_popup_x, last_popup_y, last_popup_w, last_popup_h;
+ };
+ 
+@@ -139,8 +155,12 @@ void draw_over_inset(struct drwsurf *ds, uint32_t x, uint32_t y, uint32_t width,
+ 
+ void kbd_init(struct kbd *kb, struct layout *layouts,
+               char *layer_names_list, char *landscape_layer_names_list);
+-void kbd_init_layout(struct layout *l, uint32_t width, uint32_t height);
++void kbd_init_layout(struct layout *l, uint32_t width, uint32_t height, uint32_t pad_x);
+ struct key *kbd_get_key(struct kbd *kb, uint32_t x, uint32_t y);
++struct key *kbd_get_center_pad(struct kbd *kb, uint32_t x, uint32_t y);
++void kbd_set_alpha(struct kbd *kb, uint8_t alpha, uint8_t bg_alpha);
++void kbd_save_alpha(uint8_t alpha, uint8_t bg_alpha);
++bool kbd_load_alpha(uint8_t *alpha, uint8_t *bg_alpha);
+ size_t kbd_get_layer_index(struct kbd *kb, struct layout *l);
+ void kbd_unpress_key(struct kbd *kb, uint32_t time);
+ void kbd_release_key(struct kbd *kb, uint32_t time);
+@@ -152,6 +172,10 @@ void kbd_clear_last_popup(struct kbd *kb);
+ void kbd_draw_key(struct kbd *kb, struct key *k, enum key_draw_type);
+ void kbd_draw_layout(struct kbd *kb);
+ void kbd_resize(struct kbd *kb, struct layout *layouts, uint8_t layoutcount);
++void kbd_haptic(char level);
++void kbd_load_mode_label(struct kbd *kb);
++void kbd_save_input_ctx(const char *layout_name);
++void kbd_request_hide(void);
+ uint8_t kbd_get_rows(struct layout *l);
+ double kbd_get_row_length(struct key *k);
+ void kbd_next_layer(struct kbd *kb, struct key *k, bool invert);
+diff --git a/keymap.mobintl.h b/keymap.mobintl.h
+index aae951d..e0d306a 100644
+--- a/keymap.mobintl.h
++++ b/keymap.mobintl.h
+@@ -1,7 +1,7 @@
+-#define NUMKEYMAPS 7
++#define NUMKEYMAPS 8
+ 
+ static const char *keymap_names[] = {"latin",    "cyrillic", "arabic",
+-                                     "georgian", "greek",    "persian", "hebrew" };
++                                     "georgian", "greek",    "persian", "hebrew", "swedish" };
+ 
+ static const char *keymaps[NUMKEYMAPS] = {
+ 
+@@ -10241,5 +10241,1469 @@ xkb_symbols \"(unnamed)\" {\
+         modifier_map Mod2 { <NMLK> };\
+         modifier_map Mod4 { <LWIN>, <RWIN>, <SUPR>, <HYPR> };\
+         modifier_map Mod5 { <LVL3>, <MDSW> };\
+-};};"
++};};",
++  // SWEDISH
++  "xkb_keymap {\
++xkb_keycodes \"(unnamed)\" {\
++        minimum = 8;\
++        maximum = 255;\
++        <ESC>                = 9;\
++        <AE01>               = 10;\
++        <AE02>               = 11;\
++        <AE03>               = 12;\
++        <AE04>               = 13;\
++        <AE05>               = 14;\
++        <AE06>               = 15;\
++        <AE07>               = 16;\
++        <AE08>               = 17;\
++        <AE09>               = 18;\
++        <AE10>               = 19;\
++        <AE11>               = 20;\
++        <AE12>               = 21;\
++        <BKSP>               = 22;\
++        <TAB>                = 23;\
++        <AD01>               = 24;\
++        <AD02>               = 25;\
++        <AD03>               = 26;\
++        <AD04>               = 27;\
++        <AD05>               = 28;\
++        <AD06>               = 29;\
++        <AD07>               = 30;\
++        <AD08>               = 31;\
++        <AD09>               = 32;\
++        <AD10>               = 33;\
++        <AD11>               = 34;\
++        <AD12>               = 35;\
++        <RTRN>               = 36;\
++        <LCTL>               = 37;\
++        <AC01>               = 38;\
++        <AC02>               = 39;\
++        <AC03>               = 40;\
++        <AC04>               = 41;\
++        <AC05>               = 42;\
++        <AC06>               = 43;\
++        <AC07>               = 44;\
++        <AC08>               = 45;\
++        <AC09>               = 46;\
++        <AC10>               = 47;\
++        <AC11>               = 48;\
++        <TLDE>               = 49;\
++        <LFSH>               = 50;\
++        <BKSL>               = 51;\
++        <AB01>               = 52;\
++        <AB02>               = 53;\
++        <AB03>               = 54;\
++        <AB04>               = 55;\
++        <AB05>               = 56;\
++        <AB06>               = 57;\
++        <AB07>               = 58;\
++        <AB08>               = 59;\
++        <AB09>               = 60;\
++        <AB10>               = 61;\
++        <RTSH>               = 62;\
++        <KPMU>               = 63;\
++        <LALT>               = 64;\
++        <SPCE>               = 65;\
++        <CAPS>               = 66;\
++        <FK01>               = 67;\
++        <FK02>               = 68;\
++        <FK03>               = 69;\
++        <FK04>               = 70;\
++        <FK05>               = 71;\
++        <FK06>               = 72;\
++        <FK07>               = 73;\
++        <FK08>               = 74;\
++        <FK09>               = 75;\
++        <FK10>               = 76;\
++        <NMLK>               = 77;\
++        <SCLK>               = 78;\
++        <KP7>                = 79;\
++        <KP8>                = 80;\
++        <KP9>                = 81;\
++        <KPSU>               = 82;\
++        <KP4>                = 83;\
++        <KP5>                = 84;\
++        <KP6>                = 85;\
++        <KPAD>               = 86;\
++        <KP1>                = 87;\
++        <KP2>                = 88;\
++        <KP3>                = 89;\
++        <KP0>                = 90;\
++        <KPDL>               = 91;\
++        <LVL3>               = 92;\
++        <LSGT>               = 94;\
++        <FK11>               = 95;\
++        <FK12>               = 96;\
++        <AB11>               = 97;\
++        <KATA>               = 98;\
++        <HIRA>               = 99;\
++        <HENK>               = 100;\
++        <HKTG>               = 101;\
++        <MUHE>               = 102;\
++        <JPCM>               = 103;\
++        <KPEN>               = 104;\
++        <RCTL>               = 105;\
++        <KPDV>               = 106;\
++        <PRSC>               = 107;\
++        <RALT>               = 108;\
++        <LNFD>               = 109;\
++        <HOME>               = 110;\
++        <UP>                 = 111;\
++        <PGUP>               = 112;\
++        <LEFT>               = 113;\
++        <RGHT>               = 114;\
++        <END>                = 115;\
++        <DOWN>               = 116;\
++        <PGDN>               = 117;\
++        <INS>                = 118;\
++        <DELE>               = 119;\
++        <I120>               = 120;\
++        <MUTE>               = 121;\
++        <VOL->               = 122;\
++        <VOL+>               = 123;\
++        <POWR>               = 124;\
++        <KPEQ>               = 125;\
++        <I126>               = 126;\
++        <PAUS>               = 127;\
++        <I128>               = 128;\
++        <I129>               = 129;\
++        <HNGL>               = 130;\
++        <HJCV>               = 131;\
++        <AE13>               = 132;\
++        <LWIN>               = 133;\
++        <RWIN>               = 134;\
++        <COMP>               = 135;\
++        <STOP>               = 136;\
++        <AGAI>               = 137;\
++        <PROP>               = 138;\
++        <UNDO>               = 139;\
++        <FRNT>               = 140;\
++        <COPY>               = 141;\
++        <OPEN>               = 142;\
++        <PAST>               = 143;\
++        <FIND>               = 144;\
++        <CUT>                = 145;\
++        <HELP>               = 146;\
++        <I147>               = 147;\
++        <I148>               = 148;\
++        <I149>               = 149;\
++        <I150>               = 150;\
++        <I151>               = 151;\
++        <I152>               = 152;\
++        <I153>               = 153;\
++        <I154>               = 154;\
++        <I155>               = 155;\
++        <I156>               = 156;\
++        <I157>               = 157;\
++        <I158>               = 158;\
++        <I159>               = 159;\
++        <I160>               = 160;\
++        <I161>               = 161;\
++        <I162>               = 162;\
++        <I163>               = 163;\
++        <I164>               = 164;\
++        <I165>               = 165;\
++        <I166>               = 166;\
++        <I167>               = 167;\
++        <I168>               = 168;\
++        <I169>               = 169;\
++        <I170>               = 170;\
++        <I171>               = 171;\
++        <I172>               = 172;\
++        <I173>               = 173;\
++        <I174>               = 174;\
++        <I175>               = 175;\
++        <I176>               = 176;\
++        <I177>               = 177;\
++        <I178>               = 178;\
++        <I179>               = 179;\
++        <I180>               = 180;\
++        <I181>               = 181;\
++        <I182>               = 182;\
++        <I183>               = 183;\
++        <I184>               = 184;\
++        <I185>               = 185;\
++        <I186>               = 186;\
++        <I187>               = 187;\
++        <I188>               = 188;\
++        <I189>               = 189;\
++        <I190>               = 190;\
++        <FK13>               = 191;\
++        <FK14>               = 192;\
++        <FK15>               = 193;\
++        <FK16>               = 194;\
++        <FK17>               = 195;\
++        <FK18>               = 196;\
++        <FK19>               = 197;\
++        <FK20>               = 198;\
++        <FK21>               = 199;\
++        <FK22>               = 200;\
++        <FK23>               = 201;\
++        <FK24>               = 202;\
++        <MDSW>               = 203;\
++        <ALT>                = 204;\
++        <META>               = 205;\
++        <SUPR>               = 206;\
++        <HYPR>               = 207;\
++        <I208>               = 208;\
++        <I209>               = 209;\
++        <I210>               = 210;\
++        <I211>               = 211;\
++        <I212>               = 212;\
++        <I213>               = 213;\
++        <I214>               = 214;\
++        <I215>               = 215;\
++        <I216>               = 216;\
++        <I217>               = 217;\
++        <I218>               = 218;\
++        <I219>               = 219;\
++        <I220>               = 220;\
++        <I221>               = 221;\
++        <I222>               = 222;\
++        <I223>               = 223;\
++        <I224>               = 224;\
++        <I225>               = 225;\
++        <I226>               = 226;\
++        <I227>               = 227;\
++        <I228>               = 228;\
++        <I229>               = 229;\
++        <I230>               = 230;\
++        <I231>               = 231;\
++        <I232>               = 232;\
++        <I233>               = 233;\
++        <I234>               = 234;\
++        <I235>               = 235;\
++        <I236>               = 236;\
++        <I237>               = 237;\
++        <I238>               = 238;\
++        <I239>               = 239;\
++        <I240>               = 240;\
++        <I241>               = 241;\
++        <I242>               = 242;\
++        <I243>               = 243;\
++        <I244>               = 244;\
++        <I245>               = 245;\
++        <I246>               = 246;\
++        <I247>               = 247;\
++        <I248>               = 248;\
++        <I249>               = 249;\
++        <I250>               = 250;\
++        <I251>               = 251;\
++        <I252>               = 252;\
++        <I253>               = 253;\
++        <I254>               = 254;\
++        <I255>               = 255;\
++        indicator 1 = \"Caps Lock\";\
++        indicator 2 = \"Num Lock\";\
++        indicator 3 = \"Scroll Lock\";\
++        indicator 4 = \"Compose\";\
++        indicator 5 = \"Kana\";\
++        indicator 6 = \"Sleep\";\
++        indicator 7 = \"Suspend\";\
++        indicator 8 = \"Mute\";\
++        indicator 9 = \"Misc\";\
++        indicator 10 = \"Mail\";\
++        indicator 11 = \"Charging\";\
++        indicator 12 = \"Shift Lock\";\
++        indicator 13 = \"Group 2\";\
++        indicator 14 = \"Mouse Keys\";\
++        alias <AC12>         = <BKSL>;\
++        alias <MENU>         = <COMP>;\
++        alias <HZTG>         = <TLDE>;\
++        alias <LMTA>         = <LWIN>;\
++        alias <RMTA>         = <RWIN>;\
++        alias <ALGR>         = <RALT>;\
++        alias <KPPT>         = <I129>;\
++        alias <LatQ>         = <AD01>;\
++        alias <LatW>         = <AD02>;\
++        alias <LatE>         = <AD03>;\
++        alias <LatR>         = <AD04>;\
++        alias <LatT>         = <AD05>;\
++        alias <LatY>         = <AD06>;\
++        alias <LatU>         = <AD07>;\
++        alias <LatI>         = <AD08>;\
++        alias <LatO>         = <AD09>;\
++        alias <LatP>         = <AD10>;\
++        alias <LatA>         = <AC01>;\
++        alias <LatS>         = <AC02>;\
++        alias <LatD>         = <AC03>;\
++        alias <LatF>         = <AC04>;\
++        alias <LatG>         = <AC05>;\
++        alias <LatH>         = <AC06>;\
++        alias <LatJ>         = <AC07>;\
++        alias <LatK>         = <AC08>;\
++        alias <LatL>         = <AC09>;\
++        alias <LatZ>         = <AB01>;\
++        alias <LatX>         = <AB02>;\
++        alias <LatC>         = <AB03>;\
++        alias <LatV>         = <AB04>;\
++        alias <LatB>         = <AB05>;\
++        alias <LatN>         = <AB06>;\
++        alias <LatM>         = <AB07>;\
++};\
++\
++xkb_types \"(unnamed)\" {\
++        virtual_modifiers NumLock,Alt,LevelThree,LAlt,RAlt,RControl,LControl,ScrollLock,LevelFive,AltGr,Meta,Super,Hyper;\
++\
++        type \"ONE_LEVEL\" {\
++                modifiers= none;\
++                level_name[Level1]= \"Any\";\
++        };\
++        type \"TWO_LEVEL\" {\
++                modifiers= Shift;\
++                map[Shift]= Level2;\
++                level_name[Level1]= \"Base\";\
++                level_name[Level2]= \"Shift\";\
++        };\
++        type \"ALPHABETIC\" {\
++                modifiers= Shift+Lock;\
++                map[Shift]= Level2;\
++                map[Lock]= Level2;\
++                level_name[Level1]= \"Base\";\
++                level_name[Level2]= \"Caps\";\
++        };\
++        type \"SHIFT+ALT\" {\
++                modifiers= Shift+Alt;\
++                map[Shift+Alt]= Level2;\
++                level_name[Level1]= \"Base\";\
++                level_name[Level2]= \"Shift+Alt\";\
++        };\
++        type \"PC_SUPER_LEVEL2\" {\
++                modifiers= Mod4;\
++                map[Mod4]= Level2;\
++                level_name[Level1]= \"Base\";\
++                level_name[Level2]= \"Super\";\
++        };\
++        type \"PC_CONTROL_LEVEL2\" {\
++                modifiers= Control;\
++                map[Control]= Level2;\
++                level_name[Level1]= \"Base\";\
++                level_name[Level2]= \"Control\";\
++        };\
++        type \"PC_LCONTROL_LEVEL2\" {\
++                modifiers= LControl;\
++                map[LControl]= Level2;\
++                level_name[Level1]= \"Base\";\
++                level_name[Level2]= \"LControl\";\
++        };\
++        type \"PC_RCONTROL_LEVEL2\" {\
++                modifiers= RControl;\
++                map[RControl]= Level2;\
++                level_name[Level1]= \"Base\";\
++                level_name[Level2]= \"RControl\";\
++        };\
++        type \"PC_ALT_LEVEL2\" {\
++                modifiers= Alt;\
++                map[Alt]= Level2;\
++                level_name[Level1]= \"Base\";\
++                level_name[Level2]= \"Alt\";\
++        };\
++        type \"PC_LALT_LEVEL2\" {\
++                modifiers= LAlt;\
++                map[LAlt]= Level2;\
++                level_name[Level1]= \"Base\";\
++                level_name[Level2]= \"LAlt\";\
++        };\
++        type \"PC_RALT_LEVEL2\" {\
++                modifiers= RAlt;\
++                map[RAlt]= Level2;\
++                level_name[Level1]= \"Base\";\
++                level_name[Level2]= \"RAlt\";\
++        };\
++        type \"CTRL+ALT\" {\
++                modifiers= Shift+Control+Alt+LevelThree;\
++                map[Shift]= Level2;\
++                preserve[Shift]= Shift;\
++                map[LevelThree]= Level3;\
++                map[Shift+LevelThree]= Level4;\
++                preserve[Shift+LevelThree]= Shift;\
++                map[Control+Alt]= Level5;\
++                level_name[Level1]= \"Base\";\
++                level_name[Level2]= \"Shift\";\
++                level_name[Level3]= \"Alt Base\";\
++                level_name[Level4]= \"Shift Alt\";\
++                level_name[Level5]= \"Ctrl+Alt\";\
++        };\
++        type \"LOCAL_EIGHT_LEVEL\" {\
++                modifiers= Shift+Lock+Control+LevelThree;\
++                map[Shift]= Level2;\
++                map[Lock]= Level2;\
++                map[LevelThree]= Level3;\
++                map[Shift+Lock+LevelThree]= Level3;\
++                map[Shift+LevelThree]= Level4;\
++                map[Lock+LevelThree]= Level4;\
++                map[Control]= Level5;\
++                map[Shift+Lock+Control]= Level5;\
++                map[Shift+Control]= Level6;\
++                map[Lock+Control]= Level6;\
++                map[Control+LevelThree]= Level7;\
++                map[Shift+Lock+Control+LevelThree]= Level7;\
++                map[Shift+Control+LevelThree]= Level8;\
++                map[Lock+Control+LevelThree]= Level8;\
++                level_name[Level1]= \"Base\";\
++                level_name[Level2]= \"Shift\";\
++                level_name[Level3]= \"Level3\";\
++                level_name[Level4]= \"Shift Level3\";\
++                level_name[Level5]= \"Ctrl\";\
++                level_name[Level6]= \"Shift Ctrl\";\
++                level_name[Level7]= \"Level3 Ctrl\";\
++                level_name[Level8]= \"Shift Level3 Ctrl\";\
++        };\
++        type \"THREE_LEVEL\" {\
++                modifiers= Shift+LevelThree;\
++                map[Shift]= Level2;\
++                map[LevelThree]= Level3;\
++                map[Shift+LevelThree]= Level3;\
++                level_name[Level1]= \"Base\";\
++                level_name[Level2]= \"Shift\";\
++                level_name[Level3]= \"Level3\";\
++        };\
++        type \"EIGHT_LEVEL\" {\
++                modifiers= Shift+LevelThree+LevelFive;\
++                map[Shift]= Level2;\
++                map[LevelThree]= Level3;\
++                map[Shift+LevelThree]= Level4;\
++                map[LevelFive]= Level5;\
++                map[Shift+LevelFive]= Level6;\
++                map[LevelThree+LevelFive]= Level7;\
++                map[Shift+LevelThree+LevelFive]= Level8;\
++                level_name[Level1]= \"Base\";\
++                level_name[Level2]= \"Shift\";\
++                level_name[Level3]= \"Alt Base\";\
++                level_name[Level4]= \"Shift Alt\";\
++                level_name[Level5]= \"X\";\
++                level_name[Level6]= \"X Shift\";\
++                level_name[Level7]= \"X Alt Base\";\
++                level_name[Level8]= \"X Shift Alt\";\
++        };\
++        type \"EIGHT_LEVEL_ALPHABETIC\" {\
++                modifiers= Shift+Lock+LevelThree+LevelFive;\
++                map[Shift]= Level2;\
++                map[Lock]= Level2;\
++                map[LevelThree]= Level3;\
++                map[Shift+LevelThree]= Level4;\
++                map[Lock+LevelThree]= Level4;\
++                map[Shift+Lock+LevelThree]= Level3;\
++                map[LevelFive]= Level5;\
++                map[Shift+LevelFive]= Level6;\
++                map[Lock+LevelFive]= Level6;\
++                map[LevelThree+LevelFive]= Level7;\
++                map[Shift+LevelThree+LevelFive]= Level8;\
++                map[Lock+LevelThree+LevelFive]= Level8;\
++                map[Shift+Lock+LevelThree+LevelFive]= Level7;\
++                level_name[Level1]= \"Base\";\
++                level_name[Level2]= \"Shift\";\
++                level_name[Level3]= \"Alt Base\";\
++                level_name[Level4]= \"Shift Alt\";\
++                level_name[Level5]= \"X\";\
++                level_name[Level6]= \"X Shift\";\
++                level_name[Level7]= \"X Alt Base\";\
++                level_name[Level8]= \"X Shift Alt\";\
++        };\
++        type \"EIGHT_LEVEL_LEVEL_FIVE_LOCK\" {\
++                modifiers= Shift+Lock+NumLock+LevelThree+LevelFive;\
++                map[Shift]= Level2;\
++                map[LevelThree]= Level3;\
++                map[Shift+LevelThree]= Level4;\
++                map[LevelFive]= Level5;\
++                map[Shift+LevelFive]= Level6;\
++                preserve[Shift+LevelFive]= Shift;\
++                map[LevelThree+LevelFive]= Level7;\
++                map[Shift+LevelThree+LevelFive]= Level8;\
++                map[NumLock]= Level5;\
++                map[Shift+NumLock]= Level6;\
++                preserve[Shift+NumLock]= Shift;\
++                map[NumLock+LevelThree]= Level7;\
++                map[Shift+NumLock+LevelThree]= Level8;\
++                map[Shift+NumLock+LevelFive]= Level2;\
++                map[NumLock+LevelThree+LevelFive]= Level3;\
++                map[Shift+NumLock+LevelThree+LevelFive]= Level4;\
++                map[Shift+Lock]= Level2;\
++                map[Lock+LevelThree]= Level3;\
++                map[Shift+Lock+LevelThree]= Level4;\
++                map[Lock+LevelFive]= Level5;\
++                map[Shift+Lock+LevelFive]= Level6;\
++                preserve[Shift+Lock+LevelFive]= Shift;\
++                map[Lock+LevelThree+LevelFive]= Level7;\
++                map[Shift+Lock+LevelThree+LevelFive]= Level8;\
++                map[Lock+NumLock]= Level5;\
++                map[Shift+Lock+NumLock]= Level6;\
++                preserve[Shift+Lock+NumLock]= Shift;\
++                map[Lock+NumLock+LevelThree]= Level7;\
++                map[Shift+Lock+NumLock+LevelThree]= Level8;\
++                map[Shift+Lock+NumLock+LevelFive]= Level2;\
++                map[Lock+NumLock+LevelThree+LevelFive]= Level3;\
++                map[Shift+Lock+NumLock+LevelThree+LevelFive]= Level4;\
++                level_name[Level1]= \"Base\";\
++                level_name[Level2]= \"Shift\";\
++                level_name[Level3]= \"Alt Base\";\
++                level_name[Level4]= \"Shift Alt\";\
++                level_name[Level5]= \"X\";\
++                level_name[Level6]= \"X Shift\";\
++                level_name[Level7]= \"X Alt Base\";\
++                level_name[Level8]= \"X Shift Alt\";\
++        };\
++        type \"EIGHT_LEVEL_ALPHABETIC_LEVEL_FIVE_LOCK\" {\
++                modifiers= Shift+Lock+NumLock+LevelThree+LevelFive;\
++                map[Shift]= Level2;\
++                map[LevelThree]= Level3;\
++                map[Shift+LevelThree]= Level4;\
++                map[LevelFive]= Level5;\
++                map[Shift+LevelFive]= Level6;\
++                preserve[Shift+LevelFive]= Shift;\
++                map[LevelThree+LevelFive]= Level7;\
++                map[Shift+LevelThree+LevelFive]= Level8;\
++                map[NumLock]= Level5;\
++                map[Shift+NumLock]= Level6;\
++                preserve[Shift+NumLock]= Shift;\
++                map[NumLock+LevelThree]= Level7;\
++                map[Shift+NumLock+LevelThree]= Level8;\
++                map[Shift+NumLock+LevelFive]= Level2;\
++                map[NumLock+LevelThree+LevelFive]= Level3;\
++                map[Shift+NumLock+LevelThree+LevelFive]= Level4;\
++                map[Lock]= Level2;\
++                map[Lock+LevelThree]= Level3;\
++                map[Shift+Lock+LevelThree]= Level4;\
++                map[Lock+LevelFive]= Level5;\
++                map[Shift+Lock+LevelFive]= Level6;\
++                map[Lock+LevelThree+LevelFive]= Level7;\
++                map[Shift+Lock+LevelThree+LevelFive]= Level8;\
++                map[Lock+NumLock]= Level5;\
++                map[Shift+Lock+NumLock]= Level6;\
++                map[Lock+NumLock+LevelThree]= Level7;\
++                map[Shift+Lock+NumLock+LevelThree]= Level8;\
++                map[Lock+NumLock+LevelFive]= Level2;\
++                map[Lock+NumLock+LevelThree+LevelFive]= Level4;\
++                map[Shift+Lock+NumLock+LevelThree+LevelFive]= Level3;\
++                level_name[Level1]= \"Base\";\
++                level_name[Level2]= \"Shift\";\
++                level_name[Level3]= \"Alt Base\";\
++                level_name[Level4]= \"Shift Alt\";\
++                level_name[Level5]= \"X\";\
++                level_name[Level6]= \"X Shift\";\
++                level_name[Level7]= \"X Alt Base\";\
++                level_name[Level8]= \"X Shift Alt\";\
++        };\
++        type \"EIGHT_LEVEL_SEMIALPHABETIC\" {\
++                modifiers= Shift+Lock+LevelThree+LevelFive;\
++                map[Shift]= Level2;\
++                map[Lock]= Level2;\
++                map[LevelThree]= Level3;\
++                map[Shift+LevelThree]= Level4;\
++                map[Lock+LevelThree]= Level3;\
++                preserve[Lock+LevelThree]= Lock;\
++                map[Shift+Lock+LevelThree]= Level4;\
++                preserve[Shift+Lock+LevelThree]= Lock;\
++                map[LevelFive]= Level5;\
++                map[Shift+LevelFive]= Level6;\
++                map[Lock+LevelFive]= Level6;\
++                preserve[Lock+LevelFive]= Lock;\
++                map[Shift+Lock+LevelFive]= Level6;\
++                preserve[Shift+Lock+LevelFive]= Lock;\
++                map[LevelThree+LevelFive]= Level7;\
++                map[Shift+LevelThree+LevelFive]= Level8;\
++                map[Lock+LevelThree+LevelFive]= Level7;\
++                preserve[Lock+LevelThree+LevelFive]= Lock;\
++                map[Shift+Lock+LevelThree+LevelFive]= Level8;\
++                preserve[Shift+Lock+LevelThree+LevelFive]= Lock;\
++                level_name[Level1]= \"Base\";\
++                level_name[Level2]= \"Shift\";\
++                level_name[Level3]= \"Alt Base\";\
++                level_name[Level4]= \"Shift Alt\";\
++                level_name[Level5]= \"X\";\
++                level_name[Level6]= \"X Shift\";\
++                level_name[Level7]= \"X Alt Base\";\
++                level_name[Level8]= \"X Shift Alt\";\
++        };\
++        type \"FOUR_LEVEL\" {\
++                modifiers= Shift+LevelThree;\
++                map[Shift]= Level2;\
++                map[LevelThree]= Level3;\
++                map[Shift+LevelThree]= Level4;\
++                level_name[Level1]= \"Base\";\
++                level_name[Level2]= \"Shift\";\
++                level_name[Level3]= \"Alt Base\";\
++                level_name[Level4]= \"Shift Alt\";\
++        };\
++        type \"FOUR_LEVEL_ALPHABETIC\" {\
++                modifiers= Shift+Lock+LevelThree;\
++                map[Shift]= Level2;\
++                map[Lock]= Level2;\
++                map[LevelThree]= Level3;\
++                map[Shift+LevelThree]= Level4;\
++                map[Lock+LevelThree]= Level4;\
++                map[Shift+Lock+LevelThree]= Level3;\
++                level_name[Level1]= \"Base\";\
++                level_name[Level2]= \"Shift\";\
++                level_name[Level3]= \"Alt Base\";\
++                level_name[Level4]= \"Shift Alt\";\
++        };\
++        type \"FOUR_LEVEL_SEMIALPHABETIC\" {\
++                modifiers= Shift+Lock+LevelThree;\
++                map[Shift]= Level2;\
++                map[Lock]= Level2;\
++                map[LevelThree]= Level3;\
++                map[Shift+LevelThree]= Level4;\
++                map[Lock+LevelThree]= Level3;\
++                preserve[Lock+LevelThree]= Lock;\
++                map[Shift+Lock+LevelThree]= Level4;\
++                preserve[Shift+Lock+LevelThree]= Lock;\
++                level_name[Level1]= \"Base\";\
++                level_name[Level2]= \"Shift\";\
++                level_name[Level3]= \"Alt Base\";\
++                level_name[Level4]= \"Shift Alt\";\
++        };\
++        type \"FOUR_LEVEL_MIXED_KEYPAD\" {\
++                modifiers= Shift+NumLock+LevelThree;\
++                map[NumLock]= Level2;\
++                map[Shift]= Level2;\
++                map[LevelThree]= Level3;\
++                map[NumLock+LevelThree]= Level3;\
++                map[Shift+LevelThree]= Level4;\
++                map[Shift+NumLock+LevelThree]= Level4;\
++                level_name[Level1]= \"Base\";\
++                level_name[Level2]= \"Number\";\
++                level_name[Level3]= \"Alt Base\";\
++                level_name[Level4]= \"Shift Alt\";\
++        };\
++        type \"FOUR_LEVEL_X\" {\
++                modifiers= Shift+Control+Alt+LevelThree;\
++                map[LevelThree]= Level2;\
++                map[Shift+LevelThree]= Level3;\
++                map[Control+Alt]= Level4;\
++                level_name[Level1]= \"Base\";\
++                level_name[Level2]= \"Alt Base\";\
++                level_name[Level3]= \"Shift Alt\";\
++                level_name[Level4]= \"Ctrl+Alt\";\
++        };\
++        type \"SEPARATE_CAPS_AND_SHIFT_ALPHABETIC\" {\
++                modifiers= Shift+Lock+LevelThree;\
++                map[Shift]= Level2;\
++                map[Lock]= Level4;\
++                preserve[Lock]= Lock;\
++                map[LevelThree]= Level3;\
++                map[Shift+LevelThree]= Level4;\
++                map[Lock+LevelThree]= Level3;\
++                preserve[Lock+LevelThree]= Lock;\
++                map[Shift+Lock+LevelThree]= Level3;\
++                level_name[Level1]= \"Base\";\
++                level_name[Level2]= \"Shift\";\
++                level_name[Level3]= \"AltGr Base\";\
++                level_name[Level4]= \"Shift AltGr\";\
++        };\
++        type \"FOUR_LEVEL_PLUS_LOCK\" {\
++                modifiers= Shift+Lock+LevelThree;\
++                map[Shift]= Level2;\
++                map[LevelThree]= Level3;\
++                map[Shift+LevelThree]= Level4;\
++                map[Lock]= Level5;\
++                map[Shift+Lock]= Level2;\
++                map[Lock+LevelThree]= Level3;\
++                map[Shift+Lock+LevelThree]= Level4;\
++                level_name[Level1]= \"Base\";\
++                level_name[Level2]= \"Shift\";\
++                level_name[Level3]= \"Alt Base\";\
++                level_name[Level4]= \"Shift Alt\";\
++                level_name[Level5]= \"Lock\";\
++        };\
++        type \"KEYPAD\" {\
++                modifiers= Shift+NumLock;\
++                map[Shift]= Level2;\
++                map[NumLock]= Level2;\
++                level_name[Level1]= \"Base\";\
++                level_name[Level2]= \"Number\";\
++        };\
++        type \"FOUR_LEVEL_KEYPAD\" {\
++                modifiers= Shift+NumLock+LevelThree;\
++                map[Shift]= Level2;\
++                map[NumLock]= Level2;\
++                map[LevelThree]= Level3;\
++                map[Shift+LevelThree]= Level4;\
++                map[NumLock+LevelThree]= Level4;\
++                map[Shift+NumLock+LevelThree]= Level3;\
++                level_name[Level1]= \"Base\";\
++                level_name[Level2]= \"Number\";\
++                level_name[Level3]= \"Alt Base\";\
++                level_name[Level4]= \"Alt Number\";\
++        };\
++};\
++\
++xkb_compatibility \"(unnamed)\" {\
++        virtual_modifiers NumLock,Alt,LevelThree,LAlt,RAlt,RControl,LControl,ScrollLock,LevelFive,AltGr,Meta,Super,Hyper;\
++\
++        interpret.useModMapMods= AnyLevel;\
++        interpret.repeat= False;\
++        interpret ISO_Level2_Latch+Exactly(Shift) {\
++                useModMapMods=level1;\
++                action= LatchMods(modifiers=Shift,clearLocks,latchToLock);\
++        };\
++        interpret Shift_Lock+AnyOf(Shift+Lock) {\
++                action= LockMods(modifiers=Shift);\
++        };\
++        interpret Num_Lock+AnyOf(all) {\
++                virtualModifier= NumLock;\
++                action= LockMods(modifiers=NumLock);\
++        };\
++        interpret ISO_Level3_Shift+AnyOf(all) {\
++                virtualModifier= LevelThree;\
++                useModMapMods=level1;\
++                action= SetMods(modifiers=LevelThree,clearLocks);\
++        };\
++        interpret ISO_Level3_Latch+AnyOf(all) {\
++                virtualModifier= LevelThree;\
++                useModMapMods=level1;\
++                action= LatchMods(modifiers=LevelThree,clearLocks,latchToLock);\
++        };\
++        interpret ISO_Level3_Lock+AnyOf(all) {\
++                virtualModifier= LevelThree;\
++                useModMapMods=level1;\
++                action= LockMods(modifiers=LevelThree);\
++        };\
++        interpret Alt_L+AnyOf(all) {\
++                virtualModifier= Alt;\
++                action= SetMods(modifiers=modMapMods,clearLocks);\
++        };\
++        interpret Alt_R+AnyOf(all) {\
++                virtualModifier= Alt;\
++                action= SetMods(modifiers=modMapMods,clearLocks);\
++        };\
++        interpret Meta_L+AnyOf(all) {\
++                virtualModifier= Meta;\
++                action= SetMods(modifiers=modMapMods,clearLocks);\
++        };\
++        interpret Meta_R+AnyOf(all) {\
++                virtualModifier= Meta;\
++                action= SetMods(modifiers=modMapMods,clearLocks);\
++        };\
++        interpret Super_L+AnyOf(all) {\
++                virtualModifier= Super;\
++                action= SetMods(modifiers=modMapMods,clearLocks);\
++        };\
++        interpret Super_R+AnyOf(all) {\
++                virtualModifier= Super;\
++                action= SetMods(modifiers=modMapMods,clearLocks);\
++        };\
++        interpret Hyper_L+AnyOf(all) {\
++                virtualModifier= Hyper;\
++                action= SetMods(modifiers=modMapMods,clearLocks);\
++        };\
++        interpret Hyper_R+AnyOf(all) {\
++                virtualModifier= Hyper;\
++                action= SetMods(modifiers=modMapMods,clearLocks);\
++        };\
++        interpret Scroll_Lock+AnyOf(all) {\
++                virtualModifier= ScrollLock;\
++                action= LockMods(modifiers=modMapMods);\
++        };\
++        interpret ISO_Level5_Shift+AnyOf(all) {\
++                virtualModifier= LevelFive;\
++                useModMapMods=level1;\
++                action= SetMods(modifiers=LevelFive,clearLocks);\
++        };\
++        interpret ISO_Level5_Latch+AnyOf(all) {\
++                virtualModifier= LevelFive;\
++                useModMapMods=level1;\
++                action= LatchMods(modifiers=LevelFive,clearLocks,latchToLock);\
++        };\
++        interpret ISO_Level5_Lock+AnyOf(all) {\
++                virtualModifier= LevelFive;\
++                useModMapMods=level1;\
++                action= LockMods(modifiers=LevelFive);\
++        };\
++        interpret Mode_switch+AnyOfOrNone(all) {\
++                virtualModifier= AltGr;\
++                useModMapMods=level1;\
++                action= SetGroup(group=+1);\
++        };\
++        interpret ISO_Level3_Shift+AnyOfOrNone(all) {\
++                action= SetMods(modifiers=LevelThree,clearLocks);\
++        };\
++        interpret ISO_Level3_Latch+AnyOfOrNone(all) {\
++                action= LatchMods(modifiers=LevelThree,clearLocks,latchToLock);\
++        };\
++        interpret ISO_Level3_Lock+AnyOfOrNone(all) {\
++                action= LockMods(modifiers=LevelThree);\
++        };\
++        interpret ISO_Group_Latch+AnyOfOrNone(all) {\
++                virtualModifier= AltGr;\
++                useModMapMods=level1;\
++                action= LatchGroup(group=2);\
++        };\
++        interpret ISO_Next_Group+AnyOfOrNone(all) {\
++                virtualModifier= AltGr;\
++                useModMapMods=level1;\
++                action= LockGroup(group=+1);\
++        };\
++        interpret ISO_Prev_Group+AnyOfOrNone(all) {\
++                virtualModifier= AltGr;\
++                useModMapMods=level1;\
++                action= LockGroup(group=-1);\
++        };\
++        interpret ISO_First_Group+AnyOfOrNone(all) {\
++                action= LockGroup(group=1);\
++        };\
++        interpret ISO_Last_Group+AnyOfOrNone(all) {\
++                action= LockGroup(group=2);\
++        };\
++        interpret KP_1+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= MovePtr(x=-1,y=+1);\
++        };\
++        interpret KP_End+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= MovePtr(x=-1,y=+1);\
++        };\
++        interpret KP_2+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= MovePtr(x=+0,y=+1);\
++        };\
++        interpret KP_Down+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= MovePtr(x=+0,y=+1);\
++        };\
++        interpret KP_3+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= MovePtr(x=+1,y=+1);\
++        };\
++        interpret KP_Next+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= MovePtr(x=+1,y=+1);\
++        };\
++        interpret KP_4+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= MovePtr(x=-1,y=+0);\
++        };\
++        interpret KP_Left+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= MovePtr(x=-1,y=+0);\
++        };\
++        interpret KP_6+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= MovePtr(x=+1,y=+0);\
++        };\
++        interpret KP_Right+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= MovePtr(x=+1,y=+0);\
++        };\
++        interpret KP_7+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= MovePtr(x=-1,y=-1);\
++        };\
++        interpret KP_Home+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= MovePtr(x=-1,y=-1);\
++        };\
++        interpret KP_8+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= MovePtr(x=+0,y=-1);\
++        };\
++        interpret KP_Up+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= MovePtr(x=+0,y=-1);\
++        };\
++        interpret KP_9+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= MovePtr(x=+1,y=-1);\
++        };\
++        interpret KP_Prior+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= MovePtr(x=+1,y=-1);\
++        };\
++        interpret KP_5+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= PtrBtn(button=default);\
++        };\
++        interpret KP_Begin+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= PtrBtn(button=default);\
++        };\
++        interpret KP_F2+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= SetPtrDflt(affect=button,button=1);\
++        };\
++        interpret KP_Divide+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= SetPtrDflt(affect=button,button=1);\
++        };\
++        interpret KP_F3+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= SetPtrDflt(affect=button,button=2);\
++        };\
++        interpret KP_Multiply+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= SetPtrDflt(affect=button,button=2);\
++        };\
++        interpret KP_F4+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= SetPtrDflt(affect=button,button=3);\
++        };\
++        interpret KP_Subtract+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= SetPtrDflt(affect=button,button=3);\
++        };\
++        interpret KP_Separator+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= PtrBtn(button=default,count=2);\
++        };\
++        interpret KP_Add+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= PtrBtn(button=default,count=2);\
++        };\
++        interpret KP_0+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= LockPtrBtn(button=default,affect=lock);\
++        };\
++        interpret KP_Insert+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= LockPtrBtn(button=default,affect=lock);\
++        };\
++        interpret KP_Decimal+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= LockPtrBtn(button=default,affect=unlock);\
++        };\
++        interpret KP_Delete+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= LockPtrBtn(button=default,affect=unlock);\
++        };\
++        interpret F25+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= SetPtrDflt(affect=button,button=1);\
++        };\
++        interpret F26+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= SetPtrDflt(affect=button,button=2);\
++        };\
++        interpret F27+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= MovePtr(x=-1,y=-1);\
++        };\
++        interpret F29+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= MovePtr(x=+1,y=-1);\
++        };\
++        interpret F31+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= PtrBtn(button=default);\
++        };\
++        interpret F33+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= MovePtr(x=-1,y=+1);\
++        };\
++        interpret F35+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= MovePtr(x=+1,y=+1);\
++        };\
++        interpret Pointer_Button_Dflt+AnyOfOrNone(all) {\
++                action= PtrBtn(button=default);\
++        };\
++        interpret Pointer_Button1+AnyOfOrNone(all) {\
++                action= PtrBtn(button=1);\
++        };\
++        interpret Pointer_Button2+AnyOfOrNone(all) {\
++                action= PtrBtn(button=2);\
++        };\
++        interpret Pointer_Button3+AnyOfOrNone(all) {\
++                action= PtrBtn(button=3);\
++        };\
++        interpret Pointer_DblClick_Dflt+AnyOfOrNone(all) {\
++                action= PtrBtn(button=default,count=2);\
++        };\
++        interpret Pointer_DblClick1+AnyOfOrNone(all) {\
++                action= PtrBtn(button=1,count=2);\
++        };\
++        interpret Pointer_DblClick2+AnyOfOrNone(all) {\
++                action= PtrBtn(button=2,count=2);\
++        };\
++        interpret Pointer_DblClick3+AnyOfOrNone(all) {\
++                action= PtrBtn(button=3,count=2);\
++        };\
++        interpret Pointer_Drag_Dflt+AnyOfOrNone(all) {\
++                action= LockPtrBtn(button=default);\
++        };\
++        interpret Pointer_Drag1+AnyOfOrNone(all) {\
++                action= LockPtrBtn(button=1);\
++        };\
++        interpret Pointer_Drag2+AnyOfOrNone(all) {\
++                action= LockPtrBtn(button=2);\
++        };\
++        interpret Pointer_Drag3+AnyOfOrNone(all) {\
++                action= LockPtrBtn(button=3);\
++        };\
++        interpret Pointer_EnableKeys+AnyOfOrNone(all) {\
++                action= LockControls(controls=MouseKeys);\
++        };\
++        interpret Pointer_Accelerate+AnyOfOrNone(all) {\
++                action= LockControls(controls=MouseKeysAccel);\
++        };\
++        interpret Pointer_DfltBtnNext+AnyOfOrNone(all) {\
++                action= SetPtrDflt(affect=button,button=+1);\
++        };\
++        interpret Pointer_DfltBtnPrev+AnyOfOrNone(all) {\
++                action= SetPtrDflt(affect=button,button=-1);\
++        };\
++        interpret AccessX_Enable+AnyOfOrNone(all) {\
++                action= LockControls(controls=AccessXKeys);\
++        };\
++        interpret AccessX_Feedback_Enable+AnyOfOrNone(all) {\
++                action= LockControls(controls=AccessXFeedback);\
++        };\
++        interpret RepeatKeys_Enable+AnyOfOrNone(all) {\
++                action= LockControls(controls=RepeatKeys);\
++        };\
++        interpret SlowKeys_Enable+AnyOfOrNone(all) {\
++                action= LockControls(controls=SlowKeys);\
++        };\
++        interpret BounceKeys_Enable+AnyOfOrNone(all) {\
++                action= LockControls(controls=BounceKeys);\
++        };\
++        interpret StickyKeys_Enable+AnyOfOrNone(all) {\
++                action= LockControls(controls=StickyKeys);\
++        };\
++        interpret MouseKeys_Enable+AnyOfOrNone(all) {\
++                action= LockControls(controls=MouseKeys);\
++        };\
++        interpret MouseKeys_Accel_Enable+AnyOfOrNone(all) {\
++                action= LockControls(controls=MouseKeysAccel);\
++        };\
++        interpret Overlay1_Enable+AnyOfOrNone(all) {\
++                action= LockControls(controls=none);\
++        };\
++        interpret Overlay2_Enable+AnyOfOrNone(all) {\
++                action= LockControls(controls=none);\
++        };\
++        interpret AudibleBell_Enable+AnyOfOrNone(all) {\
++                action= LockControls(controls=AudibleBell);\
++        };\
++        interpret Terminate_Server+AnyOfOrNone(all) {\
++                action= Terminate();\
++        };\
++        interpret Alt_L+AnyOfOrNone(all) {\
++                action= SetMods(modifiers=Alt,clearLocks);\
++        };\
++        interpret Alt_R+AnyOfOrNone(all) {\
++                action= SetMods(modifiers=Alt,clearLocks);\
++        };\
++        interpret Meta_L+AnyOfOrNone(all) {\
++                action= SetMods(modifiers=Meta,clearLocks);\
++        };\
++        interpret Meta_R+AnyOfOrNone(all) {\
++                action= SetMods(modifiers=Meta,clearLocks);\
++        };\
++        interpret Super_L+AnyOfOrNone(all) {\
++                action= SetMods(modifiers=Super,clearLocks);\
++        };\
++        interpret Super_R+AnyOfOrNone(all) {\
++                action= SetMods(modifiers=Super,clearLocks);\
++        };\
++        interpret Hyper_L+AnyOfOrNone(all) {\
++                action= SetMods(modifiers=Hyper,clearLocks);\
++        };\
++        interpret Hyper_R+AnyOfOrNone(all) {\
++                action= SetMods(modifiers=Hyper,clearLocks);\
++        };\
++        interpret Shift_L+AnyOfOrNone(all) {\
++                action= SetMods(modifiers=Shift,clearLocks);\
++        };\
++        interpret XF86Switch_VT_1+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= SwitchScreen(screen=1,!same);\
++        };\
++        interpret XF86Switch_VT_2+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= SwitchScreen(screen=2,!same);\
++        };\
++        interpret XF86Switch_VT_3+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= SwitchScreen(screen=3,!same);\
++        };\
++        interpret XF86Switch_VT_4+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= SwitchScreen(screen=4,!same);\
++        };\
++        interpret XF86Switch_VT_5+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= SwitchScreen(screen=5,!same);\
++        };\
++        interpret XF86Switch_VT_6+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= SwitchScreen(screen=6,!same);\
++        };\
++        interpret XF86Switch_VT_7+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= SwitchScreen(screen=7,!same);\
++        };\
++        interpret XF86Switch_VT_8+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= SwitchScreen(screen=8,!same);\
++        };\
++        interpret XF86Switch_VT_9+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= SwitchScreen(screen=9,!same);\
++        };\
++        interpret XF86Switch_VT_10+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= SwitchScreen(screen=10,!same);\
++        };\
++        interpret XF86Switch_VT_11+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= SwitchScreen(screen=11,!same);\
++        };\
++        interpret XF86Switch_VT_12+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= SwitchScreen(screen=12,!same);\
++        };\
++        interpret XF86LogGrabInfo+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= Private(type=0x86,data[0]=0x50,data[1]=0x72,data[2]=0x47,data[3]=0x72,data[4]=0x62,data[5]=0x73,data[6]=0x00);\
++        };\
++        interpret XF86LogWindowTree+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= Private(type=0x86,data[0]=0x50,data[1]=0x72,data[2]=0x57,data[3]=0x69,data[4]=0x6e,data[5]=0x73,data[6]=0x00);\
++        };\
++        interpret XF86Next_VMode+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= Private(type=0x86,data[0]=0x2b,data[1]=0x56,data[2]=0x4d,data[3]=0x6f,data[4]=0x64,data[5]=0x65,data[6]=0x00);\
++        };\
++        interpret XF86Prev_VMode+AnyOfOrNone(all) {\
++                repeat= True;\
++                action= Private(type=0x86,data[0]=0x2d,data[1]=0x56,data[2]=0x4d,data[3]=0x6f,data[4]=0x64,data[5]=0x65,data[6]=0x00);\
++        };\
++        interpret ISO_Level5_Shift+AnyOfOrNone(all) {\
++                action= SetMods(modifiers=LevelFive,clearLocks);\
++        };\
++        interpret ISO_Level5_Latch+AnyOfOrNone(all) {\
++                action= LatchMods(modifiers=LevelFive,clearLocks,latchToLock);\
++        };\
++        interpret ISO_Level5_Lock+AnyOfOrNone(all) {\
++                action= LockMods(modifiers=LevelFive);\
++        };\
++        interpret Caps_Lock+AnyOfOrNone(all) {\
++                action= LockMods(modifiers=Lock);\
++        };\
++        interpret Any+Exactly(Lock) {\
++                action= LockMods(modifiers=Lock);\
++        };\
++        interpret Any+AnyOf(all) {\
++                action= SetMods(modifiers=modMapMods,clearLocks);\
++        };\
++        indicator \"Caps Lock\" {\
++                whichModState= locked;\
++                modifiers= Lock;\
++        };\
++        indicator \"Num Lock\" {\
++                whichModState= locked;\
++                modifiers= NumLock;\
++        };\
++        indicator \"Scroll Lock\" {\
++                whichModState= locked;\
++                modifiers= ScrollLock;\
++        };\
++        indicator \"Shift Lock\" {\
++                whichModState= locked;\
++                modifiers= Shift;\
++        };\
++        indicator \"Group 2\" {\
++                groups= 0xfe;\
++        };\
++        indicator \"Mouse Keys\" {\
++                controls= MouseKeys;\
++        };\
++};\
++\
++xkb_symbols \"(unnamed)\" {\
++        name[group1]=\"wvkbd\";\
++\
++        key <ESC>                {	[          Escape ] };\
++        key <AE01>               {	[               1,          exclam, F1 ] };\
++        key <AE02>               {	[               2,              at, F2 ] };\
++        key <AE03>               {	[               3,      numbersign, F3 ] };\
++        key <AE04>               {	[               4,          dollar, F4 ] };\
++        key <AE05>               {	[               5,         percent, F5 ] };\
++        key <AE06>               {	[               6,     asciicircum, F6 ] };\
++        key <AE07>               {	[               7,       ampersand, F7 ] };\
++        key <AE08>               {	[               8,        asterisk, F8 ] };\
++        key <AE09>               {	[               9,       parenleft, F9 ] };\
++        key <AE10>               {	[               0,      parenright, F10 ] };\
++        key <AE11>               {	[           minus,      underscore, EuroSign ] };\
++        key <AE12>               {	[           equal,            plus, sterling ] };\
++        key <BKSP>               {	[       BackSpace,       BackSpace ] };\
++        key <TAB>                {	[             Tab,    ISO_Left_Tab ] };\
++        key <AD01>               {	[               q,               Q, 1 ] };\
++        key <AD02>               {	[               w,               W, 2 ] };\
++        key <AD03>               {	[               e,               E, 3 ] };\
++        key <AD04>               {	[               r,               R, 4 ] };\
++        key <AD05>               {	[               t,               T, 5 ] };\
++        key <AD06>               {	[               y,               Y, 6 ] };\
++        key <AD07>               {	[               u,               U, 7 ] };\
++        key <AD08>               {	[               i,               I, 8 ] };\
++        key <AD09>               {	[               o,               O, 9 ] };\
++        key <AD10>               {	[               p,               P, 0 ] };\
++        key <AD11>               {	[     bracketleft,       braceleft ] };\
++        key <AD12>               {	[    bracketright,      braceright ] };\
++        key <RTRN>               {	[          Return ] };\
++        key <LCTL>               {	[       Control_L ] };\
++        key <AC01>               {	[               a,               A, minus ] };\
++        key <AC02>               {	[               s,               S, at ] };\
++        key <AC03>               {	[               d,               D, asterisk ] };\
++        key <AC04>               {	[               f,               F, asciicircum ] };\
++        key <AC05>               {	[               g,               G, colon ] };\
++        key <AC06>               {	[               h,               H, semicolon ] };\
++        key <AC07>               {	[               j,               J, parenleft ] };\
++        key <AC08>               {	[               k,               K, parenright ] };\
++        key <AC09>               {	[               l,               L, asciitilde ] };\
++        key <AC10>               {	[       semicolon,           colon ] };\
++        key <AC11>               {	[      apostrophe,        quotedbl ] };\
++        key <TLDE>               {	[           grave,      asciitilde ] };\
++        key <LFSH>               {	[         Shift_L ] };\
++        key <BKSL>               {	[       backslash,             bar ] };\
++        key <AB01>               {	[               z,               Z, slash ] };\
++        key <AB02>               {	[               x,               X, apostrophe ] };\
++        key <AB03>               {	[               c,               C, quotedbl ] };\
++        key <AB04>               {	[               v,               V, plus ] };\
++        key <AB05>               {	[               b,               B, equal ] };\
++        key <AB06>               {	[               n,               N, question ] };\
++        key <AB07>               {	[               m,               M, exclam ] };\
++        key <AB08>               {	[           comma,      apostrophe, less, U00AB] };\
++        key <AB09>               {	[          period,        question, greater, U00BB] };\
++        key <AB10>               {	[           slash,        greater ] };\
++        key <I147>               {  [      exclamdown,   questiondown, exclamdown ] };\
++        key <RTSH>               {	[         Shift_R ] };\
++        key <KPMU>               {\
++                type= \"CTRL+ALT\",\
++                symbols[Group1]= [     KP_Multiply,     KP_Multiply,     KP_Multiply,     KP_Multiply,   XF86ClearGrab ]\
++        };\
++        key <LALT>               {	[           Alt_L,          Meta_L ] };\
++        key <SPCE>               {	[           space ] };\
++        key <CAPS>               {	[       Caps_Lock ] };\
++        key <FK01>               {\
++                type= \"CTRL+ALT\",\
++                symbols[Group1]= [              F1,              F1,              F1,              F1, XF86Switch_VT_1 ]\
++        };\
++        key <FK02>               {\
++                type= \"CTRL+ALT\",\
++                symbols[Group1]= [              F2,              F2,              F2,              F2, XF86Switch_VT_2 ]\
++        };\
++        key <FK03>               {\
++                type= \"CTRL+ALT\",\
++                symbols[Group1]= [              F3,              F3,              F3,              F3, XF86Switch_VT_3 ]\
++        };\
++        key <FK04>               {\
++                type= \"CTRL+ALT\",\
++                symbols[Group1]= [              F4,              F4,              F4,              F4, XF86Switch_VT_4 ]\
++        };\
++        key <FK05>               {\
++                type= \"CTRL+ALT\",\
++                symbols[Group1]= [              F5,              F5,              F5,              F5, XF86Switch_VT_5 ]\
++        };\
++        key <FK06>               {\
++                type= \"CTRL+ALT\",\
++                symbols[Group1]= [              F6,              F6,              F6,              F6, XF86Switch_VT_6 ]\
++        };\
++        key <FK07>               {\
++                type= \"CTRL+ALT\",\
++                symbols[Group1]= [              F7,              F7,              F7,              F7, XF86Switch_VT_7 ]\
++        };\
++        key <FK08>               {\
++                type= \"CTRL+ALT\",\
++                symbols[Group1]= [              F8,              F8,              F8,              F8, XF86Switch_VT_8 ]\
++        };\
++        key <FK09>               {\
++                type= \"CTRL+ALT\",\
++                symbols[Group1]= [              F9,              F9,              F9,              F9, XF86Switch_VT_9 ]\
++        };\
++        key <FK10>               {\
++                type= \"CTRL+ALT\",\
++                symbols[Group1]= [             F10,             F10,             F10,             F10, XF86Switch_VT_10 ]\
++        };\
++        key <NMLK>               {	[        Num_Lock ] };\
++        key <SCLK>               {	[     Scroll_Lock ] };\
++        key <KP7>                {	[         KP_Home,            KP_7 ] };\
++        key <KP8>                {	[           KP_Up,            KP_8 ] };\
++        key <KP9>                {	[        KP_Prior,            KP_9 ] };\
++        key <KPSU>               {\
++                type= \"CTRL+ALT\",\
++                symbols[Group1]= [     KP_Subtract,     KP_Subtract,     KP_Subtract,     KP_Subtract,  XF86Prev_VMode ]\
++        };\
++        key <KP4>                {	[         KP_Left,            KP_4 ] };\
++        key <KP5>                {	[        KP_Begin,            KP_5 ] };\
++        key <KP6>                {	[        KP_Right,            KP_6 ] };\
++        key <KPAD>               {\
++                type= \"CTRL+ALT\",\
++                symbols[Group1]= [          KP_Add,          KP_Add,          KP_Add,          KP_Add,  XF86Next_VMode ]\
++        };\
++        key <KP1>                {	[          KP_End,            KP_1 ] };\
++        key <KP2>                {	[         KP_Down,            KP_2 ] };\
++        key <KP3>                {	[         KP_Next,            KP_3 ] };\
++        key <KP0>                {	[       KP_Insert,            KP_0 ] };\
++        key <KPDL>               {	[       KP_Delete,      KP_Decimal ] };\
++        key <LVL3>               {	[ ISO_Level3_Shift ] };\
++        key <LSGT>               {	[            less,         greater,             bar,       brokenbar ] };\
++        key <FK11>               {\
++                type= \"CTRL+ALT\",\
++                symbols[Group1]= [             F11,             F11,             F11,             F11, XF86Switch_VT_11 ]\
++        };\
++        key <FK12>               {\
++                type= \"CTRL+ALT\",\
++                symbols[Group1]= [             F12,             F12,             F12,             F12, XF86Switch_VT_12 ]\
++        };\
++        key <KATA>               {	[        Katakana ] };\
++        key <HIRA>               {	[        Hiragana ] };\
++        key <HENK>               {	[     Henkan_Mode ] };\
++        key <HKTG>               {	[ Hiragana_Katakana ] };\
++        key <MUHE>               {	[        Muhenkan ] };\
++        key <KPEN>               {	[        KP_Enter ] };\
++        key <RCTL>               {	[       Control_R ] };\
++        key <KPDV>               {\
++                type= \"CTRL+ALT\",\
++                symbols[Group1]= [       KP_Divide,       KP_Divide,       KP_Divide,       KP_Divide,      XF86Ungrab ]\
++        };\
++        key <PRSC>               {\
++                type= \"PC_ALT_LEVEL2\",\
++                symbols[Group1]= [           Print,         Sys_Req ]\
++        };\
++        key <RALT>               {\
++                type= \"TWO_LEVEL\",\
++                symbols[Group1]= [           Alt_R,          Meta_R ]\
++        };\
++        key <LNFD>               {	[        Linefeed ] };\
++        key <HOME>               {	[            Home ] };\
++        key <UP>                 {	[              Up ] };\
++        key <PGUP>               {	[           Prior ] };\
++        key <LEFT>               {	[            Left ] };\
++        key <RGHT>               {	[           Right ] };\
++        key <END>                {	[             End ] };\
++        key <DOWN>               {	[            Down ] };\
++        key <PGDN>               {	[            Next ] };\
++        key <INS>                {	[          Insert ] };\
++        key <DELE>               {	[          Delete ] };\
++        key <MUTE>               {	[   XF86AudioMute ] };\
++        key <VOL->               {	[ XF86AudioLowerVolume ] };\
++        key <VOL+>               {	[ XF86AudioRaiseVolume ] };\
++        key <POWR>               {	[    XF86PowerOff ] };\
++        key <KPEQ>               {	[        KP_Equal ] };\
++        key <I126>               {	[       plusminus ] };\
++        key <PAUS>               {\
++                type= \"PC_CONTROL_LEVEL2\",\
++                symbols[Group1]= [           Pause,           Break ]\
++        };\
++        key <I128>               {	[     XF86LaunchA ] };\
++        key <I129>               {	[      KP_Decimal,      KP_Decimal ] };\
++        key <HNGL>               {	[          Hangul ] };\
++        key <HJCV>               {	[    Hangul_Hanja ] };\
++        key <LWIN>               {	[         Super_L ] };\
++        key <RWIN>               {	[         Super_R ] };\
++        key <COMP>               {	[       U%08X, U%08X ] };\
++        key <STOP>               {	[          Cancel ] };\
++        key <AGAI>               {	[            Redo ] };\
++        key <PROP>               {	[        SunProps ] };\
++        key <UNDO>               {	[            Undo ] };\
++        key <FRNT>               {	[        SunFront ] };\
++        key <COPY>               {	[        XF86Copy ] };\
++        key <OPEN>               {	[        XF86Open ] };\
++        key <PAST>               {	[       XF86Paste ] };\
++        key <FIND>               {	[            Find ] };\
++        key <CUT>                {	[         XF86Cut ] };\
++        key <HELP>               {	[            Help ] };\
++        key <I147>               {	[      XF86MenuKB ] };\
++        key <I148>               {	[  XF86Calculator ] };\
++        key <I150>               {	[       XF86Sleep ] };\
++        key <I151>               {	[      XF86WakeUp ] };\
++        key <I152>               {	[    XF86Explorer ] };\
++        key <I153>               {	[        XF86Send ] };\
++        key <I155>               {	[        XF86Xfer ] };\
++        key <I156>               {	[     XF86Launch1 ] };\
++        key <I157>               {	[     XF86Launch2 ] };\
++        key <I158>               {	[         XF86WWW ] };\
++        key <I159>               {	[         XF86DOS ] };\
++        key <I160>               {	[ XF86ScreenSaver ] };\
++        key <I161>               {	[ XF86RotateWindows ] };\
++        key <I162>               {	[    XF86TaskPane ] };\
++        key <I163>               {	[        XF86Mail ] };\
++        key <I164>               {	[   XF86Favorites ] };\
++        key <I165>               {	[  XF86MyComputer ] };\
++        key <I166>               {	[        XF86Back ] };\
++        key <I167>               {	[     XF86Forward ] };\
++        key <I169>               {	[       XF86Eject ] };\
++        key <I170>               {	[       XF86Eject,       XF86Eject ] };\
++        key <I171>               {	[   XF86AudioNext ] };\
++        key <I172>               {	[   XF86AudioPlay,  XF86AudioPause ] };\
++        key <I173>               {	[   XF86AudioPrev ] };\
++        key <I174>               {	[   XF86AudioStop,       XF86Eject ] };\
++        key <I175>               {	[ XF86AudioRecord ] };\
++        key <I176>               {	[ XF86AudioRewind ] };\
++        key <I177>               {	[       XF86Phone ] };\
++        key <I179>               {	[       XF86Tools ] };\
++        key <I180>               {	[    XF86HomePage ] };\
++        key <I181>               {	[      XF86Reload ] };\
++        key <I182>               {	[       XF86Close ] };\
++        key <I185>               {	[    XF86ScrollUp ] };\
++        key <I186>               {	[  XF86ScrollDown ] };\
++        key <I187>               {	[       parenleft ] };\
++        key <I188>               {	[      parenright ] };\
++        key <I189>               {	[         XF86New ] };\
++        key <I190>               {	[            Redo ] };\
++        key <FK13>               {	[ aring, Aring ] };\
++        key <FK14>               {	[ odiaeresis, Odiaeresis ] };\
++        key <FK15>               {	[ adiaeresis, Adiaeresis ] };\
++        key <FK16>               {	[     XF86Launch7 ] };\
++        key <FK17>               {	[     XF86Launch8 ] };\
++        key <FK18>               {	[     XF86Launch9 ] };\
++        key <FK20>               {	[ XF86AudioMicMute ] };\
++        key <FK21>               {	[ XF86TouchpadToggle ] };\
++        key <FK22>               {	[  XF86TouchpadOn ] };\
++        key <FK23>               {	[ XF86TouchpadOff ] };\
++        key <MDSW>               {	[     Mode_switch ] };\
++        key <ALT>                {	[        NoSymbol,           Alt_L ] };\
++        key <META>               {	[        NoSymbol,          Meta_L ] };\
++        key <SUPR>               {	[        NoSymbol,         Super_L ] };\
++        key <HYPR>               {	[        NoSymbol,         Hyper_L ] };\
++        key <I208>               {	[   XF86AudioPlay ] };\
++        key <I209>               {	[  XF86AudioPause ] };\
++        key <I210>               {	[     XF86Launch3 ] };\
++        key <I211>               {	[     XF86Launch4 ] };\
++        key <I212>               {	[     XF86LaunchB ] };\
++        key <I213>               {	[     XF86Suspend ] };\
++        key <I214>               {	[       XF86Close ] };\
++        key <I215>               {	[   XF86AudioPlay ] };\
++        key <I216>               {	[ XF86AudioForward ] };\
++        key <I218>               {	[           Print ] };\
++        key <I220>               {	[      XF86WebCam ] };\
++        key <I221>               {	[ XF86AudioPreset ] };\
++        key <I223>               {	[        XF86Mail ] };\
++        key <I224>               {	[   XF86Messenger ] };\
++        key <I225>               {	[      XF86Search ] };\
++        key <I226>               {	[          XF86Go ] };\
++        key <I227>               {	[     XF86Finance ] };\
++        key <I228>               {	[        XF86Game ] };\
++        key <I229>               {	[        XF86Shop ] };\
++        key <I231>               {	[          Cancel ] };\
++        key <I232>               {	[ XF86MonBrightnessDown ] };\
++        key <I233>               {	[ XF86MonBrightnessUp ] };\
++        key <I234>               {	[  XF86AudioMedia ] };\
++        key <I235>               {	[     XF86Display ] };\
++        key <I236>               {	[ XF86KbdLightOnOff ] };\
++        key <I237>               {	[ XF86KbdBrightnessDown ] };\
++        key <I238>               {	[ XF86KbdBrightnessUp ] };\
++        key <I239>               {	[        XF86Send ] };\
++        key <I240>               {	[       XF86Reply ] };\
++        key <I241>               {	[ XF86MailForward ] };\
++        key <I242>               {	[        XF86Save ] };\
++        key <I243>               {	[   XF86Documents ] };\
++        key <I244>               {	[     XF86Battery ] };\
++        key <I245>               {	[   XF86Bluetooth ] };\
++        key <I246>               {	[        XF86WLAN ] };\
++        key <I247>               {	[         XF86UWB ] };\
++        key <I254>               {	[        XF86WWAN ] };\
++        key <I255>               {	[      XF86RFKill ] };\
++        modifier_map Shift { <LFSH>, <RTSH> };\
++        modifier_map Lock { <CAPS> };\
++        modifier_map Control { <LCTL>, <RCTL> };\
++        modifier_map Mod1 { <LALT>, <RALT>, <META> };\
++        modifier_map Mod2 { <NMLK> };\
++        modifier_map Mod4 { <LWIN>, <RWIN>, <SUPR>, <HYPR> };\
++        modifier_map Mod5 { <LVL3>, <MDSW> };\
++};\
++\
++};\
++"
+ };
+diff --git a/layout.mobintl.h b/layout.mobintl.h
+index d42c19f..dbc584e 100644
+--- a/layout.mobintl.h
++++ b/layout.mobintl.h
+@@ -6,7 +6,7 @@
+ #define KBD_PIXEL_LANDSCAPE_HEIGHT 120
+ 
+ /* spacing around each key */
+-#define KBD_KEY_BORDER 2
++#define KBD_KEY_BORDER 4
+ 
+ /* layout declarations */
+ enum layout_id {
+@@ -26,6 +26,10 @@ enum layout_id {
+ 	Nav,
+ 	Landscape,
+ 	LandscapeSpecial,
++	FullSv,
++	Split,
++	SplitSv,
++	LandscapeSv,
+ 	ComposeA,
+ 	ComposeE,
+ 	ComposeY,
+@@ -68,7 +72,7 @@ enum layout_id {
+ 	NumLayouts,
+ };
+ 
+-static struct key keys_full[], keys_full_wide[], keys_special[], keys_specialpad[], keys_simple[],
++static struct key keys_split[], keys_splitsv[], keys_full[], keys_full_sv[], keys_landscape_sv[], keys_full_wide[], keys_special[], keys_specialpad[], keys_simple[],
+   keys_cyrillic[], keys_arabic[], keys_persian[], keys_georgian[], keys_greek[], keys_hebrew[],
+   keys_emoji[], keys_nav[], keys_landscape[], keys_landscape_special[], keys_compose_a[],
+   keys_compose_e[], keys_compose_y[], keys_compose_u[], keys_compose_i[],
+@@ -102,6 +106,10 @@ static struct layout layouts[NumLayouts] = {
+   [Nav] = {keys_nav, "latin", "nav", false},
+   [Landscape] = {keys_landscape, "latin", "landscape", true},
+   [LandscapeSpecial] = {keys_landscape_special, "latin", "landscapespecial", true},
++  [Split] = {keys_split, "latin", "split", true},
++  [SplitSv] = {keys_splitsv, "swedish", "splitsv", true},
++  [FullSv] = {keys_full_sv, "swedish", "sv", true},
++  [LandscapeSv] = {keys_landscape_sv, "swedish", "landscapesv", true},
+   [ComposeA] = {keys_compose_a, "latin"},
+   [ComposeE] = {keys_compose_e, "latin"},
+   [ComposeY] = {keys_compose_y, "latin"},
+@@ -173,18 +181,19 @@ static struct layout layouts[NumLayouts] = {
+  * - layout: layout to switch to when key is pressed
+  */
+ static struct key keys_full[] = {
+-  {"Esc", "Esc", 1.0, Code, KEY_ESC, .scheme = 1},
+-  {"Ctr", "Ctr", 1.0, Mod, Ctrl, .scheme = 1},
+-  {"↑", "↑", 1.0, Code, KEY_UP, .scheme = 1},
+-  {"↓", "↓", 1.0, Code, KEY_DOWN, .scheme = 1},
+-  {"←", "←", 1.0, Code, KEY_LEFT, .scheme = 1},
+-  {"→", "→", 1.0, Code, KEY_RIGHT, .scheme = 1},
+-  {"'", "\"", 1.0, Code, KEY_APOSTROPHE, &layouts[ComposeBracket] },
+-  {"-", "_", 1.0, Code, KEY_MINUS, &layouts[ComposeMath] },
+-  {"/", ">", 1.0, Code, KEY_SLASH,  &layouts[ComposePunctuation] },
+-  {"Tab", "Ins", 1.0, Code, KEY_TAB, .shift_code = KEY_INSERT, .scheme = 1},
++  {"Esc", "Esc", 1.0000, Code, KEY_ESC, .scheme = 1},
++  {"Ctr", "Ctr", 1.0000, Mod, Ctrl, .scheme = 1},
++  {"Alt", "Alt", 1.0000, Mod, Alt, .scheme = 1},
++  {"Sup", "Sup", 1.0000, Mod, Super, .scheme = 1},
++  {"Tab", "Ins", 1.0000, Code, KEY_TAB, .shift_code = KEY_INSERT, .scheme = 1},
++  {"←", "←", 1.0000, Code, KEY_LEFT, .scheme = 1},
++  {"↓", "↓", 1.0000, Code, KEY_DOWN, .scheme = 1},
++  {"↑", "↑", 1.0000, Code, KEY_UP, .scheme = 1},
++  {"→", "→", 1.0000, Code, KEY_RIGHT, .scheme = 1},
++  {"Clip", "Clip", 1.0000, Code, KEY_F22, .scheme = 1},
+   {"", "", 0.0, EndRow},
+ 
++
+   {"1", "!", 1.0, Code, KEY_1},
+   {"2", "@", 1.0, Code, KEY_2},
+   {"3", "#", 1.0, Code, KEY_3},
+@@ -197,47 +206,49 @@ static struct key keys_full[] = {
+   {"0", ")", 1.0, Code, KEY_0, &layouts[ComposeBracket]},
+   {"", "", 0.0, EndRow},
+ 
+-  {"q", "Q", 1.0, Code, KEY_Q, &layouts[Emoji]},
+-  {"w", "W", 1.0, Code, KEY_W, &layouts[ComposeW]},
+-  {"e", "E", 1.0, Code, KEY_E, &layouts[ComposeE]},
+-  {"r", "R", 1.0, Code, KEY_R, &layouts[ComposeR]},
+-  {"t", "T", 1.0, Code, KEY_T, &layouts[ComposeT]},
+-  {"y", "Y", 1.0, Code, KEY_Y, &layouts[ComposeY]},
+-  {"u", "U", 1.0, Code, KEY_U, &layouts[ComposeU]},
+-  {"i", "I", 1.0, Code, KEY_I, &layouts[ComposeI]},
+-  {"o", "O", 1.0, Code, KEY_O, &layouts[ComposeO]},
+-  {"p", "P", 1.0, Code, KEY_P, &layouts[ComposeP]},
++  {"q", "Q", 1.0000, Code, KEY_Q, &layouts[Emoji]},
++  {"w", "W", 1.0000, Code, KEY_W, &layouts[ComposeW]},
++  {"e", "E", 1.0000, Code, KEY_E, &layouts[ComposeE]},
++  {"r", "R", 1.0000, Code, KEY_R, &layouts[ComposeR]},
++  {"t", "T", 1.0000, Code, KEY_T, &layouts[ComposeT]},
++  {"y", "Y", 1.0000, Code, KEY_Y, &layouts[ComposeY]},
++  {"u", "U", 1.0000, Code, KEY_U, &layouts[ComposeU]},
++  {"i", "I", 1.0000, Code, KEY_I, &layouts[ComposeI]},
++  {"o", "O", 1.0000, Code, KEY_O, &layouts[ComposeO]},
++  {"p", "P", 1.0000, Code, KEY_P, &layouts[ComposeP]},
+   {"", "", 0.0, EndRow},
+ 
+   {"", "", 0.5, Pad},
+-  {"a", "A", 1.0, Code, KEY_A, &layouts[ComposeA]},
+-  {"s", "S", 1.0, Code, KEY_S, &layouts[ComposeS]},
+-  {"d", "D", 1.0, Code, KEY_D, &layouts[ComposeD]},
+-  {"f", "F", 1.0, Code, KEY_F, &layouts[ComposeF]},
+-  {"g", "G", 1.0, Code, KEY_G, &layouts[ComposeG]},
+-  {"h", "H", 1.0, Code, KEY_H, &layouts[ComposeH]},
+-  {"j", "J", 1.0, Code, KEY_J, &layouts[ComposeJ]},
+-  {"k", "K", 1.0, Code, KEY_K, &layouts[ComposeK]},
+-  {"l", "L", 1.0, Code, KEY_L, &layouts[ComposeL]},
++  {"a", "A", 1.0000, Code, KEY_A, &layouts[ComposeA]},
++  {"s", "S", 1.0000, Code, KEY_S, &layouts[ComposeS]},
++  {"d", "D", 1.0000, Code, KEY_D, &layouts[ComposeD]},
++  {"f", "F", 1.0000, Code, KEY_F, &layouts[ComposeF]},
++  {"g", "G", 1.0000, Code, KEY_G, &layouts[ComposeG]},
++  {"h", "H", 1.0000, Code, KEY_H, &layouts[ComposeH]},
++  {"j", "J", 1.0000, Code, KEY_J, &layouts[ComposeJ]},
++  {"k", "K", 1.0000, Code, KEY_K, &layouts[ComposeK]},
++  {"l", "L", 1.0000, Code, KEY_L, &layouts[ComposeL]},
+   {"", "", 0.5, Pad},
+   {"", "", 0.0, EndRow},
+ 
+-  {"⇧", "⇫", 1.5, Mod, Shift, .scheme = 1},
+-  {"z", "Z", 1.0, Code, KEY_Z, &layouts[ComposeZ]},
+-  {"x", "X", 1.0, Code, KEY_X, &layouts[ComposeX]},
+-  {"c", "C", 1.0, Code, KEY_C, &layouts[ComposeC]},
+-  {"v", "V", 1.0, Code, KEY_V, &layouts[ComposeV]},
+-  {"b", "B", 1.0, Code, KEY_B, &layouts[ComposeB]},
+-  {"n", "N", 1.0, Code, KEY_N, &layouts[ComposeN]},
+-  {"m", "M", 1.0, Code, KEY_M, &layouts[ComposeM]},
+-  {"⌫", "⌫", 1.5, Code, KEY_BACKSPACE, .scheme = 1},
++  {"⇧", "⇫", 1.5000, Mod, Shift, .scheme = 1},
++  {"z", "Z", 1.0000, Code, KEY_Z, &layouts[ComposeZ]},
++  {"x", "X", 1.0000, Code, KEY_X, &layouts[ComposeX]},
++  {"c", "C", 1.0000, Code, KEY_C, &layouts[ComposeC]},
++  {"v", "V", 1.0000, Code, KEY_V, &layouts[ComposeV]},
++  {"b", "B", 1.0000, Code, KEY_B, &layouts[ComposeB]},
++  {"n", "N", 1.0000, Code, KEY_N, &layouts[ComposeN]},
++  {"m", "M", 1.0000, Code, KEY_M, &layouts[ComposeM]},
++  {"⌫", "⌫", 1.5000, Code, KEY_BACKSPACE, .scheme = 1},
+   {"", "", 0.0, EndRow},
+ 
+-  {"⌨͕", "⌨͔", 1.5, NextLayer, .scheme = 1},
+-  {"Cmp", "Cmp", 1.0, Compose, .scheme = 1},
+-  {",", "'", 1.0, Code, KEY_COMMA, &layouts[ComposeMath]},
+-  {"", "Tab", 4.0, Code, KEY_SPACE},
+-  {".", "?", 1.0, Code, KEY_DOT, &layouts[ComposePunctuation]},
++  {"!#1", "!#1", 1.1, Layout, 0, &layouts[Special], .scheme = 1},
++  {"SV", "SV", 0.9, Layout, 0, &layouts[FullSv], .scheme = 1},
++  {"⌄", "⌄", 0.85, HideKbd, 0, .scheme = 1},
++  {"Mic", "Mic", 0.95, Dictate, 0, .scheme = 1},
++  {",", "'", 0.85, Code, KEY_COMMA, &layouts[ComposeMath]},
++  {".", "?", 0.85, Code, KEY_DOT, &layouts[ComposePunctuation]},
++  {"", "Tab", 3.0, Code, KEY_SPACE},
+   {"Enter", "Enter", 1.5, Code, KEY_ENTER, .scheme = 1},
+ 
+   /* end of layout */
+@@ -352,7 +363,7 @@ static struct key keys_special[] = {
+   {"[", "{", 1.0, Code, KEY_LEFTBRACE},
+   {"]", "}", 1.0, Code, KEY_RIGHTBRACE},
+   {"\\", "|", 1.0, Code, KEY_BACKSLASH},
+-  {"Del", "Del", 1.0, Code, KEY_DELETE, .scheme = 1},
++  {"Clip", "Clip", 1.0, Code, KEY_F22, .scheme = 1},
+   {"", "", 0.0, EndRow},
+ 
+   {"⇧", "⇫", 2.0, Mod, Shift, .scheme = 1},
+@@ -369,7 +380,8 @@ static struct key keys_special[] = {
+   {"Abc", "Abc", 1.0, BackLayer, .scheme = 1},
+   {"⌨͕", "⌨͔", 1.0, NextLayer, .scheme = 1},
+   {",", "'", 1.0, Code, KEY_COMMA, &layouts[ComposeMath]},
+-  {"", "Tab", 4.0, Code, KEY_SPACE},
++  {"", "Tab", 2.6, Code, KEY_SPACE},
++  {"Mode", "Mode", 1.4, KbdMode, 0, .scheme = 1},
+   {".", "?", 1.0, Code, KEY_DOT, &layouts[ComposePunctuation]},
+   {"Enter", "Enter", 2.0, Code, KEY_ENTER, .scheme = 1},
+ 
+@@ -1076,6 +1088,341 @@ static struct key keys_nav[] = {
+   {"", "", 0.0, Last},
+ };
+ 
++static struct key keys_full_sv[] = {
++  {"Esc", "Esc", 1.0000, Code, KEY_ESC, .scheme = 1},
++  {"Ctr", "Ctr", 1.0000, Mod, Ctrl, .scheme = 1},
++  {"Alt", "Alt", 1.0000, Mod, Alt, .scheme = 1},
++  {"Sup", "Sup", 1.0000, Mod, Super, .scheme = 1},
++  {"Tab", "Ins", 1.0000, Code, KEY_TAB, .shift_code = KEY_INSERT, .scheme = 1},
++  {"←", "←", 1.0000, Code, KEY_LEFT, .scheme = 1},
++  {"↓", "↓", 1.0000, Code, KEY_DOWN, .scheme = 1},
++  {"↑", "↑", 1.0000, Code, KEY_UP, .scheme = 1},
++  {"→", "→", 1.0000, Code, KEY_RIGHT, .scheme = 1},
++  {"Clip", "Clip", 1.0000, Code, KEY_F22, .scheme = 1},
++  {"", "", 0.0, EndRow},
++
++
++  {"1", "!", 1.0, Code, KEY_1},
++  {"2", "@", 1.0, Code, KEY_2},
++  {"3", "#", 1.0, Code, KEY_3},
++  {"4", "$", 1.0, Code, KEY_4},
++  {"5", "%", 1.0, Code, KEY_5},
++  {"6", "^", 1.0, Code, KEY_6},
++  {"7", "&", 1.0, Code, KEY_7},
++  {"8", "*", 1.0, Code, KEY_8},
++  {"9", "(", 1.0, Code, KEY_9, &layouts[ComposeBracket]},
++  {"0", ")", 1.0, Code, KEY_0, &layouts[ComposeBracket]},
++  {"", "", 0.0, EndRow},
++
++  {"q", "Q", 0.9091, Code, KEY_Q, &layouts[Emoji]},
++  {"w", "W", 0.9091, Code, KEY_W, &layouts[ComposeW]},
++  {"e", "E", 0.9091, Code, KEY_E, &layouts[ComposeE]},
++  {"r", "R", 0.9091, Code, KEY_R, &layouts[ComposeR]},
++  {"t", "T", 0.9091, Code, KEY_T, &layouts[ComposeT]},
++  {"y", "Y", 0.9091, Code, KEY_Y, &layouts[ComposeY]},
++  {"u", "U", 0.9091, Code, KEY_U, &layouts[ComposeU]},
++  {"i", "I", 0.9091, Code, KEY_I, &layouts[ComposeI]},
++  {"o", "O", 0.9091, Code, KEY_O, &layouts[ComposeO]},
++  {"p", "P", 0.9091, Code, KEY_P, &layouts[ComposeP]},
++  {"å", "Å", 0.9091, Code, KEY_F13},
++  {"", "", 0.0, EndRow},
++
++  {"a", "A", 0.9091, Code, KEY_A, &layouts[ComposeA]},
++  {"s", "S", 0.9091, Code, KEY_S, &layouts[ComposeS]},
++  {"d", "D", 0.9091, Code, KEY_D, &layouts[ComposeD]},
++  {"f", "F", 0.9091, Code, KEY_F, &layouts[ComposeF]},
++  {"g", "G", 0.9091, Code, KEY_G, &layouts[ComposeG]},
++  {"h", "H", 0.9091, Code, KEY_H, &layouts[ComposeH]},
++  {"j", "J", 0.9091, Code, KEY_J, &layouts[ComposeJ]},
++  {"k", "K", 0.9091, Code, KEY_K, &layouts[ComposeK]},
++  {"l", "L", 0.9091, Code, KEY_L, &layouts[ComposeL]},
++  {"ö", "Ö", 0.9091, Code, KEY_F14},
++  {"ä", "Ä", 0.9091, Code, KEY_F15},
++  {"", "", 0.0, EndRow},
++
++  {"⇧", "⇫", 1.5000, Mod, Shift, .scheme = 1},
++  {"z", "Z", 1.0000, Code, KEY_Z, &layouts[ComposeZ]},
++  {"x", "X", 1.0000, Code, KEY_X, &layouts[ComposeX]},
++  {"c", "C", 1.0000, Code, KEY_C, &layouts[ComposeC]},
++  {"v", "V", 1.0000, Code, KEY_V, &layouts[ComposeV]},
++  {"b", "B", 1.0000, Code, KEY_B, &layouts[ComposeB]},
++  {"n", "N", 1.0000, Code, KEY_N, &layouts[ComposeN]},
++  {"m", "M", 1.0000, Code, KEY_M, &layouts[ComposeM]},
++  {"⌫", "⌫", 1.5000, Code, KEY_BACKSPACE, .scheme = 1},
++  {"", "", 0.0, EndRow},
++
++  {"!#1", "!#1", 1.1, Layout, 0, &layouts[Special], .scheme = 1},
++  {"EN", "EN", 0.9, Layout, 0, &layouts[Full], .scheme = 1},
++  {"⌄", "⌄", 0.85, HideKbd, 0, .scheme = 1},
++  {"Mic", "Mic", 0.95, Dictate, 0, .scheme = 1},
++  {",", "'", 0.85, Code, KEY_COMMA, &layouts[ComposeMath]},
++  {".", "?", 0.85, Code, KEY_DOT, &layouts[ComposePunctuation]},
++  {"", "Tab", 3.0, Code, KEY_SPACE},
++  {"Enter", "Enter", 1.5, Code, KEY_ENTER, .scheme = 1},
++
++  /* end of layout */
++  {"", "", 0.0, Last},
++};
++
++static struct key keys_landscape_sv[] = {
++  {"Esc", "Esc", 1.0000, Code, KEY_ESC, .scheme = 1},
++  {"q", "Q", 1.0000, Code, KEY_Q, &layouts[Emoji]},
++  {"w", "W", 1.0000, Code, KEY_W, &layouts[ComposeW]},
++  {"e", "E", 1.0000, Code, KEY_E, &layouts[ComposeE]},
++  {"r", "R", 1.0000, Code, KEY_R, &layouts[ComposeR]},
++  {"t", "T", 1.0000, Code, KEY_T, &layouts[ComposeT]},
++  {"y", "Y", 1.0000, Code, KEY_Y, &layouts[ComposeY]},
++  {"u", "U", 1.0000, Code, KEY_U, &layouts[ComposeU]},
++  {"i", "I", 1.0000, Code, KEY_I, &layouts[ComposeI]},
++  {"o", "O", 1.0000, Code, KEY_O, &layouts[ComposeO]},
++  {"p", "P", 1.0000, Code, KEY_P, &layouts[ComposeP]},
++  {"å", "Å", 1.0, Code, KEY_F13},
++  {"Tab", "Ins", 1.0, Code, KEY_TAB, .shift_code = KEY_INSERT, .scheme = 1},
++  {"", "", 0.0, EndRow},
++
++  {"↑", "↑", 0.7500, Code, KEY_UP, .scheme = 1},
++  {"↓", "↓", 0.7500, Code, KEY_DOWN, .scheme = 1},
++  {"a", "A", 1.0000, Code, KEY_A, &layouts[ComposeA]},
++  {"s", "S", 1.0000, Code, KEY_S, &layouts[ComposeS]},
++  {"d", "D", 1.0000, Code, KEY_D, &layouts[ComposeD]},
++  {"f", "F", 1.0000, Code, KEY_F, &layouts[ComposeF]},
++  {"g", "G", 1.0000, Code, KEY_G, &layouts[ComposeG]},
++  {"h", "H", 1.0000, Code, KEY_H, &layouts[ComposeH]},
++  {"j", "J", 1.0000, Code, KEY_J, &layouts[ComposeJ]},
++  {"k", "K", 1.0000, Code, KEY_K, &layouts[ComposeK]},
++  {"l", "L", 1.0000, Code, KEY_L, &layouts[ComposeL]},
++  {"ö", "Ö", 1.0, Code, KEY_F14},
++  {"ä", "Ä", 1.0, Code, KEY_F15},
++  {"", "", 0.5, Pad, .scheme = 1},
++  {"", "", 0.0, EndRow},
++
++  {"←", "←", 0.7500, Code, KEY_LEFT, .scheme = 1},
++  {"→", "→", 0.7500, Code, KEY_RIGHT, .scheme = 1},
++  {"⇧", "⇫", 1.5000, Mod, Shift, .scheme = 1},
++  {"z", "Z", 1.0000, Code, KEY_Z, &layouts[ComposeZ]},
++  {"x", "X", 1.0000, Code, KEY_X, &layouts[ComposeX]},
++  {"c", "C", 1.0000, Code, KEY_C, &layouts[ComposeC]},
++  {"v", "V", 1.0000, Code, KEY_V, &layouts[ComposeV]},
++  {"b", "B", 1.0000, Code, KEY_B, &layouts[ComposeB]},
++  {"n", "N", 1.0000, Code, KEY_N, &layouts[ComposeN]},
++  {"m", "M", 1.0000, Code, KEY_M, &layouts[ComposeM]},
++  {"", "", 0.5, Pad, .scheme = 1},
++  {"-", "_", 1.0, Code, KEY_MINUS, &layouts[ComposeBracket]},
++  {"⌫", "⌫", 1.5000, Code, KEY_BACKSPACE, .scheme = 1},
++  {"", "", 0.0, EndRow},
++
++  {"⌨͕", "⌨͔", 1.0, NextLayer, .scheme = 1},
++  {"EN", "EN", 1.0, Layout, 0, &layouts[Landscape], .scheme = 1},
++  {"Ctr", "Ctr", 1.0000, Mod, Ctrl, .scheme = 1},
++  {"Alt", "Alt", 1.0000, Mod, Alt, .scheme = 1},
++  {"Sup", "Sup", 1.0000, Mod, Super, .scheme = 1},
++  {",", "'", 1.0, Code, KEY_COMMA, &layouts[ComposeMath]},
++  {"", "Tab", 3.0, Code, KEY_SPACE},
++  {".", "?", 1.0, Code, KEY_DOT, &layouts[ComposePunctuation]},
++  {"Enter", "Enter", 2.0000, Code, KEY_ENTER, .scheme = 1},
++
++  /* end of layout */
++  {"", "", 0.0, Last},
++};
++
++static struct key keys_split[] = {
++  {"Esc", "Esc", 1.0000, Code, KEY_ESC, .scheme = 1},
++  {"Ctr", "Ctr", 1.0000, Mod, Ctrl, .scheme = 1},
++  {"Alt", "Alt", 1.0000, Mod, Alt, .scheme = 1},
++  {"Sup", "Sup", 1.0000, Mod, Super, .scheme = 1},
++  {"Tab", "Ins", 1.0000, Code, KEY_TAB, .shift_code = KEY_INSERT, .scheme = 1},
++  {"", "", 0.6000, Pad, .scheme = 1},
++  {"Mode", "Mode", 1.8000, KbdMode, 0, .scheme = 1},
++  {"", "", 0.6000, Pad, .scheme = 1},
++  {"←", "←", 1.0000, Code, KEY_LEFT, .scheme = 1},
++  {"↓", "↓", 1.0000, Code, KEY_DOWN, .scheme = 1},
++  {"↑", "↑", 1.0000, Code, KEY_UP, .scheme = 1},
++  {"→", "→", 1.0000, Code, KEY_RIGHT, .scheme = 1},
++  {"Clip", "Clip", 1.0000, Code, KEY_F22, .scheme = 1},
++  {"", "", 0.0, EndRow},
++
++  {"`", "~", 1.0000, Code, KEY_GRAVE},
++  {"'", "\"", 1.0000, Code, KEY_APOSTROPHE},
++  {";", ":", 1.0000, Code, KEY_SEMICOLON},
++  {"/", "?", 1.0000, Code, KEY_SLASH},
++  {"\\", "|", 1.0000, Code, KEY_BACKSLASH},
++  {"", "", 3.0000, Pad, .scheme = 1},
++  {"[", "{", 1.0000, Code, KEY_LEFTBRACE},
++  {"]", "}", 1.0000, Code, KEY_RIGHTBRACE},
++  {"⇤", "⇤", 1.0000, Code, KEY_HOME, .scheme = 1},
++  {"⇥", "⇥", 1.0000, Code, KEY_END, .scheme = 1},
++  {"⇈", "⇈", 1.0000, Code, KEY_PAGEUP, .scheme = 1},
++  {"", "", 0.0, EndRow},
++
++  {"1", "!", 0.8333, Code, KEY_1},
++  {"2", "@", 0.8333, Code, KEY_2},
++  {"3", "#", 0.8333, Code, KEY_3},
++  {"4", "$", 0.8333, Code, KEY_4},
++  {"5", "%", 0.8333, Code, KEY_5},
++  {"6", "^", 0.8333, Code, KEY_6},
++  {"", "", 3.0000, Pad, .scheme = 1},
++  {"7", "&", 0.8333, Code, KEY_7},
++  {"8", "*", 0.8333, Code, KEY_8},
++  {"9", "(", 0.8333, Code, KEY_9},
++  {"0", ")", 0.8333, Code, KEY_0},
++  {"-", "_", 0.8333, Code, KEY_MINUS},
++  {"=", "+", 0.8333, Code, KEY_EQUAL},
++  {"", "", 0.0, EndRow},
++
++  {"q", "Q", 1.0000, Code, KEY_Q, &layouts[Emoji]},
++  {"w", "W", 1.0000, Code, KEY_W, &layouts[ComposeW]},
++  {"e", "E", 1.0000, Code, KEY_E, &layouts[ComposeE]},
++  {"r", "R", 1.0000, Code, KEY_R, &layouts[ComposeR]},
++  {"t", "T", 1.0000, Code, KEY_T, &layouts[ComposeT]},
++  {"", "", 3.0000, Pad, .scheme = 1},
++  {"y", "Y", 1.0000, Code, KEY_Y, &layouts[ComposeY]},
++  {"u", "U", 1.0000, Code, KEY_U, &layouts[ComposeU]},
++  {"i", "I", 1.0000, Code, KEY_I, &layouts[ComposeI]},
++  {"o", "O", 1.0000, Code, KEY_O, &layouts[ComposeO]},
++  {"p", "P", 1.0000, Code, KEY_P, &layouts[ComposeP]},
++  {"", "", 0.0, EndRow},
++
++  {"", "", 0.5000, Pad, .scheme = 1},
++  {"a", "A", 1.0000, Code, KEY_A, &layouts[ComposeA]},
++  {"s", "S", 1.0000, Code, KEY_S, &layouts[ComposeS]},
++  {"d", "D", 1.0000, Code, KEY_D, &layouts[ComposeD]},
++  {"f", "F", 1.0000, Code, KEY_F, &layouts[ComposeF]},
++  {"", "", 3.0000, Pad, .scheme = 1},
++  {"g", "G", 1.0000, Code, KEY_G, &layouts[ComposeG]},
++  {"h", "H", 1.0000, Code, KEY_H, &layouts[ComposeH]},
++  {"j", "J", 1.0000, Code, KEY_J, &layouts[ComposeJ]},
++  {"k", "K", 1.0000, Code, KEY_K, &layouts[ComposeK]},
++  {"l", "L", 1.0000, Code, KEY_L, &layouts[ComposeL]},
++  {"", "", 0.5000, Pad, .scheme = 1},
++  {"", "", 0.0, EndRow},
++
++  {"⇧", "⇫", 1.5000, Mod, Shift, .scheme = 1},
++  {"z", "Z", 1.0000, Code, KEY_Z, &layouts[ComposeZ]},
++  {"x", "X", 1.0000, Code, KEY_X, &layouts[ComposeX]},
++  {"c", "C", 1.0000, Code, KEY_C, &layouts[ComposeC]},
++  {"", "", 3.0000, Pad, .scheme = 1},
++  {"v", "V", 1.0000, Code, KEY_V, &layouts[ComposeV]},
++  {"b", "B", 1.0000, Code, KEY_B, &layouts[ComposeB]},
++  {"n", "N", 1.0000, Code, KEY_N, &layouts[ComposeN]},
++  {"m", "M", 1.0000, Code, KEY_M, &layouts[ComposeM]},
++  {"⌫", "⌫", 1.5000, Code, KEY_BACKSPACE, .scheme = 1},
++  {"", "", 0.0, EndRow},
++
++  {"!#1", "!#1", 1.1, Layout, 0, &layouts[Special], .scheme = 1},
++  {"SV", "SV", 0.9, Layout, 0, &layouts[SplitSv], .scheme = 1},
++  {"⌄", "⌄", 0.85, HideKbd, 0, .scheme = 1},
++  {"Mic", "Mic", 0.9, Dictate, 0, .scheme = 1},
++  {",", "'", 0.8, Code, KEY_COMMA, &layouts[ComposeMath]},
++  {".", "?", 0.8, Code, KEY_DOT, &layouts[ComposePunctuation]},
++  {"", "Tab", 0.95, Code, KEY_SPACE},
++  {"", "", 3.0000, Pad, .scheme = 1},
++  {"", "Tab", 3.0, Code, KEY_SPACE},
++  {"Enter", "Enter", 1.7, Code, KEY_ENTER, .scheme = 1},
++
++  /* end of layout */
++  {"", "", 0.0, Last},
++};
++
++static struct key keys_splitsv[] = {
++  {"Esc", "Esc", 1.0000, Code, KEY_ESC, .scheme = 1},
++  {"Ctr", "Ctr", 1.0000, Mod, Ctrl, .scheme = 1},
++  {"Alt", "Alt", 1.0000, Mod, Alt, .scheme = 1},
++  {"Sup", "Sup", 1.0000, Mod, Super, .scheme = 1},
++  {"Tab", "Ins", 1.0000, Code, KEY_TAB, .shift_code = KEY_INSERT, .scheme = 1},
++  {"", "", 0.6000, Pad, .scheme = 1},
++  {"Mode", "Mode", 1.8000, KbdMode, 0, .scheme = 1},
++  {"", "", 0.6000, Pad, .scheme = 1},
++  {"←", "←", 1.0000, Code, KEY_LEFT, .scheme = 1},
++  {"↓", "↓", 1.0000, Code, KEY_DOWN, .scheme = 1},
++  {"↑", "↑", 1.0000, Code, KEY_UP, .scheme = 1},
++  {"→", "→", 1.0000, Code, KEY_RIGHT, .scheme = 1},
++  {"Clip", "Clip", 1.0000, Code, KEY_F22, .scheme = 1},
++  {"", "", 0.0, EndRow},
++
++  {"`", "~", 1.0000, Code, KEY_GRAVE},
++  {"'", "\"", 1.0000, Code, KEY_APOSTROPHE},
++  {";", ":", 1.0000, Code, KEY_SEMICOLON},
++  {"/", "?", 1.0000, Code, KEY_SLASH},
++  {"\\", "|", 1.0000, Code, KEY_BACKSLASH},
++  {"", "", 3.0000, Pad, .scheme = 1},
++  {"[", "{", 1.0000, Code, KEY_LEFTBRACE},
++  {"]", "}", 1.0000, Code, KEY_RIGHTBRACE},
++  {"⇤", "⇤", 1.0000, Code, KEY_HOME, .scheme = 1},
++  {"⇥", "⇥", 1.0000, Code, KEY_END, .scheme = 1},
++  {"⇈", "⇈", 1.0000, Code, KEY_PAGEUP, .scheme = 1},
++  {"", "", 0.0, EndRow},
++
++  {"1", "!", 0.8333, Code, KEY_1},
++  {"2", "@", 0.8333, Code, KEY_2},
++  {"3", "#", 0.8333, Code, KEY_3},
++  {"4", "$", 0.8333, Code, KEY_4},
++  {"5", "%", 0.8333, Code, KEY_5},
++  {"6", "^", 0.8333, Code, KEY_6},
++  {"", "", 3.0000, Pad, .scheme = 1},
++  {"7", "&", 0.8333, Code, KEY_7},
++  {"8", "*", 0.8333, Code, KEY_8},
++  {"9", "(", 0.8333, Code, KEY_9},
++  {"0", ")", 0.8333, Code, KEY_0},
++  {"-", "_", 0.8333, Code, KEY_MINUS},
++  {"=", "+", 0.8333, Code, KEY_EQUAL},
++  {"", "", 0.0, EndRow},
++
++  {"q", "Q", 1.0000, Code, KEY_Q, &layouts[Emoji]},
++  {"w", "W", 1.0000, Code, KEY_W, &layouts[ComposeW]},
++  {"e", "E", 1.0000, Code, KEY_E, &layouts[ComposeE]},
++  {"r", "R", 1.0000, Code, KEY_R, &layouts[ComposeR]},
++  {"t", "T", 1.0000, Code, KEY_T, &layouts[ComposeT]},
++  {"", "", 3.0000, Pad, .scheme = 1},
++  {"y", "Y", 0.8333, Code, KEY_Y, &layouts[ComposeY]},
++  {"u", "U", 0.8333, Code, KEY_U, &layouts[ComposeU]},
++  {"i", "I", 0.8333, Code, KEY_I, &layouts[ComposeI]},
++  {"o", "O", 0.8333, Code, KEY_O, &layouts[ComposeO]},
++  {"p", "P", 0.8333, Code, KEY_P, &layouts[ComposeP]},
++  {"å", "Å", 0.8333, Code, KEY_F13},
++  {"", "", 0.0, EndRow},
++
++  {"", "", 0.5000, Pad, .scheme = 1},
++  {"a", "A", 1.0000, Code, KEY_A, &layouts[ComposeA]},
++  {"s", "S", 1.0000, Code, KEY_S, &layouts[ComposeS]},
++  {"d", "D", 1.0000, Code, KEY_D, &layouts[ComposeD]},
++  {"f", "F", 1.0000, Code, KEY_F, &layouts[ComposeF]},
++  {"", "", 3.0000, Pad, .scheme = 1},
++  {"g", "G", 0.7857, Code, KEY_G, &layouts[ComposeG]},
++  {"h", "H", 0.7857, Code, KEY_H, &layouts[ComposeH]},
++  {"j", "J", 0.7857, Code, KEY_J, &layouts[ComposeJ]},
++  {"k", "K", 0.7857, Code, KEY_K, &layouts[ComposeK]},
++  {"l", "L", 0.7857, Code, KEY_L, &layouts[ComposeL]},
++  {"ö", "Ö", 0.7857, Code, KEY_F14},
++  {"ä", "Ä", 0.7857, Code, KEY_F15},
++  {"", "", 0.0, EndRow},
++
++  {"⇧", "⇫", 1.5000, Mod, Shift, .scheme = 1},
++  {"z", "Z", 1.0000, Code, KEY_Z, &layouts[ComposeZ]},
++  {"x", "X", 1.0000, Code, KEY_X, &layouts[ComposeX]},
++  {"c", "C", 1.0000, Code, KEY_C, &layouts[ComposeC]},
++  {"", "", 3.0000, Pad, .scheme = 1},
++  {"v", "V", 1.0000, Code, KEY_V, &layouts[ComposeV]},
++  {"b", "B", 1.0000, Code, KEY_B, &layouts[ComposeB]},
++  {"n", "N", 1.0000, Code, KEY_N, &layouts[ComposeN]},
++  {"m", "M", 1.0000, Code, KEY_M, &layouts[ComposeM]},
++  {"⌫", "⌫", 1.5000, Code, KEY_BACKSPACE, .scheme = 1},
++  {"", "", 0.0, EndRow},
++
++  {"!#1", "!#1", 1.1, Layout, 0, &layouts[Special], .scheme = 1},
++  {"EN", "EN", 0.9, Layout, 0, &layouts[Split], .scheme = 1},
++  {"⌄", "⌄", 0.85, HideKbd, 0, .scheme = 1},
++  {"Mic", "Mic", 0.9, Dictate, 0, .scheme = 1},
++  {",", "'", 0.8, Code, KEY_COMMA, &layouts[ComposeMath]},
++  {".", "?", 0.8, Code, KEY_DOT, &layouts[ComposePunctuation]},
++  {"", "Tab", 0.95, Code, KEY_SPACE},
++  {"", "", 3.0000, Pad, .scheme = 1},
++  {"", "Tab", 3.0, Code, KEY_SPACE},
++  {"Enter", "Enter", 1.7, Code, KEY_ENTER, .scheme = 1},
++
++  /* end of layout */
++  {"", "", 0.0, Last},
++};
++
+ static struct key keys_index[] = {
+   {"Full", "Full", 1.0, Layout, 0, &layouts[Full], .scheme = 1},
+   {"Wide", "Wide", 0.75, Layout, 0, &layouts[Full]},
+@@ -1102,60 +1449,62 @@ static struct key keys_index[] = {
+ };
+ 
+ static struct key keys_landscape[] = {
+-  {"Esc", "Esc", 1.0, Code, KEY_ESC, .scheme = 1},
++  {"Esc", "Esc", 1.0000, Code, KEY_ESC, .scheme = 1},
+   {"", "", 0.5, Pad, .scheme = 1},
+-  {"q", "Q", 1.0, Code, KEY_Q, &layouts[Emoji]},
+-  {"w", "W", 1.0, Code, KEY_W, &layouts[ComposeW]},
+-  {"e", "E", 1.0, Code, KEY_E, &layouts[ComposeE]},
+-  {"r", "R", 1.0, Code, KEY_R, &layouts[ComposeR]},
+-  {"t", "T", 1.0, Code, KEY_T, &layouts[ComposeT]},
+-  {"y", "Y", 1.0, Code, KEY_Y, &layouts[ComposeY]},
+-  {"u", "U", 1.0, Code, KEY_U, &layouts[ComposeU]},
+-  {"i", "I", 1.0, Code, KEY_I, &layouts[ComposeI]},
+-  {"o", "O", 1.0, Code, KEY_O, &layouts[ComposeO]},
+-  {"p", "P", 1.0, Code, KEY_P, &layouts[ComposeP]},
++  {"q", "Q", 1.0000, Code, KEY_Q, &layouts[Emoji]},
++  {"w", "W", 1.0000, Code, KEY_W, &layouts[ComposeW]},
++  {"e", "E", 1.0000, Code, KEY_E, &layouts[ComposeE]},
++  {"r", "R", 1.0000, Code, KEY_R, &layouts[ComposeR]},
++  {"t", "T", 1.0000, Code, KEY_T, &layouts[ComposeT]},
++  {"y", "Y", 1.0000, Code, KEY_Y, &layouts[ComposeY]},
++  {"u", "U", 1.0000, Code, KEY_U, &layouts[ComposeU]},
++  {"i", "I", 1.0000, Code, KEY_I, &layouts[ComposeI]},
++  {"o", "O", 1.0000, Code, KEY_O, &layouts[ComposeO]},
++  {"p", "P", 1.0000, Code, KEY_P, &layouts[ComposeP]},
+   {"", "", 0.5, Pad, .scheme = 1},
+   {"Tab", "Ins", 1.0, Code, KEY_TAB, .shift_code = KEY_INSERT, .scheme = 1},
+   {"", "", 0.0, EndRow},
+ 
+-  {"↑", "↑", 0.75, Code, KEY_UP, .scheme = 1},
+-  {"↓", "↓", 0.75, Code, KEY_DOWN, .scheme = 1},
++  {"↑", "↑", 0.7500, Code, KEY_UP, .scheme = 1},
++  {"↓", "↓", 0.7500, Code, KEY_DOWN, .scheme = 1},
+   {"", "", 0.5, Pad, .scheme = 1},
+-  {"a", "A", 1.0, Code, KEY_A, &layouts[ComposeA]},
+-  {"s", "S", 1.0, Code, KEY_S, &layouts[ComposeS]},
+-  {"d", "D", 1.0, Code, KEY_D, &layouts[ComposeD]},
+-  {"f", "F", 1.0, Code, KEY_F, &layouts[ComposeF]},
+-  {"g", "G", 1.0, Code, KEY_G, &layouts[ComposeG]},
+-  {"h", "H", 1.0, Code, KEY_H, &layouts[ComposeH]},
+-  {"j", "J", 1.0, Code, KEY_J, &layouts[ComposeJ]},
+-  {"k", "K", 1.0, Code, KEY_K, &layouts[ComposeK]},
+-  {"l", "L", 1.0, Code, KEY_L, &layouts[ComposeL]},
++  {"a", "A", 1.0000, Code, KEY_A, &layouts[ComposeA]},
++  {"s", "S", 1.0000, Code, KEY_S, &layouts[ComposeS]},
++  {"d", "D", 1.0000, Code, KEY_D, &layouts[ComposeD]},
++  {"f", "F", 1.0000, Code, KEY_F, &layouts[ComposeF]},
++  {"g", "G", 1.0000, Code, KEY_G, &layouts[ComposeG]},
++  {"h", "H", 1.0000, Code, KEY_H, &layouts[ComposeH]},
++  {"j", "J", 1.0000, Code, KEY_J, &layouts[ComposeJ]},
++  {"k", "K", 1.0000, Code, KEY_K, &layouts[ComposeK]},
++  {"l", "L", 1.0000, Code, KEY_L, &layouts[ComposeL]},
+   {"'", "\"", 1.0, Code, KEY_APOSTROPHE, &layouts[ComposeBracket]},
+-  {"/", ">", 1.0, Code, KEY_SLASH},
+-  {"", "", 0.0, EndRow},
+-
+-  {"←", "←", 0.75, Code, KEY_LEFT, .scheme = 1},
+-  {"→", "→", 0.75, Code, KEY_RIGHT, .scheme = 1},
+-  {"⇧", "⇫", 1.5, Mod, Shift, .scheme = 1},
+-  {"z", "Z", 1.0, Code, KEY_Z, &layouts[ComposeZ]},
+-  {"x", "X", 1.0, Code, KEY_X, &layouts[ComposeX]},
+-  {"c", "C", 1.0, Code, KEY_C, &layouts[ComposeC]},
+-  {"v", "V", 1.0, Code, KEY_V, &layouts[ComposeV]},
+-  {"b", "B", 1.0, Code, KEY_B, &layouts[ComposeB]},
+-  {"n", "N", 1.0, Code, KEY_N, &layouts[ComposeN]},
+-  {"m", "M", 1.0, Code, KEY_M, &layouts[ComposeM]},
++  {"/", "?", 1.0, Code, KEY_SLASH},
++  {"", "", 0.0, EndRow},
++
++  {"←", "←", 0.7500, Code, KEY_LEFT, .scheme = 1},
++  {"→", "→", 0.7500, Code, KEY_RIGHT, .scheme = 1},
++  {"⇧", "⇫", 1.5000, Mod, Shift, .scheme = 1},
++  {"z", "Z", 1.0000, Code, KEY_Z, &layouts[ComposeZ]},
++  {"x", "X", 1.0000, Code, KEY_X, &layouts[ComposeX]},
++  {"c", "C", 1.0000, Code, KEY_C, &layouts[ComposeC]},
++  {"v", "V", 1.0000, Code, KEY_V, &layouts[ComposeV]},
++  {"b", "B", 1.0000, Code, KEY_B, &layouts[ComposeB]},
++  {"n", "N", 1.0000, Code, KEY_N, &layouts[ComposeN]},
++  {"m", "M", 1.0000, Code, KEY_M, &layouts[ComposeM]},
+   {"", "", 0.5, Pad, .scheme = 1},
+   {"-", "_", 1.0, Code, KEY_MINUS, &layouts[ComposeBracket]},
+-  {"⌫", "⌫", 1.5, Code, KEY_BACKSPACE, .scheme = 1},
++  {"⌫", "⌫", 1.5000, Code, KEY_BACKSPACE, .scheme = 1},
+   {"", "", 0.0, EndRow},
+ 
+   {"⌨͕", "⌨͔", 1.0, NextLayer, .scheme = 1},
+-  {"Cmp", "Cmp", 1.0, Compose, .scheme = 1},
+-  {"Ctr", "Ctr", 1.0, Mod, Ctrl, .scheme = 1},
++  {"SV", "SV", 1.0, Layout, 0, &layouts[LandscapeSv], .scheme = 1},
++  {"Ctr", "Ctr", 1.0000, Mod, Ctrl, .scheme = 1},
++  {"Alt", "Alt", 1.0000, Mod, Alt, .scheme = 1},
++  {"Sup", "Sup", 1.0000, Mod, Super, .scheme = 1},
+   {",", "'", 1.0, Code, KEY_COMMA, &layouts[ComposeMath]},
+-  {"", "Tab", 5.0, Code, KEY_SPACE},
++  {"", "Tab", 3.0, Code, KEY_SPACE},
+   {".", "?", 1.0, Code, KEY_DOT, &layouts[ComposePunctuation]},
+-  {"Enter", "Enter", 2.0, Code, KEY_ENTER, .scheme = 1},
++  {"Enter", "Enter", 2.0000, Code, KEY_ENTER, .scheme = 1},
+ 
+   /* end of layout */
+   {"", "", 0.0, Last},
+@@ -1190,7 +1539,7 @@ static struct key keys_landscape_special[] = {
+   {"]", "}", 1.0, Code, KEY_RIGHTBRACE},
+   {"\\", "|", 1.0, Code, KEY_BACKSLASH},
+   {"/", ">", 1.0, Code, KEY_SLASH},
+-  {"Del", "Del", 1.0, Code, KEY_DELETE, .scheme = 1},
++  {"Clip", "Clip", 1.0, Code, KEY_F22, .scheme = 1},
+   {"", "", 0.0, EndRow},
+ 
+   {"⇤", "⇤", 1.0, Code, KEY_HOME, .scheme = 1},
+diff --git a/main.c b/main.c
+index 221fecc..57902f3 100644
+--- a/main.c
++++ b/main.c
+@@ -74,6 +74,8 @@ static uint32_t height, normal_height, landscape_height;
+ static int rounding = DEFAULT_ROUNDING;
+ static bool hidden = false;
+ static bool im_auto = false;
++static int im_pending = 0;
++static bool showing = false;
+ static uint32_t custom_width = 0;
+ static double width_ratio = 1.0;
+ static enum { DOCK_FULL = 0, DOCK_LEFT = 1, DOCK_RIGHT = 2 } dock_mode = DOCK_FULL;
+@@ -251,6 +253,106 @@ estrdup(const char *s)
+     return p;
+ }
+ 
++/* multi-touch: every finger has its own pressed key (kb->last_press/last_swipe/swiping are swapped in per event) */
++#define MAXTOUCH 10
++static struct {
++    bool used;
++    int32_t id;
++    struct key *last_press, *last_swipe;
++    bool swiping;
++    bool space_deferred, scrubbed;
++    int scrub_x;
++    int64_t last_press_offset;
++    bool opacity_drag;
++    int opacity_y0;
++    uint8_t opacity_a0;
++    uint8_t opacity_bg0;
++    int opacity_last_tick;
++} tslot[MAXTOUCH];
++
++static bool ptr_opacity_drag = false;
++static int ptr_opacity_y0 = 0;
++static uint8_t ptr_opacity_a0 = 128;
++static uint8_t ptr_opacity_bg0 = 112;
++static int ptr_opacity_last_tick = -1;
++
++static uint8_t
++opacity_bg_for(uint8_t alpha)
++{
++    if (alpha >= 244)
++        return alpha;
++    int bg = (int)((double)alpha * 112.0 / 128.0 + 0.5);
++    if (bg < 12) bg = 12;
++    if (bg > 255) bg = 255;
++    return (uint8_t)bg;
++}
++
++static void
++opacity_drag_update(int cur_y, int y0, uint8_t a0, int *last_tick)
++{
++    int dy = cur_y - y0;
++    if (!keyboard.opacity_dragging && abs(dy) < 6)
++        return;
++    keyboard.opacity_dragging = true;
++    double span = (keyboard.h > 80) ? ((double)keyboard.h * 0.72) : 240.0;
++    int delta = (int)(-(double)dy * 227.0 / span);
++    int na = (int)a0 + delta;
++    if (na < 28) na = 28;
++    if (na > 255) na = 255;
++    uint8_t new_a = (uint8_t)na;
++    uint8_t new_bg = opacity_bg_for(new_a);
++    if (abs((int)new_a - (int)keyboard.cur_alpha) >= 2 || new_a == 28 || new_a == 255) {
++        kbd_set_alpha(&keyboard, new_a, new_bg);
++        kbd_draw_layout(&keyboard);
++        int tick = (int)new_a / 56;
++        if (last_tick && tick != *last_tick) {
++            *last_tick = tick;
++            kbd_haptic('1');
++        }
++    }
++}
++
++static void
++opacity_drag_finish(void)
++{
++    if (keyboard.opacity_dragging) {
++        keyboard.opacity_dragging = false;
++        kbd_draw_layout(&keyboard);
++        kbd_save_alpha(keyboard.cur_alpha, keyboard.cur_bg_alpha);
++    }
++}
++
++static int
++tslot_find(int32_t id, bool create)
++{
++    int free_i = -1;
++    for (int i = 0; i < MAXTOUCH; i++) {
++        if (tslot[i].used && tslot[i].id == id) return i;
++        if (!tslot[i].used && free_i < 0) free_i = i;
++    }
++    if (create && free_i >= 0) {
++        tslot[free_i].used = true; tslot[free_i].id = id;
++        tslot[free_i].last_press = tslot[free_i].last_swipe = NULL;
++        tslot[free_i].swiping = false;
++        tslot[free_i].space_deferred = tslot[free_i].scrubbed = false;
++        tslot[free_i].opacity_drag = false;
++        tslot[free_i].opacity_last_tick = -1;
++        return free_i;
++    }
++    return -1;
++}
++
++static void tslot_load(int i) {
++    keyboard.last_press = tslot[i].last_press; keyboard.last_swipe = tslot[i].last_swipe;
++    keyboard.swiping = tslot[i].swiping; keyboard.last_press_offset = tslot[i].last_press_offset;
++    keyboard.space_deferred = tslot[i].space_deferred; keyboard.scrubbed = tslot[i].scrubbed; keyboard.scrub_x = tslot[i].scrub_x;
++}
++static void tslot_store(int i) {
++    tslot[i].last_press = keyboard.last_press; tslot[i].last_swipe = keyboard.last_swipe;
++    tslot[i].swiping = keyboard.swiping; tslot[i].last_press_offset = keyboard.last_press_offset;
++    tslot[i].space_deferred = keyboard.space_deferred; tslot[i].scrubbed = keyboard.scrubbed; tslot[i].scrub_x = keyboard.scrub_x;
++}
++
+ void
+ wl_touch_down(void *data, struct wl_touch *wl_touch, uint32_t serial,
+               uint32_t time, struct wl_surface *surface, int32_t id,
+@@ -266,15 +368,30 @@ wl_touch_down(void *data, struct wl_touch *wl_touch, uint32_t serial,
+     touch_x = wl_fixed_to_int(x);
+     touch_y = wl_fixed_to_int(y);
+ 
++    int si = tslot_find(id, true);
++    if (si < 0) return;
++    tslot_load(si);
+     kbd_unpress_key(&keyboard, time);
+ 
+     next_key = kbd_get_key(&keyboard, touch_x, touch_y);
+     if (next_key) {
+         kbd_press_key(&keyboard, next_key, time);
+-    } else if (keyboard.compose) {
+-        keyboard.compose = 0;
+-        kbd_switch_layout(&keyboard, keyboard.prevlayout,
+-                          keyboard.last_abc_index);
++        tslot_store(si);
++    } else {
++        struct key *cpad = kbd_get_center_pad(&keyboard, touch_x, touch_y);
++        if (cpad) {
++            tslot[si].opacity_drag = true;
++            tslot[si].opacity_y0 = (int)touch_y;
++            tslot[si].opacity_a0 = keyboard.cur_alpha;
++            tslot[si].opacity_bg0 = keyboard.cur_bg_alpha;
++            tslot[si].opacity_last_tick = (int)keyboard.cur_alpha / 56;
++            keyboard.opacity_drag_x = (int)(cpad->x + cpad->w / 2);
++            tslot_store(si);
++        } else if (keyboard.compose) {
++            keyboard.compose = 0;
++            kbd_switch_layout(&keyboard, keyboard.prevlayout,
++                              keyboard.last_abc_index);
++        }
+     }
+ }
+ 
+@@ -286,7 +403,18 @@ wl_touch_up(void *data, struct wl_touch *wl_touch, uint32_t serial,
+         return;
+     }
+ 
++    int si = tslot_find(id, false);
++    if (si < 0) return;
++    if (tslot[si].opacity_drag) {
++        tslot[si].opacity_drag = false;
++        tslot[si].used = false;
++        opacity_drag_finish();
++        return;
++    }
++    tslot_load(si);
+     kbd_release_key(&keyboard, time);
++    tslot_store(si);
++    tslot[si].used = false;
+ }
+ 
+ void
+@@ -302,7 +430,16 @@ wl_touch_motion(void *data, struct wl_touch *wl_touch, uint32_t time,
+     touch_x = wl_fixed_to_int(x);
+     touch_y = wl_fixed_to_int(y);
+ 
++    int si = tslot_find(id, false);
++    if (si < 0) return;
++    if (tslot[si].opacity_drag) {
++        opacity_drag_update((int)touch_y, tslot[si].opacity_y0,
++                            tslot[si].opacity_a0, &tslot[si].opacity_last_tick);
++        return;
++    }
++    tslot_load(si);
+     kbd_motion_key(&keyboard, time, touch_x, touch_y);
++    tslot_store(si);
+ }
+ 
+ void
+@@ -317,7 +454,21 @@ wl_touch_cancel(void *data, struct wl_touch *wl_touch)
+         return;
+     }
+ 
+-    kbd_release_key(&keyboard, 0);
++    bool was_op = false;
++    for (int i = 0; i < MAXTOUCH; i++) {
++        if (!tslot[i].used) continue;
++        if (tslot[i].opacity_drag) {
++            tslot[i].opacity_drag = false;
++            tslot[i].used = false;
++            was_op = true;
++            continue;
++        }
++        tslot_load(i);
++        kbd_release_key(&keyboard, 0);
++        tslot[i].used = false;
++    }
++    if (was_op)
++        opacity_drag_finish();
+ }
+ 
+ void
+@@ -358,7 +509,11 @@ wl_pointer_motion(void *data, struct wl_pointer *wl_pointer, uint32_t time,
+     cur_y = wl_fixed_to_int(surface_y);
+ 
+     if (cur_press) {
+-        kbd_motion_key(&keyboard, time, cur_x, cur_y);
++        if (ptr_opacity_drag) {
++            opacity_drag_update(cur_y, ptr_opacity_y0, ptr_opacity_a0, &ptr_opacity_last_tick);
++        } else {
++            kbd_motion_key(&keyboard, time, cur_x, cur_y);
++        }
+     }
+ }
+ 
+@@ -376,6 +531,11 @@ wl_pointer_button(void *data, struct wl_pointer *wl_pointer, uint32_t serial,
+     if (cur_press) {
+         kbd_unpress_key(&keyboard, time);
+     } else {
++        if (ptr_opacity_drag) {
++            ptr_opacity_drag = false;
++            opacity_drag_finish();
++            return;
++        }
+         kbd_release_key(&keyboard, time);
+     }
+ 
+@@ -383,10 +543,20 @@ wl_pointer_button(void *data, struct wl_pointer *wl_pointer, uint32_t serial,
+         next_key = kbd_get_key(&keyboard, cur_x, cur_y);
+         if (next_key) {
+             kbd_press_key(&keyboard, next_key, time);
+-        } else if (keyboard.compose) {
+-            keyboard.compose = 0;
+-            kbd_switch_layout(&keyboard, keyboard.prevlayout,
+-                              keyboard.last_abc_index);
++        } else {
++            struct key *cpad = kbd_get_center_pad(&keyboard, cur_x, cur_y);
++            if (cpad) {
++                ptr_opacity_drag = true;
++                ptr_opacity_y0 = cur_y;
++                ptr_opacity_a0 = keyboard.cur_alpha;
++                ptr_opacity_bg0 = keyboard.cur_bg_alpha;
++                ptr_opacity_last_tick = (int)keyboard.cur_alpha / 56;
++                keyboard.opacity_drag_x = (int)(cpad->x + cpad->w / 2);
++            } else if (keyboard.compose) {
++                keyboard.compose = 0;
++                kbd_switch_layout(&keyboard, keyboard.prevlayout,
++                                  keyboard.last_abc_index);
++            }
+         }
+     }
+ }
+@@ -526,22 +696,205 @@ static const struct wp_fractional_scale_v1_listener
+         .preferred_scale = wp_fractional_scale_preferred_scale,
+ };
+ 
++static char im_surr_text[2048] = "";
++static uint32_t im_surr_cursor = 0;
++static uint32_t im_surr_anchor = 0;
++static uint32_t im_hint = 0;
++static uint32_t im_purpose = 0;
++static char im_layout_name[32] = "full";
++
++static void
++write_json_escaped(FILE *f, const char *s)
++{
++    fputc('"', f);
++    for (; *s; s++) {
++        unsigned char c = (unsigned char)*s;
++        if (c == '"' || c == '\\') {
++            fputc('\\', f);
++            fputc(c, f);
++        } else if (c == '\n') {
++            fputs("\\n", f);
++        } else if (c == '\r') {
++            fputs("\\r", f);
++        } else if (c == '\t') {
++            fputs("\\t", f);
++        } else if (c < 0x20) {
++            fprintf(f, "\\u%04x", c);
++        } else {
++            fputc(c, f);
++        }
++    }
++    fputc('"', f);
++}
++
++void
++kbd_save_input_ctx(const char *layout_name)
++{
++    if (layout_name && layout_name[0]) {
++        snprintf(im_layout_name, sizeof(im_layout_name), "%s", layout_name);
++    }
++    const char *st = getenv("OMA_STATE");
++    const char *home = getenv("HOME");
++    char dir[256], tmp[320], dst[320];
++    if (st && st[0])
++        snprintf(dir, sizeof(dir), "%s", st);
++    else if (home && home[0])
++        snprintf(dir, sizeof(dir), "%s/.cache/omamango/state", home);
++    else
++        snprintf(dir, sizeof(dir), "/tmp");
++    snprintf(tmp, sizeof(tmp), "%s/input-ctx.json.tmp", dir);
++    snprintf(dst, sizeof(dst), "%s/input-ctx.json", dir);
++    FILE *f = fopen(tmp, "w");
++    if (!f)
++        return;
++    fputs("{\"surrounding_text\":", f);
++    write_json_escaped(f, im_surr_text);
++    fprintf(f, ",\"cursor\":%u,\"anchor\":%u,\"hint\":%u,\"purpose\":%u,\"layout\":",
++            im_surr_cursor, im_surr_anchor, im_hint, im_purpose);
++    write_json_escaped(f, im_layout_name);
++    fputs("}\n", f);
++    fclose(f);
++    rename(tmp, dst);
++}
++
++static void
++refresh_dictate_state(void)
++{
++    const char *st = getenv("OMA_STATE");
++    const char *home = getenv("HOME");
++    char path[320];
++    if (st && st[0])
++        snprintf(path, sizeof(path), "%s/dictate.state", st);
++    else if (home && home[0])
++        snprintf(path, sizeof(path), "%s/.cache/omamango/state/dictate.state", home);
++    else
++        snprintf(path, sizeof(path), "/tmp/dictate.state");
++    int ns = 0;
++    FILE *f = fopen(path, "r");
++    if (f) {
++        char buf[32] = "";
++        if (fgets(buf, sizeof(buf), f)) {
++            if (strncmp(buf, "recording", 9) == 0)
++                ns = 1;
++            else if (strncmp(buf, "transcribing", 12) == 0)
++                ns = 2;
++        }
++        fclose(f);
++    }
++    if (keyboard.dictate_state != ns) {
++        keyboard.dictate_state = ns;
++        if (!hidden && keyboard.surf && keyboard.layout) {
++            kbd_draw_layout(&keyboard);
++        }
++    }
++}
++
++static void
++refresh_kbd_mode(void)
++{
++    const char *st = getenv("OMA_STATE");
++    const char *home = getenv("HOME");
++    char path[320], buf[64] = "";
++    if (st && st[0])
++        snprintf(path, sizeof(path), "%s/kbd-mode", st);
++    else if (home && home[0])
++        snprintf(path, sizeof(path), "%s/.cache/omamango/state/kbd-mode", home);
++    else
++        snprintf(path, sizeof(path), "/tmp/kbd-mode");
++
++    FILE *f = fopen(path, "r");
++    if (f) {
++        if (fscanf(f, "%63s", buf) != 1)
++            buf[0] = '\0';
++        fclose(f);
++    }
++    if (!buf[0])
++        snprintf(buf, sizeof(buf), "translucent");
++
++    bool want_exclusive = (strcmp(buf, "resize") == 0);
++    bool want_translucent = (strcmp(buf, "translucent") == 0 ||
++                             strcmp(buf, "pan-translucent") == 0);
++
++    bool ex_changed = (keyboard.exclusive != want_exclusive);
++    keyboard.exclusive = want_exclusive;
++
++    if (want_translucent) {
++        uint8_t a = 128, bg = 112;
++        kbd_load_alpha(&a, &bg);
++        kbd_set_alpha(&keyboard, a, bg);
++    } else {
++        kbd_set_alpha(&keyboard, 255, 240);
++    }
++
++    kbd_load_mode_label(&keyboard);
++
++    if (layer_surface && !hidden) {
++        if (ex_changed) {
++            int32_t ex_h = 0;
++            if (want_exclusive) {
++                ex_h = (int32_t)height;
++                if (available_height > 200 && ex_h > (int32_t)(available_height - 200))
++                    ex_h = (int32_t)(available_height - 200);
++            }
++            zwlr_layer_surface_v1_set_exclusive_zone(layer_surface, ex_h);
++        }
++        if (keyboard.surf && keyboard.layout) {
++            kbd_draw_layout(&keyboard);
++        } else if (ex_changed) {
++            wl_surface_commit(draw_surf.surf);
++        }
++    }
++}
++
++void
++kbd_request_hide(void)
++{
++    im_pending = -1;
++    const char *st = getenv("OMA_STATE");
++    const char *home = getenv("HOME");
++    char path[320];
++    if (st && st[0])
++        snprintf(path, sizeof(path), "%s/kbd", st);
++    else if (home && home[0])
++        snprintf(path, sizeof(path), "%s/.cache/omamango/state/kbd", home);
++    else
++        snprintf(path, sizeof(path), "/tmp/kbd");
++    FILE *f = fopen(path, "w");
++    if (f) {
++        fputs("hidden\n", f);
++        fclose(f);
++    }
++}
++
+ void
+ im_activate(void *data, struct zwp_input_method_v2 *zwp_input_method_v2)
+ {
+-    show();
++    im_pending = 1;
+ }
+ 
+ void
+ im_deactivate(void *data, struct zwp_input_method_v2 *zwp_input_method_v2)
+ {
+-    hide();
++    im_pending = -1;
++    im_surr_text[0] = '\0';
++    im_surr_cursor = 0;
++    im_surr_anchor = 0;
++    im_hint = 0;
++    im_purpose = 0;
++    kbd_save_input_ctx(keyboard.layout ? keyboard.layout->name : NULL);
+ }
+ 
+ void
+ im_surrounding_text(void *data, struct zwp_input_method_v2 *zwp_input_method_v2,
+                     const char *text, uint32_t cursor, uint32_t anchor)
+ {
++    if (text) {
++        snprintf(im_surr_text, sizeof(im_surr_text), "%s", text);
++    } else {
++        im_surr_text[0] = '\0';
++    }
++    im_surr_cursor = cursor;
++    im_surr_anchor = anchor;
+ }
+ 
+ void im_text_change_cause(void *data, struct zwp_input_method_v2 *zwp_input_method_v2,
+@@ -552,11 +905,14 @@ void im_text_change_cause(void *data, struct zwp_input_method_v2 *zwp_input_meth
+ void im_content_type(void *data, struct zwp_input_method_v2 *zwp_input_method_v2,
+                      uint32_t hint, uint32_t purpose)
+ {
++    im_hint = hint;
++    im_purpose = purpose;
+ }
+ 
+ void
+ im_done(void *data, struct zwp_input_method_v2 *zwp_input_method_v2)
+ {
++    kbd_save_input_ctx(keyboard.layout ? keyboard.layout->name : NULL);
+ }
+ 
+ void
+@@ -603,16 +959,16 @@ layer_surface_configure(void *data, struct zwlr_layer_surface_v1 *surface,
+         return;
+     };
+ 
+-    // Not what we expected, or redimension, refresh and restart
++    // Not what we expected, or redimension, refresh and restart (deferred out of wl_display_dispatch)
+     if (keyboard.w != w || keyboard.h != h) {
+         zwlr_layer_surface_v1_ack_configure(surface, serial);
+-        hide();
+-        show();
++        im_pending = 2;
+         return;
+     };
+ 
+-    // Swallow useless events
++    // Swallow useless events, but still ack_configure per layer-shell protocol
+     if (layer_surface_configured) {
++        zwlr_layer_surface_v1_ack_configure(surface, serial);
+         return;
+     };
+     layer_surface_configured = true;
+@@ -798,13 +1154,22 @@ hide()
+ void
+ show()
+ {
+-    if (layer_surface) {
++    if (layer_surface || showing) {
+         return;
+     }
++    showing = true;
+ 
+     refresh_available_dimension();
+     redimension_keyboard();
+ 
++    /* Never open on transient tiny startup outputs (e.g. 640x360 before fullscreen configure),
++     * where a 460px exclusive zone would leave <=0px usable height and deadlock mangowm. */
++    if (available_height > 0 && available_height < 520) {
++        showing = false;
++        hidden = true;
++        return;
++    }
++
+     draw_surf.surf = wl_compositor_create_surface(compositor);
+     wl_surface_add_listener(
+         draw_surf.surf, &surface_listener, NULL);
+@@ -837,12 +1202,18 @@ show()
+     zwlr_layer_surface_v1_set_size(layer_surface, req_w, height);
+     zwlr_layer_surface_v1_set_anchor(layer_surface, anchor);
+     if (keyboard.exclusive) {
+-        zwlr_layer_surface_v1_set_exclusive_zone(layer_surface, height);
++        uint32_t ex_h = height;
++        if (available_height > 200 && ex_h > available_height - 200) {
++            ex_h = available_height - 200;
++        }
++        zwlr_layer_surface_v1_set_exclusive_zone(layer_surface, ex_h);
+     }
+     zwlr_layer_surface_v1_set_keyboard_interactivity(layer_surface, false);
+     zwlr_layer_surface_v1_add_listener(layer_surface, &layer_surface_listener,
+                                        NULL);
+     wl_surface_commit(draw_surf.surf);
++    hidden = false;
++    showing = false;
+ }
+ 
+ void
+@@ -884,17 +1255,18 @@ void
+ refresh_available_dimension()
+ {
+     struct wl_surface *surface = wl_compositor_create_surface(compositor);
+-    struct zwlr_layer_surface_v1 *layer_surface = zwlr_layer_shell_v1_get_layer_surface(
+-        layer_shell, surface, NULL, layer, namespace);
+-    zwlr_layer_surface_v1_set_anchor(layer_surface,
++    struct zwlr_layer_surface_v1 *probe = zwlr_layer_shell_v1_get_layer_surface(
++        layer_shell, surface, NULL, layer, "wvkbd-probe");
++    zwlr_layer_surface_v1_set_exclusive_zone(probe, -1);
++    zwlr_layer_surface_v1_set_anchor(probe,
+                                      ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
+                                      ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+                                      ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
+                                      ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+-    zwlr_layer_surface_v1_add_listener(layer_surface, &initiate_listener, NULL);
++    zwlr_layer_surface_v1_add_listener(probe, &initiate_listener, NULL);
+     wl_surface_commit(surface);
+     wl_display_roundtrip(display);
+-    zwlr_layer_surface_v1_destroy(layer_surface);
++    zwlr_layer_surface_v1_destroy(probe);
+     wl_surface_destroy(surface);
+     wl_display_roundtrip(display);
+ }
+@@ -1171,6 +1543,18 @@ main(int argc, char **argv)
+             width_ratio = atof(argv[++i]);
+             if (width_ratio < 0.3) width_ratio = 0.3;
+             if (width_ratio > 1.0) width_ratio = 1.0;
++        } else if (!strcmp(argv[i], "--pad-x")) {
++            if (i >= argc - 1) {
++                usage(argv[0]);
++                exit(1);
++            }
++            keyboard.pad_x = atoi(argv[++i]);
++        } else if (!strcmp(argv[i], "--pad-x-landscape")) {
++            if (i >= argc - 1) {
++                usage(argv[0]);
++                exit(1);
++            }
++            keyboard.pad_x_landscape = atoi(argv[++i]);
+         } else {
+             fprintf(stderr, "Invalid argument: %s\n", argv[i]);
+             usage(argv[0]);
+@@ -1187,15 +1571,15 @@ main(int argc, char **argv)
+     }
+ 
+     if (alpha_defined) {
+-        keyboard.schemes[0].bg.bgra[3] = bg_alpha_defined ? bg_alpha : alpha;
+-        keyboard.schemes[0].fg.bgra[3] = alpha;
+-        keyboard.schemes[0].high.bgra[3] = alpha;
+-        keyboard.schemes[1].bg.bgra[3] = bg_alpha_defined ? bg_alpha : alpha;
+-        keyboard.schemes[1].fg.bgra[3] = alpha;
+-        keyboard.schemes[1].high.bgra[3] = alpha;
++        uint8_t init_a = alpha;
++        uint8_t init_bg = bg_alpha_defined ? bg_alpha : alpha;
++        kbd_load_alpha(&init_a, &init_bg);
++        kbd_set_alpha(&keyboard, init_a, init_bg);
+     } else if (bg_alpha_defined) {
+-        keyboard.schemes[0].bg.bgra[3] = bg_alpha;
+-        keyboard.schemes[1].bg.bgra[3] = bg_alpha;
++        kbd_set_alpha(&keyboard, keyboard.schemes[0].fg.bgra[3], bg_alpha);
++    } else {
++        keyboard.cur_alpha = keyboard.schemes[0].fg.bgra[3];
++        keyboard.cur_bg_alpha = keyboard.schemes[0].bg.bgra[3];
+     }
+ 
+     if (fc_font_pattern) {
+@@ -1292,6 +1676,8 @@ main(int argc, char **argv)
+     sigaddset(&signal_mask, SIGUSR1);
+     sigaddset(&signal_mask, SIGUSR2);
+     sigaddset(&signal_mask, SIGRTMIN);
++    sigaddset(&signal_mask, SIGRTMIN + 1);
++    sigaddset(&signal_mask, SIGRTMIN + 2);
+     sigaddset(&signal_mask, SIGPIPE);
+     if (sigprocmask(SIG_BLOCK, &signal_mask, NULL) == -1) {
+         die("Failed to disable handled signals: %d\n", errno);
+@@ -1306,8 +1692,21 @@ main(int argc, char **argv)
+         wl_display_flush(display);
+         poll(fds, 2, -1);
+ 
+-        if (fds[WAYLAND_FD].revents & POLLIN)
++        if (fds[WAYLAND_FD].revents & POLLIN) {
+             wl_display_dispatch(display);
++            for (int im_iter = 0; im_pending != 0 && im_iter < 4; im_iter++) {
++                int act = im_pending;
++                im_pending = 0;
++                if (act == 2) {
++                    hide();
++                    show();
++                } else if (act > 0) {
++                    show();
++                } else {
++                    hide();
++                }
++            }
++        }
+         if (fds[WAYLAND_FD].revents & POLLERR) {
+             die("Exceptional condition on wayland socket.\n");
+         }
+@@ -1326,6 +1725,10 @@ main(int argc, char **argv)
+                 show();
+             else if (si.ssi_signo == SIGRTMIN)
+                 toggle_visibility();
++            else if (si.ssi_signo == (uint32_t)(SIGRTMIN + 1))
++                refresh_dictate_state();
++            else if (si.ssi_signo == (uint32_t)(SIGRTMIN + 2))
++                refresh_kbd_mode();
+             else if (si.ssi_signo == SIGPIPE)
+                 pipewarn();
+         }

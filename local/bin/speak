@@ -1,0 +1,5 @@
+#!/bin/sh
+# speak "text" (or text on stdin): Piper voice, played through the phone
+d=$HOME/.local/share/piper
+t="${*:-$(cat)}"
+printf '%s' "$t" | "$d/venv/bin/python" -W ignore -m piper -m "$d/en_US-lessac-medium.onnx" -f /tmp/speak.wav >/dev/null 2>&1 && paplay /tmp/speak.wav

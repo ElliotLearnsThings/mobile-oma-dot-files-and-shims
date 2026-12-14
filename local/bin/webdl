@@ -1,0 +1,26 @@
+#!/bin/bash
+# webdl URL — download URL into /sdcard/Download in the background, notify the phone when done.
+# Used by the browser-dl widget; detaches so the widget's 30 s run() limit doesn't kill it.
+url="$1"; dest=/sdcard/Download; log=~/.cache/webdl.log
+mkdir -p "$dest" ~/.cache
+case "$url" in https://*|http://*) ;; *) omalauncher notify "Download skipped" "Not a link: ${url:0:80}"; exit 1;; esac
+if [ -z "$WEBDL_DETACHED" ]; then
+  WEBDL_DETACHED=1 setsid nohup "$0" "$url" >>"$log" 2>&1 </dev/null &
+  echo "started"; exit 0
+fi
+echo "$(date '+%F %T') start $url"
+tmp=$(mktemp -d "$dest/.webdl.XXXXXX")
+cd "$tmp" || exit 1
+ua='Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36'
+if curl -sSfL --retry 2 -A "$ua" -OJ "$url" 2>>"$log" || { rm -f ./*; curl -sSfL --retry 2 -A "$ua" -o "$(basename "${url%%\?*}" | head -c 150)" "$url"; }; then
+  f=$(ls -A | head -1); [ -z "$f" ] && f=download
+  out="$dest/$f"; n=1
+  while [ -e "$out" ]; do out="$dest/${f%.*}-$n.${f##*.}"; [ "$f" = "${f%.*}" ] && out="$dest/$f-$n"; n=$((n+1)); done
+  mv -- "$tmp/$(ls -A | head -1)" "$out" && cd / && rmdir "$tmp"
+  echo "$(date '+%F %T') done $out"
+  omalauncher notify "Downloaded" "$(basename "$out") → Download ($(du -h "$out" | cut -f1))"
+else
+  cd / && rm -rf "$tmp"
+  echo "$(date '+%F %T') FAILED $url"
+  omalauncher notify "Download failed" "${url:0:100}"
+fi

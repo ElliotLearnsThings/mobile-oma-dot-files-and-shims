@@ -1,0 +1,20 @@
+#!/usr/bin/env python3
+# Ultra-lightweight waybar custom/notif badge script: outputs JSON with unread count.
+import json
+import os
+import sys
+
+sys.path.insert(0, "/opt/omamango/ui")
+try:
+    import notif_store
+    recs = notif_store.load_all()
+    handled = notif_store.get_handled()
+    unread = sum(1 for r in recs if r.get("id") not in handled)
+except Exception:
+    unread = 0
+
+if unread > 0:
+    out = {"text": f"󰂞 {unread}", "class": "unread", "alt": "unread"}
+else:
+    out = {"text": "󰂚", "class": "empty", "alt": "empty"}
+print(json.dumps(out))

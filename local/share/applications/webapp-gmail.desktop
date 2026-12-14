@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Gmail
+Exec=/opt/omamango/webapps/webapp-launch gmail
+StartupWMClass=webapp-gmail
+Categories=Network;WebBrowser;
+Terminal=false
+Icon=/root/.local/share/webapps/gmail/icon.png

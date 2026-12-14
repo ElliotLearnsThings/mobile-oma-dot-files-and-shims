@@ -1,0 +1,25 @@
+[Default Applications]
+x-scheme-handler/claude-cli=claude-code-url-handler.desktop
+x-scheme-handler/http=userapp-Zen-H7SRZ3.desktop
+x-scheme-handler/https=userapp-Zen-H7SRZ3.desktop
+x-scheme-handler/chrome=userapp-Zen-H7SRZ3.desktop
+text/html=userapp-Zen-H7SRZ3.desktop
+application/x-extension-htm=userapp-Zen-H7SRZ3.desktop
+application/x-extension-html=userapp-Zen-H7SRZ3.desktop
+application/x-extension-shtml=userapp-Zen-H7SRZ3.desktop
+application/xhtml+xml=userapp-Zen-H7SRZ3.desktop
+application/x-extension-xhtml=userapp-Zen-H7SRZ3.desktop
+application/x-extension-xht=userapp-Zen-H7SRZ3.desktop
+application/pdf=org.pwmt.zathura-pdf-poppler.desktop
+
+[Added Associations]
+x-scheme-handler/http=userapp-Zen-H7SRZ3.desktop;
+x-scheme-handler/https=userapp-Zen-H7SRZ3.desktop;
+x-scheme-handler/chrome=userapp-Zen-H7SRZ3.desktop;
+text/html=userapp-Zen-H7SRZ3.desktop;
+application/x-extension-htm=userapp-Zen-H7SRZ3.desktop;
+application/x-extension-html=userapp-Zen-H7SRZ3.desktop;
+application/x-extension-shtml=userapp-Zen-H7SRZ3.desktop;
+application/xhtml+xml=userapp-Zen-H7SRZ3.desktop;
+application/x-extension-xhtml=userapp-Zen-H7SRZ3.desktop;
+application/x-extension-xht=userapp-Zen-H7SRZ3.desktop;

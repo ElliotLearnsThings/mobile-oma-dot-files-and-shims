@@ -1,0 +1,45 @@
+#!/bin/sh
+# Mango clipboard history (cliphist). Ctrl+Alt+Shift+V opens the picker; picking an entry copies and pastes it.
+#   clip watch   event-driven wl-paste --watch (0 forks/sec when idle!)
+#   clip pick    fuzzel list -> wl-copy -> wtype
+DB="$HOME/.cache/omahypr/cliphist.db"; mkdir -p "$(dirname "$DB")"
+d="${OMA_STATE:-$HOME/.cache/omamango/state}"; mkdir -p "$d"
+[ -n "$MANGO_INSTANCE_SIGNATURE" ] || export MANGO_INSTANCE_SIGNATURE=$(ls -t "${XDG_RUNTIME_DIR:-/run/user/0}"/mango-*.sock 2>/dev/null | head -1)
+case "$1" in
+watch)
+    exec 9>"$d/clip.lock"; flock -n 9 || exit 0
+    # Event-driven Wayland clipboard watch (wlroots zwlr_data_control works in mango: 0 polling overhead!)
+    exec wl-paste --type text --watch cliphist -db-path "$DB" -max-items 200 store 2>/dev/null
+    ;;
+pick)
+    LOG="$d/clip.log"; log() { echo "$(date +%T) $*" >> "$LOG"; }
+    # mmsg get all-monitors already returns logical width/height
+    set -- $(mmsg get all-monitors | python3 -I -c "import json,sys; m=[x for x in json.load(sys.stdin)['monitors'] if x['active']][0]; print(int(m['width']), int(m['height']))")
+    W=${1:-924}; H=${2:-1224}
+    kbd=$(cat "$d/kbd" 2>/dev/null)
+    restore=
+    if [ "$W" -gt "$H" ] && [ "$kbd" = shown ]; then
+        /root/.config/mango/bar/kbd-set hide; restore=1; kbd=hidden; sleep 0.25
+    fi
+    avail=$H; [ "$kbd" = shown ] && avail=$((H - 490))
+    lines=$(( (avail - 64 - 80) / 56 )); [ $lines -gt 9 ] && lines=9; [ $lines -lt 3 ] && lines=3
+    chars=$(( (W - 32 - 40) / 11 )); [ $chars -gt 54 ] && chars=54; [ $chars -lt 24 ] && chars=24
+    log "pick W=$W H=$H kbd=$kbd lines=$lines chars=$chars"
+    sel=$(cliphist -db-path "$DB" list | fuzzel --dmenu --prompt "󰅌  " --placeholder "Filter clipboard..." \
+          --anchor top --y-margin 54 --x-margin 12 \
+          --width "$chars" --lines "$lines" --line-height 56 --horizontal-pad 18 --vertical-pad 14)
+    rc=$?
+    [ -n "$restore" ] && /root/.config/mango/bar/kbd-set show
+    log "fuzzel rc=$rc sel=$(printf %s "$sel" | head -c 40)"
+    [ $rc -eq 0 ] && [ -n "$sel" ] || exit 0
+    text=$(printf '%s' "$sel" | cliphist -db-path "$DB" decode; echo x); text=${text%x}
+    printf '%s' "$text" | wl-copy
+    one=${text%"
+"}
+    case "$one" in
+    *"
+"*) log "multi-line, copied only"; notify-send -t 3000 clip "copied (several lines): paste it yourself" ;;
+    *) sleep 0.25; log "typing ${#one} chars"; wtype -- "$one" >> "$LOG" 2>&1 ;;
+    esac ;;
+*) echo "usage: clip watch|pick" >&2; exit 2 ;;
+esac

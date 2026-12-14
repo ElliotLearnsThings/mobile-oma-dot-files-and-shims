@@ -1,0 +1,36 @@
+#!/bin/sh
+# Hyprland inside an owl Terminal tile (the workspace face's hypr tab): `Terminal { command: "/opt/omahypr/hypr-tile" }`.
+# HOME is /root: the session uses root's own dotfiles (zsh, tmux, nvim, Zen…); proot doesn't enforce
+# file permissions between users, and the user hypr only spares Hyprland the root check.
+# Like zen-tile: the launcher shows whichever window has the tile's app_id; appid-shim gives Hyprland's
+# window that id. Runs as root, drops to the user hypr with setpriv (no fork, so this pid becomes
+# Hyprland's and hypr-idle-watch can stop it). Closes after HYPR_IDLE seconds (300) without the tab showing.
+id=$(tr '\0' '\n' < /proc/$PPID/cmdline | sed -n 's/^--app-id=//p' | head -1)
+[ -z "$id" ] && id=$(tr '\0' '\n' < "/proc/$(ps -o ppid= -p $PPID | tr -d ' ')/cmdline" | sed -n 's/^--app-id=//p' | head -1)
+[ -z "$id" ] && echo "hypr-tile: not in a Terminal tile; Hyprland opens as its own window"
+dir="$HOME/.cache/omahypr"; mkdir -p "$dir"
+[ -n "$id" ] && echo "$id" > "$dir/appid"   # the tile's app_id (omarchy.tile-N): style.toml window.open-on-tap / raw-touch / edge-to-edge match it
+# One Hyprland at a time. A tile that went away (the page reloaded) leaves its Hyprland running unseen;
+# ~/.cache/omahypr/launch says what a new tile does with it: "new" (default) closes it and starts afresh,
+# "resume" hands its window to this tile (appid-shim retags it on SIGUSR2) and waits with it.
+hp=$(cat "$dir/pid" 2>/dev/null)
+if [ -n "$hp" ] && pgrep -x Hyprland | grep -qx "$hp"; then
+  if [ "$(cat "$dir/launch" 2>/dev/null)" = resume ] && [ -n "$id" ]; then
+    echo "$id" > /run/user/1002/omahypr-appid
+    kill -USR2 "$hp"; printf '\033]0;hypr\007resuming Hyprland…\n'; touch "$dir/beat"
+    while kill -0 "$hp" 2>/dev/null; do sleep 2; done
+    exit 0
+  fi
+fi
+pkill -TERM -x Hyprland && for i in $(seq 20); do pgrep -x Hyprland >/dev/null || break; sleep 0.2; done
+# a fresh session starts with the keyboard down and the bar collapsed to ☰
+for f in kbd bar barvis; do echo hidden > "$dir/$f"; done
+touch "$dir/beat"; echo running > "$dir/state"; echo $$ > "$dir/pid"
+setsid /opt/omahypr/hypr-idle-watch $$ </dev/null >/dev/null 2>&1 &
+rt=/run/user/1002; mkdir -p $rt; chown hypr:hypr $rt; chmod 700 $rt
+# root side for hypr-run: the apps inside Hyprland run as root (Hyprland itself refuses to)
+setsid /opt/omahypr/hypr-rootd $$ </dev/null >/dev/null 2>&1 &
+printf '\033]0;hypr\007opening Hyprland…\n'
+exec setpriv --reuid=hypr --regid=hypr --init-groups env -i HOME=/root USER=hypr LOGNAME=hypr SHELL=/usr/bin/zsh \
+  PATH=/opt/omahypr/bin:/root/.local/bin:/usr/local/bin:/usr/bin LANG="${LANG:-C.UTF-8}" TERM=xterm-256color OMA_APP_ID="$id" OMA_APP_ID_FILE=$rt/omahypr-appid XDG_RUNTIME_DIR=$rt \
+  /opt/omahypr/hypr-session

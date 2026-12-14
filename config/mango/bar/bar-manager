@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+# Mango bar manager: event-driven via `watch all-monitors` with debounce.
+# Uses a single wide waybar for ALL widths >= 760px (both unfolded landscape 1224x924 and
+# unfolded portrait 924x1224) so rotating never kills/respawns waybar or bounces exclusive_zone!
+# Only swaps to the narrow bar config when folded (< 760px, e.g. 624x986).
+import glob
+import json
+import os
+import select
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+CFG = os.path.expanduser("~/.config/waybar-mango")
+SD = os.environ.get("OMA_STATE") or os.path.expanduser("~/.cache/omamango/state")
+RT = os.environ.get("XDG_RUNTIME_DIR", "/run/user/0")
+NARROW_MAX_W = 760
+DEBOUNCE_S = 0.18
+os.makedirs(SD, exist_ok=True)
+
+wb_proc = None
+
+
+def kill_waybar():
+    global wb_proc
+    if wb_proc is not None and wb_proc.poll() is None:
+        try:
+            wb_proc.terminate()
+            wb_proc.wait(timeout=0.6)
+        except Exception:
+            try:
+                wb_proc.kill()
+            except Exception:
+                pass
+    wb_proc = None
+
+
+def on_term(_sig, _frame):
+    kill_waybar()
+    sys.exit(0)
+
+
+signal.signal(signal.SIGTERM, on_term)
+signal.signal(signal.SIGINT, on_term)
+
+
+def sock_path():
+    sig = os.environ.get("MANGO_INSTANCE_SIGNATURE")
+    if sig and os.path.exists(sig):
+        return sig
+    socks = sorted(glob.glob(os.path.join(RT, "mango-*.sock")), key=os.path.getmtime)
+    if socks:
+        os.environ["MANGO_INSTANCE_SIGNATURE"] = socks[-1]
+        return socks[-1]
+    return None
+
+
+def parse_profile(data):
+    for m in data.get("monitors", []):
+        if m.get("active"):
+            return "narrow" if int(m.get("width", 1224)) < NARROW_MAX_W else "wide"
+    return None
+
+
+def get_profile_once():
+    sp = sock_path()
+    if not sp:
+        return None, False
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(1.5)
+    try:
+        s.connect(sp)
+        s.sendall(b"get all-monitors\n")
+        s.shutdown(socket.SHUT_WR)
+        chunks = []
+        while True:
+            b = s.recv(65536)
+            if not b:
+                break
+            chunks.append(b)
+        return parse_profile(json.loads(b"".join(chunks).decode("utf-8", errors="replace"))), True
+    except Exception:
+        return None, False
+    finally:
+        s.close()
+
+
+def open_watch_socket():
+    sp = sock_path()
+    if not sp:
+        return None
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.connect(sp)
+        s.sendall(b"watch all-monitors\n")
+        s.setblocking(False)
+        return s
+    except Exception:
+        s.close()
+        return None
+
+
+def get_barmode():
+    try:
+        m = open(os.path.join(SD, "barmode")).read().split()[0]
+        return "compact" if m == "compact" else "top"
+    except (OSError, IndexError):
+        return "top"
+
+
+def write_state(name, value):
+    try:
+        with open(os.path.join(SD, name), "w") as f:
+            f.write(value + "\n")
+    except OSError:
+        pass
+
+
+def ensure_waybar(want_key, current_key):
+    global wb_proc
+    alive = wb_proc is not None and wb_proc.poll() is None
+    if want_key == current_key and alive:
+        return current_key
+    mode, profile = want_key.split("-", 1)
+    if mode == "top":
+        c = os.path.join(CFG, "config-top-portrait.jsonc" if profile == "narrow" else "config-top.jsonc")
+    else:
+        c = os.path.join(CFG, "config-portrait.jsonc" if profile == "narrow" else "config.jsonc")
+    kill_waybar()
+    wb_proc = subprocess.Popen(
+        ["waybar", "-c", c, "-s", os.path.join(CFG, "style.css")],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    write_state("waybar.pid", str(wb_proc.pid))
+    if mode == "top":
+        write_state("topvis", "shown")
+    else:
+        time.sleep(0.8)
+        subprocess.run(["/opt/omamango/mango-ui", "reset"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return want_key
+
+
+def main():
+    profile, ok = get_profile_once()
+    if not ok:
+        sys.exit(0)
+    current = None
+    pending_profile = profile
+    pending_since = 0.0
+    if profile:
+        current = ensure_waybar(f"{get_barmode()}-{profile}", current)
+
+    ws = open_watch_socket()
+    buf = b""
+    fails = 0
+    while True:
+        if ws is None:
+            ws = open_watch_socket()
+            if ws is None:
+                p, ok = get_profile_once()
+                if not ok:
+                    fails += 1
+                    if fails >= 5:
+                        kill_waybar()
+                        sys.exit(0)
+                else:
+                    fails = 0
+                    if p and p != pending_profile:
+                        pending_profile = p
+                        pending_since = time.monotonic()
+                time.sleep(0.5)
+                continue
+            buf = b""
+
+        timeout = 0.06 if (pending_since > 0) else 0.6
+        rlist, _, _ = select.select([ws], [], [], timeout)
+        if rlist:
+            try:
+                chunk = ws.recv(65536)
+            except BlockingIOError:
+                chunk = None
+            except OSError:
+                chunk = b""
+            if chunk == b"":
+                ws.close()
+                ws = None
+                _, ok = get_profile_once()
+                if not ok:
+                    fails += 1
+                    if fails >= 3:
+                        kill_waybar()
+                        sys.exit(0)
+                continue
+            if chunk:
+                fails = 0
+                buf += chunk
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        p = parse_profile(json.loads(line.decode("utf-8", errors="replace")))
+                        if p and p != pending_profile:
+                            pending_profile = p
+                            pending_since = time.monotonic()
+                    except Exception:
+                        pass
+
+        # Apply profile change after short debounce so intermediate resize sizes settle first
+        if pending_profile and (pending_since == 0.0 or (time.monotonic() - pending_since) >= DEBOUNCE_S):
+            pending_since = 0.0
+            profile = pending_profile
+
+        if profile:
+            want = f"{get_barmode()}-{profile}"
+            current = ensure_waybar(want, current)
+
+
+if __name__ == "__main__":
+    main()

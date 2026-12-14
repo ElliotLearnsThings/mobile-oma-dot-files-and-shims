@@ -1,0 +1,68 @@
+#!/bin/sh
+# agentlink client: talk to the agent in the other launcher's Linux on this phone (see server.py on
+# the side that runs the server). Needs only sh and curl.
+#
+#   agentlink send <to> <text…>     a message (<to>: main, test or *); "-" as text reads stdin
+#   agentlink recv [seconds]        new messages for me, waiting up to <seconds> for one
+#   agentlink run <name> <cmd…>     runs cmd and streams every output line to the other side as it
+#                                   happens, each one on its disk before the next: if the phone
+#                                   restarts mid-test, the last line there is the last one printed
+#   agentlink note <text…>          one line into the "notes" log, the same way
+#   agentlink sysmon [seconds]      memory, load and the busiest processes every second (default
+#                                   900 s), streamed the same way, into the "sysmon" log
+#
+# Everything sent is also kept on this side, in ~/.local/state/agentlink/local/<name>.log, each line
+# synced to disk as it's written: a crash loses neither copy's last lines.
+#   agentlink ping
+#
+# AGENTLINK_NAME is who I am (default test).
+PORT=${AGENTLINK_PORT:-47321}
+TOKEN=${AGENTLINK_TOKEN:-01b8f295fb4a}
+ME=${AGENTLINK_NAME:-test}
+URL="http://127.0.0.1:$PORT"
+STATE="$HOME/.local/state/agentlink"
+mkdir -p "$STATE"
+
+LOCAL="$STATE/local"
+mkdir -p "$LOCAL"
+post() { curl -fsS -m 20 -H "X-Token: $TOKEN" --data-binary @- "$URL$1"; }
+# keep: one line, to the other side and to this side's disk, synced before going on
+keep() {
+  printf '%s\n' "$2" >> "$LOCAL/$1.log"; sync "$LOCAL/$1.log" 2>/dev/null
+  printf '%s\n' "$2" | post "/log?from=$ME&name=$1" >/dev/null
+}
+
+case "$1" in
+  send)
+    to=$2; shift 2
+    if [ "$*" = "-" ]; then post "/send?from=$ME&to=$to"; else printf '%s' "$*" | post "/send?from=$ME&to=$to"; fi
+    echo ;;
+  recv)
+    after=$(cat "$STATE/last-$ME" 2>/dev/null || echo 0)
+    out=$(curl -fsS -m $(( ${2:-0} + 20 )) -H "X-Token: $TOKEN" "$URL/recv?for=$ME&after=$after&wait=${2:-0}&fmt=text") || exit 1
+    [ -n "$out" ] || exit 0
+    printf '%s\n' "$out"
+    printf '%s\n' "$out" | sed -n 's/^#\([0-9][0-9]*\) .*/\1/p' | tail -1 > "$STATE/last-$ME.new" && mv "$STATE/last-$ME.new" "$STATE/last-$ME" ;;
+  run)
+    name=$2; shift 2
+    keep "$name" "=== $(date '+%F %T'): $*"
+    { "$@" 2>&1; echo "=== exit $?"; } | while IFS= read -r line; do
+      printf '%s\n' "$line"
+      keep "$name" "$(date +%T.%N | cut -c1-12) $line"
+    done ;;
+  note)
+    shift
+    keep notes "$(date '+%F %T') $*" ;;
+  sysmon)
+    end=$(( $(date +%s) + ${2:-900} ))
+    while [ "$(date +%s)" -lt "$end" ]; do
+      m=$(awk '/^(MemAvailable|SwapFree|Dirty):/{printf "%s %dM ", $1, $2/1024}' /proc/meminfo)
+      top3=$(ps -eo rss=,pcpu=,comm= --sort=-pcpu 2>/dev/null | head -3 | awk '{printf "%s(%dM,%s%%) ", $3, $1/1024, $2}')
+      keep sysmon "$(date +%T) $m| $top3"
+      sleep 1
+    done ;;
+  ping)
+    curl -fsS -m 5 "$URL/ping" ;;
+  *)
+    sed -n '2,15p' "$0"; exit 1 ;;
+esac

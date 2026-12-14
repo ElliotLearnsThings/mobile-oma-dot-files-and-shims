@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""mail-open <message-id> [--dry-run]: open one mail in the Gmail webapp.
+
+If a page tab of the webapp is already open on the debugging port, its location is
+changed over the DevTools websocket and its window is focused; otherwise the webapp is
+launched with the debugging port. Env: MAIL_OPEN_INBOX, MAIL_OPEN_ME, MAIL_OPEN_BASE,
+MAIL_OPEN_APP, MAIL_OPEN_CDP_PORT, MAIL_OPEN_LAUNCH (launcher program, for tests)."""
+import argparse, base64, hashlib, http.client, json, os, socket, struct, subprocess, sys, time
+from urllib.parse import quote, urlsplit
+
+H = os.path.expanduser("~")
+INBOX = os.environ.get("MAIL_OPEN_INBOX") or os.path.join(H, ".cache", "mail-tui", "inbox.json")
+ME = os.environ.get("MAIL_OPEN_ME") or os.path.join(H, ".config", "mail-tui", "me.json")
+BASE = os.environ.get("MAIL_OPEN_BASE") or "https://mail.google.com/mail/"
+APP = os.environ.get("MAIL_OPEN_APP") or "gmail"
+PORT = int(os.environ.get("MAIL_OPEN_CDP_PORT") or "9223")
+LAUNCH = os.environ.get("MAIL_OPEN_LAUNCH") or "/opt/omamango/webapps/webapp-launch"
+LOG = os.path.join(H, ".cache", "mail-open.log")
+TIMEOUT = 5.0
+GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+def log(msg):
+    print("mail-open: " + msg, file=sys.stderr)
+
+
+def read_json(path):
+    """Parsed JSON, or None if missing or unreadable (only the error type is logged)."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        log("cannot read %s (%s)" % (os.path.basename(path), type(e).__name__))
+        return None
+
+
+def find_message(msg_id):
+    data = read_json(INBOX)
+    msgs = data.get("messages") if isinstance(data, dict) else None
+    if not isinstance(msgs, list):
+        return None
+    for m in msgs:
+        if isinstance(m, dict) and m.get("id") is not None and str(m["id"]) == msg_id:
+            return m
+    return None
+
+
+def my_email():
+    data = read_json(ME)
+    email = data.get("email") if isinstance(data, dict) else None
+    return email.strip() if isinstance(email, str) and email.strip() else None
+
+
+def build_url(msg_id):
+    email = my_email()
+    m = find_message(msg_id)
+    if not email or m is None:
+        return BASE + "#inbox"
+    msgid = m.get("msgid")
+    msgid = "" if msgid is None else str(msgid)
+    if msgid:
+        q = "rfc822msgid:" + msgid
+    else:
+        frm = "" if m.get("from") is None else str(m.get("from"))
+        subj = "" if m.get("subject") is None else str(m.get("subject"))
+        q = "from:" + frm + " subject:(" + subj + ")"
+    return BASE + "?authuser=" + quote(email, safe="") + "#search/" + quote(q, safe="")
+
+
+def find_tab():
+    """websocket URL of a page tab whose url starts with the origin of BASE, or None."""
+    parts = urlsplit(BASE)
+    origin = parts.scheme + "://" + parts.netloc
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=2)
+        conn.request("GET", "/json")
+        resp = conn.getresponse()
+        if resp.status != 200:
+            return None
+        targets = json.loads(resp.read().decode("utf-8"))
+        conn.close()
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+    if not isinstance(targets, list):
+        return None
+    for t in targets:
+        if not isinstance(t, dict) or t.get("type") != "page":
+            continue
+        url, ws = t.get("url"), t.get("webSocketDebuggerUrl")
+        if isinstance(url, str) and url.startswith(origin) and isinstance(ws, str) and ws:
+            return ws
+    return None
+
+
+class WebSocket:
+    """Minimal RFC 6455 client: text frames out (masked), any frames in (fragments joined)."""
+
+    def __init__(self, ws_url, deadline):
+        self.deadline = deadline
+        parts = urlsplit(ws_url)
+        host, port = parts.hostname, parts.port or 80
+        path = parts.path or "/"
+        self.sock = socket.create_connection((host, port), timeout=max(0.1, deadline - time.monotonic()))
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.sock.sendall(("GET %s HTTP/1.1\r\nHost: %s:%d\r\nUpgrade: websocket\r\n"
+                           "Connection: Upgrade\r\nSec-WebSocket-Key: %s\r\n"
+                           "Sec-WebSocket-Version: 13\r\n\r\n" % (path, host, port, key)).encode())
+        self.buf = b""
+        head = self._read_until(b"\r\n\r\n")
+        lines = head.decode("latin-1").split("\r\n")
+        if " 101 " not in lines[0] + " ":
+            raise ConnectionError("websocket handshake refused")
+        accept = None
+        for line in lines[1:]:
+            if line.lower().startswith("sec-websocket-accept:"):
+                accept = line.split(":", 1)[1].strip()
+        want = base64.b64encode(hashlib.sha1((key + GUID).encode()).digest()).decode()
+        if accept != want:
+            raise ConnectionError("bad Sec-WebSocket-Accept")
+
+    def _settimeout(self):
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("no reply from the browser")
+        self.sock.settimeout(left)
+
+    def _recv(self, n):
+        while len(self.buf) < n:
+            self._settimeout()
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise ConnectionError("websocket closed")
+            self.buf += chunk
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def _read_until(self, marker):
+        while marker not in self.buf:
+            self._settimeout()
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise ConnectionError("connection closed during handshake")
+            self.buf += chunk
+        i = self.buf.index(marker) + len(marker)
+        head, self.buf = self.buf[:i], self.buf[i:]
+        return head
+
+    def _send_frame(self, opcode, payload):
+        n = len(payload)
+        if n < 126:
+            hdr = struct.pack("!BB", 0x80 | opcode, 0x80 | n)
+        elif n < 65536:
+            hdr = struct.pack("!BBH", 0x80 | opcode, 0x80 | 126, n)
+        else:
+            hdr = struct.pack("!BBQ", 0x80 | opcode, 0x80 | 127, n)
+        mask = os.urandom(4)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        self.sock.sendall(hdr + mask + masked)
+
+    def send_text(self, text):
+        self._send_frame(0x1, text.encode("utf-8"))
+
+    def recv_message(self):
+        """Next complete data message as text; pings are answered and ignored."""
+        parts = []
+        while True:
+            b1, b2 = self._recv(2)
+            fin, op, masked = b1 & 0x80, b1 & 0x0F, b2 & 0x80
+            n = b2 & 0x7F
+            if n == 126:
+                n = struct.unpack("!H", self._recv(2))[0]
+            elif n == 127:
+                n = struct.unpack("!Q", self._recv(8))[0]
+            mask = self._recv(4) if masked else None
+            payload = self._recv(n)
+            if mask:
+                payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+            if op == 0x9:
+                self._send_frame(0xA, payload)
+                continue
+            if op == 0xA:
+                continue
+            if op == 0x8:
+                raise ConnectionError("websocket closed by browser")
+            parts.append(payload)
+            if fin:
+                return b"".join(parts).decode("utf-8")
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def navigate_tab(ws_url, url):
+    """Set the tab's location and wait for the reply to id 1. True on success."""
+    deadline = time.monotonic() + TIMEOUT
+    ws = WebSocket(ws_url, deadline)
+    try:
+        ws.send_text(json.dumps({"id": 1, "method": "Runtime.evaluate",
+                                 "params": {"expression": "location.href=" + json.dumps(url)}}))
+        while True:
+            msg = json.loads(ws.recv_message())
+            if isinstance(msg, dict) and msg.get("id") == 1:
+                return True
+    finally:
+        ws.close()
+
+
+def focus_window():
+    try:
+        subprocess.run(["hyprctl", "dispatch", "focuswindow",
+                        "class:^chrome-.*-webapp-%s$" % APP],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def launch(url):
+    os.makedirs(os.path.dirname(LOG), exist_ok=True)
+    with open(LOG, "ab") as out:
+        subprocess.Popen([LAUNCH, APP, "--remote-debugging-port=%d" % PORT,
+                          "--remote-debugging-address=127.0.0.1", "--app=" + url],
+                         stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                         start_new_session=True)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Open a mail in the Gmail webapp.")
+    ap.add_argument("message_id")
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args()
+    url = build_url(args.message_id)
+    ws_url = find_tab()
+    mode = "cdp" if ws_url else "launch"
+    if args.dry_run:
+        print(json.dumps({"url": url, "mode": mode}))
+        return 0
+    if ws_url:
+        try:
+            navigate_tab(ws_url, url)
+        except (OSError, ValueError, TimeoutError, ConnectionError) as e:
+            log("cannot navigate the open tab (%s)" % type(e).__name__)
+            return 1
+        focus_window()
+        return 0
+    try:
+        launch(url)
+    except OSError as e:
+        log("cannot launch the webapp (%s)" % type(e).__name__)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

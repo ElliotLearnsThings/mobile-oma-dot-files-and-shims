@@ -1,0 +1,1214 @@
+#include <sys/timerfd.h>
+#include <cstdlib>
+#include <cstdio>
+#include <spawn.h>
+#include <string>
+// wl_touch positions are in the window's logical pixels; the output (and a real wl_pointer) use buffer pixels, which the
+// buffer shim makes OMAGBM_SCALE times larger. AQ_TOUCH_SCALE overrides.
+static double touchScale() {
+    static double s = [] { const char* e = getenv("AQ_TOUCH_SCALE"); if (!e) e = getenv("OMAGBM_SCALE"); double v = e ? atof(e) : 1.0; return v >= 1.0 ? v : 1.0; }();
+    return s;
+}
+// Touch regions: rectangles (physical output px, "x0 y0 x1 y1" per line) in $AQ_TOUCH_REGIONS or
+// $XDG_RUNTIME_DIR/oma-touch-regions, written by whatever knows where an on-screen keyboard is. A finger that lands inside
+// one is passed to the compositor as a real touch (several fingers at once), everything else is emulated as a mouse.
+static bool inTouchRegion(double x, double y) {
+    const char* f = getenv("AQ_TOUCH_REGIONS");
+    std::string path = f ? f : (getenv("XDG_RUNTIME_DIR") ? std::string(getenv("XDG_RUNTIME_DIR")) + "/oma-touch-regions" : "");
+    if (path.empty())
+        return false;
+    FILE* fp = fopen(path.c_str(), "r");
+    if (!fp)
+        return false;
+    double x0, y0, x1, y1;
+    bool   in = false;
+    while (fscanf(fp, "%lf %lf %lf %lf", &x0, &y0, &x1, &y1) == 4)
+        if (x >= x0 && x < x1 && y >= y0 && y < y1)
+            in = true;
+    fclose(fp);
+    return in;
+}
+static void tdbg(const char* f, double a=0, double b=0, double c=0) { if (!getenv("AQ_TOUCH_DEBUG")) return; fprintf(stderr, "AQT "); fprintf(stderr, f, a, b, c); fputc(10, stderr); }
+#include <unistd.h>
+#include <cmath>
+#include <algorithm>
+#include <aquamarine/backend/Wayland.hpp>
+#include <wayland.hpp>
+#include <xdg-shell.hpp>
+#include "Shared.hpp"
+#include "FormatUtils.hpp"
+#include <chrono>
+#include <cstring>
+#include <xf86drm.h>
+#include <gbm.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+using namespace Aquamarine;
+using namespace Hyprutils::Memory;
+using namespace Hyprutils::Math;
+#define SP CSharedPointer
+
+static std::pair<int, std::string> openExclusiveShm() {
+    // Only absolute paths can be shared across different shm_open() calls
+    srand(time(nullptr));
+    std::string name = std::format("/aq{:x}", rand() % RAND_MAX);
+
+    for (size_t i = 0; i < 69; ++i) {
+        int fd = shm_open(name.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+        if (fd >= 0)
+            return {fd, name};
+    }
+
+    return {-1, ""};
+}
+
+static int allocateSHMFile(size_t len) {
+    auto [fd, name] = openExclusiveShm();
+    if (fd < 0)
+        return -1;
+
+    shm_unlink(name.c_str());
+
+    int ret;
+    do {
+        ret = ftruncate(fd, len);
+    } while (ret < 0 && errno == EINTR);
+
+    if (ret < 0) {
+        close(fd);
+        return -1;
+    }
+
+    return fd;
+}
+
+wl_shm_format shmFormatFromDRM(uint32_t drmFormat) {
+    switch (drmFormat) {
+        case DRM_FORMAT_XRGB8888: return WL_SHM_FORMAT_XRGB8888;
+        case DRM_FORMAT_ARGB8888: return WL_SHM_FORMAT_ARGB8888;
+        default: return (wl_shm_format)drmFormat;
+    }
+
+    return (wl_shm_format)drmFormat;
+}
+
+Aquamarine::CWaylandBackend::~CWaylandBackend() {
+    outputs.clear();
+    keyboards.clear();
+    pointers.clear();
+    idleCallbacks.clear();
+
+    waylandState.dmabufFeedback.reset();
+    waylandState.dmabuf.reset();
+    waylandState.shm.reset();
+    waylandState.compositor.reset();
+    waylandState.xdg.reset();
+    waylandState.seat.reset();
+    waylandState.registry.reset();
+
+    if (waylandState.display) {
+        wl_display_disconnect(waylandState.display);
+        waylandState.display = nullptr;
+    }
+
+    if (drmState.fd >= 0) {
+        close(drmState.fd);
+        drmState.fd = -1;
+    }
+}
+
+eBackendType Aquamarine::CWaylandBackend::type() {
+    return AQ_BACKEND_WAYLAND;
+}
+
+Aquamarine::CWaylandBackend::CWaylandBackend(SP<CBackend> backend_) : backend(backend_) {
+    ;
+}
+
+bool Aquamarine::CWaylandBackend::start() {
+    backend->log(AQ_LOG_DEBUG, "Starting the Wayland backend!");
+
+    waylandState.display = wl_display_connect(nullptr);
+
+    if (!waylandState.display) {
+        backend->log(AQ_LOG_ERROR, "Wayland backend cannot start: wl_display_connect failed (is a wayland compositor running?)");
+        return false;
+    }
+
+    auto XDGCURRENTDESKTOP = getenv("XDG_CURRENT_DESKTOP");
+    backend->log(AQ_LOG_DEBUG, std::format("Connected to a wayland compositor: {}", (XDGCURRENTDESKTOP ? XDGCURRENTDESKTOP : "unknown (XDG_CURRENT_DEKSTOP unset?)")));
+
+    waylandState.registry = makeShared<CCWlRegistry>((wl_proxy*)wl_display_get_registry(waylandState.display));
+
+    backend->log(AQ_LOG_DEBUG, std::format("Got registry at 0x{:x}", (uintptr_t)waylandState.registry->resource()));
+
+    waylandState.registry->setGlobal([this](CCWlRegistry* r, uint32_t id, const char* name, uint32_t version) {
+        TRACE(backend->log(AQ_LOG_TRACE, std::format(" | received global: {} (version {}) with id {}", name, version, id)));
+
+        const std::string NAME = name;
+
+        if (NAME == "wl_seat") {
+            TRACE(backend->log(AQ_LOG_TRACE, std::format("  > binding to global: {} (version {}) with id {}", name, 9, id)));
+            waylandState.seat = makeShared<CCWlSeat>((wl_proxy*)wl_registry_bind((wl_registry*)waylandState.registry->resource(), id, &wl_seat_interface, 9));
+            initSeat();
+        } else if (NAME == "xdg_wm_base") {
+            TRACE(backend->log(AQ_LOG_TRACE, std::format("  > binding to global: {} (version {}) with id {}", name, 6, id)));
+            waylandState.xdg = makeShared<CCXdgWmBase>((wl_proxy*)wl_registry_bind((wl_registry*)waylandState.registry->resource(), id, &xdg_wm_base_interface, 6));
+            initShell();
+        } else if (NAME == "wl_compositor") {
+            TRACE(backend->log(AQ_LOG_TRACE, std::format("  > binding to global: {} (version {}) with id {}", name, 6, id)));
+            waylandState.compositor = makeShared<CCWlCompositor>((wl_proxy*)wl_registry_bind((wl_registry*)waylandState.registry->resource(), id, &wl_compositor_interface, 6));
+        } else if (NAME == "wl_shm") {
+            TRACE(backend->log(AQ_LOG_TRACE, std::format("  > binding to global: {} (version {}) with id {}", name, 1, id)));
+            waylandState.shm = makeShared<CCWlShm>((wl_proxy*)wl_registry_bind((wl_registry*)waylandState.registry->resource(), id, &wl_shm_interface, 1));
+        } else if (NAME == "zwp_linux_dmabuf_v1") {
+            TRACE(backend->log(AQ_LOG_TRACE, std::format("  > binding to global: {} (version {}) with id {}", name, 4, id)));
+            waylandState.dmabuf =
+                makeShared<CCZwpLinuxDmabufV1>((wl_proxy*)wl_registry_bind((wl_registry*)waylandState.registry->resource(), id, &zwp_linux_dmabuf_v1_interface, 4));
+            if (!initDmabuf()) {
+                backend->log(AQ_LOG_ERROR, "Wayland backend cannot start: zwp_linux_dmabuf_v1 init failed");
+                waylandState.dmabufFailed = true;
+            }
+        }
+    });
+    waylandState.registry->setGlobalRemove([this](CCWlRegistry* r, uint32_t id) { backend->log(AQ_LOG_DEBUG, std::format("Global {} removed", id)); });
+
+    wl_display_roundtrip(waylandState.display);
+
+    if (!waylandState.xdg || !waylandState.compositor || !waylandState.seat || !waylandState.dmabuf || waylandState.dmabufFailed || !waylandState.shm) {
+        backend->log(AQ_LOG_ERROR, "Wayland backend cannot start: Missing protocols");
+        return false;
+    }
+
+    dispatchEvents();
+
+    createOutput();
+
+    return true;
+}
+
+int Aquamarine::CWaylandBackend::drmFD() {
+    return drmState.fd;
+}
+
+int Aquamarine::CWaylandBackend::drmRenderNodeFD() {
+    // creation already attempts to use the rendernode, so just return same fd as drmFD().
+    return drmState.fd;
+}
+
+bool Aquamarine::CWaylandBackend::createOutput(const std::string& szName) {
+    std::string name = szName;
+    if (name.empty()) {
+        // skip past any auto-name slots already claimed by an explicit createOutput,
+        // so we never hand out a duplicate WAYLAND-N (see #185).
+        do {
+            name = std::format("WAYLAND-{}", ++lastOutputID);
+        } while (std::ranges::any_of(outputs, [&name](const auto& o) { return o->name == name; }));
+    } else if (std::ranges::any_of(outputs, [&name](const auto& o) { return o->name == name; })) {
+        backend->log(AQ_LOG_ERROR, std::format("Wayland: refusing to create output {}, name already in use", name));
+        return false;
+    }
+
+    auto o  = outputs.emplace_back(SP<CWaylandOutput>(new CWaylandOutput(name, self)));
+    o->self = o;
+    if (backend->ready)
+        o->swapchain = CSwapchain::create(backend->primaryAllocator, self.lock());
+    // Start the configure handshake even when there is no other host traffic.
+    wl_display_flush(waylandState.display);
+    return true;
+}
+
+std::vector<Hyprutils::Memory::CSharedPointer<SPollFD>> Aquamarine::CWaylandBackend::pollFDs() {
+    if (!waylandState.display)
+        return {};
+
+    std::vector<Hyprutils::Memory::CSharedPointer<SPollFD>> r = {makeShared<SPollFD>(wl_display_get_fd(waylandState.display), [this]() { dispatchEvents(); })};
+    if (!getenv("AQ_NO_TOUCH")) {
+        if (touchTimerFd < 0)
+            touchTimerFd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+        if (touchTimerFd >= 0)
+            r.emplace_back(makeShared<SPollFD>(touchTimerFd, [this]() {
+                uint64_t n;
+                while (read(touchTimerFd, &n, sizeof(n)) > 0)
+                    ;
+                if (touchState == TOUCH_PENDING)
+                    touchPress(touchTimeMs + 50);
+            }));
+    }
+    return r;
+}
+
+void Aquamarine::CWaylandBackend::touchMetrics(double& cx, double& cy, double& spread) {
+    cx = cy = spread = 0;
+    if (fingers.empty())
+        return;
+    for (auto const& [id, f] : fingers) {
+        cx += f.x;
+        cy += f.y;
+    }
+    cx /= fingers.size();
+    cy /= fingers.size();
+    for (auto const& [id, f] : fingers)
+        spread += std::hypot(f.x - cx, f.y - cy);
+    spread /= fingers.size();
+}
+
+void Aquamarine::CWaylandBackend::touchWarp(uint32_t timeMs, double x, double y) {
+    const auto o = focusedOutput.lock();
+    tdbg("warp %.0f %.0f out=%.0f", x, y, o ? 1.0 : 0.0);
+    if (pointers.empty() || !o || o->waylandState.surfaceSize.x <= 0 || o->waylandState.surfaceSize.y <= 0)
+        return;
+    pointers[0]->events.warp.emit(IPointer::SWarpEvent{.timeMs = timeMs, .absolute = Vector2D{x, y} / o->waylandState.surfaceSize, .output = SP<IOutput>(o)});
+    pointers[0]->events.frame.emit();
+}
+
+void Aquamarine::CWaylandBackend::touchPress(uint32_t timeMs) {
+    if (touchState != TOUCH_PENDING || pointers.empty())
+        return;
+    tdbg("press ptrs=%.0f", (double)pointers.size());
+    touchState = TOUCH_PRESSED;
+    itimerspec off{};
+    timerfd_settime(touchTimerFd, 0, &off, nullptr);
+    pointers[0]->events.button.emit(IPointer::SButtonEvent{.timeMs = timeMs, .button = 0x110 /* BTN_LEFT */, .pressed = true});
+    pointers[0]->events.frame.emit();
+}
+
+void Aquamarine::CWaylandBackend::touchRelease(uint32_t timeMs) {
+    if (touchState == TOUCH_PRESSED && !pointers.empty()) {
+        pointers[0]->events.button.emit(IPointer::SButtonEvent{.timeMs = timeMs, .button = 0x110, .pressed = false});
+        pointers[0]->events.frame.emit();
+    }
+    itimerspec off{};
+    timerfd_settime(touchTimerFd, 0, &off, nullptr);
+    touchState = TOUCH_IDLE;
+}
+
+void Aquamarine::CWaylandBackend::initTouch() {
+    touch->setDown([this](CCWlTouch* r, uint32_t serial, uint32_t timeMs, wl_proxy* surface, int32_t id, wl_fixed_t x, wl_fixed_t y) {
+        for (auto const& o : outputs) {
+            if (o->waylandState.surface->resource() == surface) {
+                focusedOutput = o;
+                break;
+            }
+        }
+        const double px = wl_fixed_to_double(x) * touchScale(), py = wl_fixed_to_double(y) * touchScale();
+        tdbg("down %.0f %.0f id=%.0f", px, py, (double)id);
+        if (touchDevice && focusedOutput.lock() && focusedOutput.lock()->waylandState.surfaceSize.x > 0 && inTouchRegion(px, py)) {
+            fwdFingers[id] = STouchFinger{px, py, px, py};
+            touchDevice->events.down.emit(ITouch::SDownEvent{.timeMs = timeMs, .touchID = id, .pos = Vector2D{px, py} / focusedOutput.lock()->waylandState.surfaceSize});
+            touchDevice->events.frame.emit();
+            return;
+        }
+        fingers[id] = STouchFinger{px, py, px, py};
+        if (fingers.size() == 1) {
+            touchState  = TOUCH_PENDING;
+            touchTimeMs = timeMs;
+            touchLastX = px;
+            touchLastY = py;
+            touchWarp(timeMs, px, py);
+            itimerspec its{};
+            its.it_value.tv_nsec = 50 * 1000 * 1000;
+            timerfd_settime(touchTimerFd, 0, &its, nullptr);
+        } else if (fingers.size() == 3 && touchState != TOUCH_GESTURE && !pointers.empty()) {
+            if (touchState == TOUCH_SCROLL) {
+                pointers[0]->events.axis.emit(IPointer::SAxisEvent{.timeMs = timeMs, .axis = IPointer::AQ_POINTER_AXIS_VERTICAL, .source = IPointer::AQ_POINTER_AXIS_SOURCE_FINGER, .delta = 0});
+                pointers[0]->events.frame.emit();
+            }
+            touchRelease(timeMs); // lets go of a held button (a drag turns into the gesture)
+            itimerspec off{};
+            timerfd_settime(touchTimerFd, 0, &off, nullptr);
+            touchState  = TOUCH_GESTURE;
+            gestureMode = 0;
+            gT0         = timeMs;
+            touchMetrics(gX0, gY0, gS0);
+            gX = gX0;
+            gY = gY0;
+            if (gS0 < 1)
+                gS0 = 1;
+            tdbg("gesture start %.0f %.0f", gX0, gY0);
+        } else if (fingers.size() == 2 && touchState == TOUCH_PENDING) {
+            touchState = TOUCH_SCROLL; // the second finger came before the first one pressed: a scroll, no click
+            itimerspec off{};
+            timerfd_settime(touchTimerFd, 0, &off, nullptr);
+        }
+    });
+
+    touch->setMotion([this](CCWlTouch* r, uint32_t timeMs, int32_t id, wl_fixed_t x, wl_fixed_t y) {
+        if (auto ft = fwdFingers.find(id); ft != fwdFingers.end()) {
+            const auto   o  = focusedOutput.lock();
+            const double qx = wl_fixed_to_double(x) * touchScale(), qy = wl_fixed_to_double(y) * touchScale();
+            if (!o || !touchDevice || o->waylandState.surfaceSize.x <= 0)
+                return;
+            // fill the gap between two samples (a swipe keyboard needs every key the finger crossed)
+            static const double step = [] { const char* e = getenv("AQ_TOUCH_STEP"); double v = e ? atof(e) : 12.0; return v >= 2.0 ? v : 12.0; }();
+            const double len = std::hypot(qx - ft->second.x, qy - ft->second.y);
+            const int    n   = std::min(64, (int)std::ceil(len / step));
+            for (int i = 1; i <= n; i++) {
+                const double ix = ft->second.x + (qx - ft->second.x) * i / n, iy = ft->second.y + (qy - ft->second.y) * i / n;
+                touchDevice->events.move.emit(ITouch::SMotionEvent{.timeMs = timeMs, .touchID = id, .pos = Vector2D{ix, iy} / o->waylandState.surfaceSize});
+            }
+            touchDevice->events.frame.emit();
+            ft->second.x = qx;
+            ft->second.y = qy;
+            return;
+        }
+        auto it = fingers.find(id);
+        if (it == fingers.end())
+            return;
+        const double px = wl_fixed_to_double(x) * touchScale(), py = wl_fixed_to_double(y) * touchScale();
+        const double dx = px - it->second.x, dy = py - it->second.y;
+        it->second.x = px;
+        it->second.y = py;
+        if (touchState == TOUCH_GESTURE) {
+            if (fingers.size() < 3 || pointers.empty() || gestureMode == 3)
+                return;
+            double cx, cy, s;
+            touchMetrics(cx, cy, s);
+            if (gestureMode == 0) {
+                const double move = std::hypot(cx - gX0, cy - gY0), grow = std::fabs(s - gS0);
+                if (std::max(move, grow) < 28)
+                    return;
+                if (grow > move * 0.8) {
+                    gestureMode = 2;
+                    pointers[0]->events.pinchBegin.emit(IPointer::SPinchBeginEvent{.timeMs = timeMs, .fingers = 3});
+                } else {
+                    gestureMode = 1;
+                    pointers[0]->events.swipeBegin.emit(IPointer::SSwipeBeginEvent{.timeMs = timeMs, .fingers = 3});
+                }
+                tdbg("gesture mode %.0f", (double)gestureMode);
+            }
+            if (gestureMode == 1)
+                pointers[0]->events.swipeUpdate.emit(IPointer::SSwipeUpdateEvent{.timeMs = timeMs, .fingers = 3, .delta = Vector2D{cx - gX, cy - gY}});
+            else
+                pointers[0]->events.pinchUpdate.emit(IPointer::SPinchUpdateEvent{.timeMs = timeMs, .fingers = 3, .delta = Vector2D{cx - gX, cy - gY}, .scale = s / gS0, .rotation = 0.0});
+            pointers[0]->events.frame.emit();
+            gX = cx;
+            gY = cy;
+            return;
+        }
+        if (touchState == TOUCH_SCROLL) {
+            if (fingers.size() < 2 || pointers.empty())
+                return;
+            // the two fingers' average movement, natural direction (content follows the fingers); each finger
+            // contributes half, so a finger's share of the average is what it moved
+            const double sx = dx / 2, sy = dy / 2;
+            if (sy != 0)
+                pointers[0]->events.axis.emit(IPointer::SAxisEvent{.timeMs = timeMs, .axis = IPointer::AQ_POINTER_AXIS_VERTICAL, .source = IPointer::AQ_POINTER_AXIS_SOURCE_FINGER, .delta = -sy});
+            if (sx != 0)
+                pointers[0]->events.axis.emit(IPointer::SAxisEvent{.timeMs = timeMs, .axis = IPointer::AQ_POINTER_AXIS_HORIZONTAL, .source = IPointer::AQ_POINTER_AXIS_SOURCE_FINGER, .delta = -sx});
+            pointers[0]->events.frame.emit();
+            return;
+        }
+        if (fingers.size() != 1)
+            return;
+        if (touchState == TOUCH_PENDING && std::hypot(px - it->second.x0, py - it->second.y0) > 8)
+            touchPress(timeMs);
+        if (touchState == TOUCH_PRESSED) {
+            // A finger crosses several keys between two touch samples; a swipe keyboard only sees the positions it is
+            // told about, so fill the gap with a pointer position every ~12 px (AQ_TOUCH_STEP) along the line.
+            static const double step = [] { const char* e = getenv("AQ_TOUCH_STEP"); double v = e ? atof(e) : 12.0; return v >= 2.0 ? v : 12.0; }();
+            const double len = std::hypot(px - touchLastX, py - touchLastY);
+            const int    n   = std::min(64, (int)std::ceil(len / step));
+            for (int i = 1; i < n; i++)
+                touchWarp(timeMs, touchLastX + (px - touchLastX) * i / n, touchLastY + (py - touchLastY) * i / n);
+            touchWarp(timeMs, px, py);
+        }
+        touchLastX = px;
+        touchLastY = py;
+    });
+
+    touch->setUp([this](CCWlTouch* r, uint32_t serial, uint32_t timeMs, int32_t id) {
+        if (fwdFingers.erase(id)) {
+            if (touchDevice) {
+                touchDevice->events.up.emit(ITouch::SUpEvent{.timeMs = timeMs, .touchID = id});
+                touchDevice->events.frame.emit();
+            }
+            return;
+        }
+        fingers.erase(id);
+        if (touchState == TOUCH_GESTURE && fingers.size() < 3 && gestureMode == 0 && timeMs - gT0 < 300) {
+            // three fingers down and up without moving: a tap; two in a row (within 450 ms) run $AQ_TAP3_CMD
+            if (lastTap3Ms && timeMs - lastTap3Ms < 450) {
+                lastTap3Ms = 0;
+                if (const char* cmd = getenv("AQ_TAP3_CMD")) {
+                    const char* argv[] = {"/bin/sh", "-c", cmd, nullptr};
+                    pid_t       pid;
+                    posix_spawn(&pid, "/bin/sh", nullptr, nullptr, (char* const*)argv, environ);
+                }
+            } else
+                lastTap3Ms = timeMs;
+            gestureMode = 3; // counted once; the other two fingers lifting are nothing
+        }
+        if (touchState == TOUCH_GESTURE && fingers.size() < 3 && gestureMode != 3 && !pointers.empty()) {
+            if (gestureMode == 1)
+                pointers[0]->events.swipeEnd.emit(IPointer::SSwipeEndEvent{.timeMs = timeMs, .cancelled = false});
+            else if (gestureMode == 2)
+                pointers[0]->events.pinchEnd.emit(IPointer::SPinchEndEvent{.timeMs = timeMs, .cancelled = false});
+            if (gestureMode)
+                pointers[0]->events.frame.emit();
+            gestureMode = 3; // the remaining fingers do nothing until all are up
+        }
+        if (!fingers.empty())
+            return;
+        if (touchState == TOUCH_PENDING)
+            touchPress(timeMs);
+        if (touchState == TOUCH_SCROLL && !pointers.empty()) {
+            pointers[0]->events.axis.emit(IPointer::SAxisEvent{.timeMs = timeMs, .axis = IPointer::AQ_POINTER_AXIS_VERTICAL, .source = IPointer::AQ_POINTER_AXIS_SOURCE_FINGER, .delta = 0});
+            pointers[0]->events.frame.emit();
+        }
+        touchRelease(timeMs);
+    });
+
+    touch->setCancel([this](CCWlTouch* r) {
+        for (auto const& [fid, f] : fwdFingers)
+            if (touchDevice)
+                touchDevice->events.cancel.emit(ITouch::SCancelEvent{.timeMs = touchTimeMs, .touchID = fid});
+        fwdFingers.clear();
+        fingers.clear();
+        touchRelease(touchTimeMs);
+    });
+    touch->setFrame([](CCWlTouch* r) {});
+    touch->setShape([](CCWlTouch* r, int32_t id, wl_fixed_t major, wl_fixed_t minor) {});
+    touch->setOrientation([](CCWlTouch* r, int32_t id, wl_fixed_t o) {});
+}
+
+bool Aquamarine::CWaylandBackend::dispatchEvents() {
+    wl_display_flush(waylandState.display);
+
+    if (wl_display_prepare_read(waylandState.display) == 0) {
+        wl_display_read_events(waylandState.display);
+        wl_display_dispatch_pending(waylandState.display);
+    } else
+        wl_display_dispatch(waylandState.display);
+
+    int ret = 0;
+    do {
+        ret = wl_display_dispatch_pending(waylandState.display);
+        wl_display_flush(waylandState.display);
+    } while (ret > 0);
+
+    // dispatch frames
+    if (backend->ready) {
+        for (auto const& f : idleCallbacks) {
+            f();
+        }
+        idleCallbacks.clear();
+    }
+
+    return true;
+}
+
+uint32_t Aquamarine::CWaylandBackend::capabilities() {
+    return AQ_BACKEND_CAPABILITY_POINTER;
+}
+
+bool Aquamarine::CWaylandBackend::setCursor(Hyprutils::Memory::CSharedPointer<IBuffer> buffer, const Hyprutils::Math::Vector2D& hotspot) {
+    // TODO:
+    return true;
+}
+
+void Aquamarine::CWaylandBackend::onReady() {
+    const auto OUTPUTS = outputs;
+    for (auto const& o : OUTPUTS) {
+        if (std::ranges::find(outputs, o) == outputs.end())
+            continue;
+
+        o->swapchain = CSwapchain::create(backend->primaryAllocator, self.lock());
+        if (!o->swapchain) {
+            backend->log(AQ_LOG_ERROR, std::format("Output {} failed: swapchain creation failed", o->name));
+            continue;
+        }
+        o->applyConfigure();
+    }
+}
+
+Aquamarine::CWaylandKeyboard::CWaylandKeyboard(SP<CCWlKeyboard> keyboard_, Hyprutils::Memory::CWeakPointer<CWaylandBackend> backend_) : keyboard(keyboard_), backend(backend_) {
+    if (!keyboard->resource())
+        return;
+
+    backend->backend->log(AQ_LOG_DEBUG, "New wayland keyboard wl_keyboard");
+
+    keyboard->setKey([this](CCWlKeyboard* r, uint32_t serial, uint32_t timeMs, uint32_t key, wl_keyboard_key_state state) {
+        events.key.emit(SKeyEvent{
+            .timeMs  = timeMs,
+            .key     = key,
+            .pressed = state == WL_KEYBOARD_KEY_STATE_PRESSED,
+        });
+    });
+
+    keyboard->setModifiers([this](CCWlKeyboard* r, uint32_t serial, uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group) {
+        events.modifiers.emit(SModifiersEvent{
+            .depressed = depressed,
+            .latched   = latched,
+            .locked    = locked,
+            .group     = group,
+        });
+    });
+}
+
+Aquamarine::CWaylandKeyboard::~CWaylandKeyboard() {
+    ;
+}
+
+const std::string& Aquamarine::CWaylandKeyboard::getName() {
+    return name;
+}
+
+Aquamarine::CWaylandPointer::CWaylandPointer(SP<CCWlPointer> pointer_, Hyprutils::Memory::CWeakPointer<CWaylandBackend> backend_) : pointer(pointer_), backend(backend_) {
+    if (!pointer->resource())
+        return;
+
+    backend->backend->log(AQ_LOG_DEBUG, "New wayland pointer wl_pointer");
+
+    pointer->setMotion([this](CCWlPointer* r, uint32_t timeMs, wl_fixed_t x, wl_fixed_t y) { emitWarp(timeMs, x, y); });
+
+    pointer->setEnter([this](CCWlPointer* r, uint32_t serial, wl_proxy* surface, wl_fixed_t x, wl_fixed_t y) {
+        backend->lastEnterSerial = serial;
+
+        for (auto const& o : backend->outputs) {
+            if (o->waylandState.surface->resource() != surface)
+                continue;
+
+            backend->focusedOutput = o;
+            backend->backend->log(AQ_LOG_DEBUG, std::format("[wayland] focus changed: {}", o->name));
+            o->onEnter(pointer, serial);
+            emitWarp(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(), x, y);
+            break;
+        }
+    });
+
+    pointer->setLeave([this](CCWlPointer* r, uint32_t serial, wl_proxy* surface) {
+        for (auto const& o : backend->outputs) {
+            if (o->waylandState.surface->resource() != surface)
+                continue;
+
+            o->cursorState.serial = 0;
+            if (backend->focusedOutput.lock() == o)
+                backend->focusedOutput = {};
+            break;
+        }
+    });
+
+    pointer->setButton([this](CCWlPointer* r, uint32_t serial, uint32_t timeMs, uint32_t button, wl_pointer_button_state state) {
+        events.button.emit(SButtonEvent{
+            .timeMs  = timeMs,
+            .button  = button,
+            .pressed = state == WL_POINTER_BUTTON_STATE_PRESSED,
+        });
+    });
+
+    pointer->setAxis([this](CCWlPointer* r, uint32_t timeMs, wl_pointer_axis axis, wl_fixed_t value) {
+        events.axis.emit(SAxisEvent{
+            .timeMs = timeMs,
+            .axis   = axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL ? IPointer::AQ_POINTER_AXIS_HORIZONTAL : IPointer::AQ_POINTER_AXIS_VERTICAL,
+            .delta  = wl_fixed_to_double(value),
+        });
+    });
+
+    pointer->setFrame([this](CCWlPointer* r) { events.frame.emit(); });
+}
+
+void Aquamarine::CWaylandPointer::emitWarp(uint32_t timeMs, wl_fixed_t x, wl_fixed_t y) {
+    const auto output = backend->focusedOutput.lock();
+    if (!output || output->waylandState.surfaceSize.x <= 0 || output->waylandState.surfaceSize.y <= 0)
+        return;
+
+    events.warp.emit(SWarpEvent{
+        .timeMs   = timeMs,
+        .absolute = Vector2D{wl_fixed_to_double(x), wl_fixed_to_double(y)} / output->waylandState.surfaceSize,
+        .output   = SP<IOutput>(output),
+    });
+}
+
+Aquamarine::CWaylandPointer::~CWaylandPointer() {
+    ;
+}
+
+const std::string& Aquamarine::CWaylandPointer::getName() {
+    return name;
+}
+
+void Aquamarine::CWaylandBackend::initSeat() {
+    waylandState.seat->setCapabilities([this](CCWlSeat* r, wl_seat_capability cap) {
+        const bool HAS_KEYBOARD = ((uint32_t)cap) & WL_SEAT_CAPABILITY_KEYBOARD;
+        const bool HAS_POINTER  = ((uint32_t)cap) & WL_SEAT_CAPABILITY_POINTER;
+
+        if (HAS_KEYBOARD && keyboards.empty()) {
+            auto k = keyboards.emplace_back(makeShared<CWaylandKeyboard>(makeShared<CCWlKeyboard>(waylandState.seat->sendGetKeyboard()), self));
+            idleCallbacks.emplace_back([this, k]() { backend->events.newKeyboard.emit(SP<IKeyboard>(k)); });
+        } else if (!HAS_KEYBOARD && !keyboards.empty())
+            keyboards.clear();
+
+        if (HAS_POINTER && pointers.empty()) {
+            auto p = pointers.emplace_back(makeShared<CWaylandPointer>(makeShared<CCWlPointer>(waylandState.seat->sendGetPointer()), self));
+            idleCallbacks.emplace_back([this, p]() { backend->events.newPointer.emit(SP<IPointer>(p)); });
+        } else if (!HAS_POINTER && !pointers.empty())
+            pointers.clear();
+
+        if (((uint32_t)cap) & WL_SEAT_CAPABILITY_TOUCH && !touch && !getenv("AQ_NO_TOUCH")) {
+            tdbg("bind touch");
+            touch = makeShared<CCWlTouch>(waylandState.seat->sendGetTouch());
+            initTouch();
+            touchDevice = makeShared<CWaylandTouch>();
+            idleCallbacks.emplace_back([this]() { backend->events.newTouch.emit(SP<ITouch>(touchDevice)); });
+        }
+    });
+}
+
+void Aquamarine::CWaylandBackend::initShell() {
+    waylandState.xdg->setPing([](CCXdgWmBase* r, uint32_t serial) { r->sendPong(serial); });
+}
+
+bool Aquamarine::CWaylandBackend::initDmabuf() {
+    waylandState.dmabufFeedback = makeShared<CCZwpLinuxDmabufFeedbackV1>(waylandState.dmabuf->sendGetDefaultFeedback());
+    if (!waylandState.dmabufFeedback) {
+        backend->log(AQ_LOG_ERROR, "initDmabuf: failed to get default feedback");
+        return false;
+    }
+
+    waylandState.dmabufFeedback->setDone([this](CCZwpLinuxDmabufFeedbackV1* r) {
+        // no-op
+        backend->log(AQ_LOG_DEBUG, "zwp_linux_dmabuf_v1: Got done");
+    });
+
+    waylandState.dmabufFeedback->setMainDevice([this](CCZwpLinuxDmabufFeedbackV1* r, wl_array* deviceArr) {
+        backend->log(AQ_LOG_DEBUG, "zwp_linux_dmabuf_v1: Got main device");
+
+        dev_t device;
+        ASSERT(deviceArr->size == sizeof(device));
+        memcpy(&device, deviceArr->data, sizeof(device));
+
+        drmDevice* drmDev;
+        if (drmGetDeviceFromDevId(device, /* flags */ 0, &drmDev) != 0) {
+            backend->log(AQ_LOG_ERROR, "zwp_linux_dmabuf_v1: drmGetDeviceFromDevId failed");
+            return;
+        }
+
+        const char* name = nullptr;
+        if (drmDev->available_nodes & (1 << DRM_NODE_RENDER))
+            name = drmDev->nodes[DRM_NODE_RENDER];
+        else {
+            // Likely a split display/render setup. Pick the primary node and hope
+            // Mesa will open the right render node under-the-hood.
+            ASSERT(drmDev->available_nodes & (1 << DRM_NODE_PRIMARY));
+            name = drmDev->nodes[DRM_NODE_PRIMARY];
+            backend->log(AQ_LOG_WARNING, "zwp_linux_dmabuf_v1: DRM device has no render node, using primary.");
+        }
+
+        if (!name) {
+            backend->log(AQ_LOG_ERROR, "zwp_linux_dmabuf_v1: no node name");
+            drmFreeDevice(&drmDev);
+            return;
+        }
+
+        drmState.nodeName = name;
+
+        drmFreeDevice(&drmDev);
+
+        backend->log(AQ_LOG_DEBUG, std::format("zwp_linux_dmabuf_v1: Got node {}", drmState.nodeName));
+    });
+
+    waylandState.dmabufFeedback->setFormatTable([this](CCZwpLinuxDmabufFeedbackV1* r, int32_t fd, uint32_t size) {
+#pragma pack(push, 1)
+        struct wlDrmFormatMarshalled {
+            uint32_t drmFormat;
+            char     pad[4];
+            uint64_t modifier;
+        };
+#pragma pack(pop)
+        static_assert(sizeof(wlDrmFormatMarshalled) == 16);
+
+        auto formatTable = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (formatTable == MAP_FAILED) {
+            backend->log(AQ_LOG_ERROR, std::format("zwp_linux_dmabuf_v1: Failed to mmap the format table"));
+            return;
+        }
+
+        const auto FORMATS = (wlDrmFormatMarshalled*)formatTable;
+
+        for (size_t i = 0; i < size / 16; ++i) {
+            auto& fmt = FORMATS[i];
+
+            auto  modName = drmGetFormatModifierName(fmt.modifier);
+            backend->log(AQ_LOG_DEBUG, std::format("zwp_linux_dmabuf_v1: Got format {} with modifier {}", fourccToName(fmt.drmFormat), modName ? modName : "UNKNOWN"));
+            free(modName);
+
+            auto it = std::ranges::find_if(dmabufFormats, [&fmt](const auto& e) { return e.drmFormat == fmt.drmFormat; });
+            if (it == dmabufFormats.end()) {
+                dmabufFormats.emplace_back(SDRMFormat{.drmFormat = fmt.drmFormat, .modifiers = {fmt.modifier}});
+                continue;
+            }
+
+            it->modifiers.emplace_back(fmt.modifier);
+        }
+
+        munmap(formatTable, size);
+    });
+
+    wl_display_roundtrip(waylandState.display);
+
+    if (!drmState.nodeName.empty()) {
+        drmState.fd = open(drmState.nodeName.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        if (drmState.fd < 0) {
+            backend->log(AQ_LOG_ERROR, std::format("zwp_linux_dmabuf_v1: Failed to open node {}", drmState.nodeName));
+            return false;
+        }
+
+        backend->log(AQ_LOG_DEBUG, std::format("zwp_linux_dmabuf_v1: opened node {} with fd {}", drmState.nodeName, drmState.fd));
+    }
+
+    return true;
+}
+
+std::vector<SDRMFormat> Aquamarine::CWaylandBackend::getRenderFormats() {
+    return dmabufFormats;
+}
+
+std::vector<SDRMFormat> Aquamarine::CWaylandBackend::getCursorFormats() {
+    return dmabufFormats;
+}
+
+SP<IAllocator> Aquamarine::CWaylandBackend::preferredAllocator() {
+    return backend->primaryAllocator;
+}
+
+std::vector<SP<IAllocator>> Aquamarine::CWaylandBackend::getAllocators() {
+    return {backend->primaryAllocator};
+}
+
+Hyprutils::Memory::CWeakPointer<IBackendImplementation> Aquamarine::CWaylandBackend::getPrimary() {
+    return {};
+}
+
+Aquamarine::CWaylandOutput::CWaylandOutput(const std::string& name_, Hyprutils::Memory::CWeakPointer<CWaylandBackend> backend_) : backend(backend_) {
+    name = name_;
+
+    // The scheduler's frameReady signal drives the public events.frame on this output.
+    frameReadyListener = sched.frameReady.listen([this]() { events.frame.emit(); });
+
+    // a scheduleFrame mid frame, reschedule one more.
+    rescheduleListener = sched.rescheduleNeeded.listen([this]() { scheduleFrame(AQ_SCHEDULE_NEEDS_FRAME); });
+
+    // Idle that emits the scheduled frame, fired via the core backend's idle queue
+    // (addIdleEvent), which the consumer's event loop pumps every iteration. Deliberately
+    // not the backend-local idleCallbacks vector: that only drains inside dispatchEvents,
+    // i.e. when the wayland fd is readable, so a frame scheduled with no host traffic
+    // pending (e.g. right after a focus change) would never fire.
+    frameIdle = makeShared<std::function<void(void)>>([this]() {
+        sched.setFrameScheduled(false);
+        if (sched.frameInFlight() || sched.frameRunning())
+            return;
+        sched.frameReady.emit();
+    });
+
+    waylandState.surface = makeShared<CCWlSurface>(backend->waylandState.compositor->sendCreateSurface());
+
+    if (!waylandState.surface->resource()) {
+        backend->backend->log(AQ_LOG_ERROR, std::format("Output {} failed: no surface given. Errno: {}", name, errno));
+        return;
+    }
+
+    waylandState.xdgSurface = makeShared<CCXdgSurface>(backend->waylandState.xdg->sendGetXdgSurface(waylandState.surface->resource()));
+
+    if (!waylandState.xdgSurface->resource()) {
+        backend->backend->log(AQ_LOG_ERROR, std::format("Output {} failed: no xdgSurface given. Errno: {}", name, errno));
+        return;
+    }
+
+    waylandState.xdgSurface->setConfigure([this](CCXdgSurface* r, uint32_t serial) {
+        backend->backend->log(AQ_LOG_DEBUG, std::format("Output {}: configure surface with {}", name, serial));
+        r->sendAckConfigure(serial);
+
+        // Retain the acknowledged size for consumers that attach their listeners later.
+        if (modes.empty())
+            modes.emplace_back(makeShared<SOutputMode>(SOutputMode{.refreshRate = 60000, .preferred = true}));
+        modes.front()->pixelSize = waylandState.pendingSize;
+        applyConfigure();
+    });
+
+    waylandState.xdgToplevel = makeShared<CCXdgToplevel>(waylandState.xdgSurface->sendGetToplevel());
+
+    if (!waylandState.xdgToplevel->resource()) {
+        backend->backend->log(AQ_LOG_ERROR, std::format("Output {} failed: no xdgToplevel given. Errno: {}", name, errno));
+        return;
+    }
+
+    waylandState.xdgToplevel->setWmCapabilities(
+        [this](CCXdgToplevel* r, wl_array* arr) { backend->backend->log(AQ_LOG_DEBUG, std::format("Output {}: wm_capabilities received", name)); });
+
+    waylandState.xdgToplevel->setConfigure([this](CCXdgToplevel* r, int32_t w, int32_t h, wl_array* arr) {
+        backend->backend->log(AQ_LOG_DEBUG, std::format("Output {}: configure toplevel with {}x{}", name, w, h));
+        if (w == 0 || h == 0) {
+            backend->backend->log(AQ_LOG_DEBUG, std::format("Output {}: w/h is 0, sending default hardcoded 1280x720", name));
+            w = 1280;
+            h = 720;
+        }
+        // The following xdg_surface.configure completes and acknowledges this size.
+        waylandState.pendingSize = {w, h};
+    });
+
+    waylandState.xdgToplevel->setClose([this](CCXdgToplevel* r) { destroy(); });
+
+    waylandState.xdgToplevel->sendSetTitle(std::format("aquamarine - {}", name).c_str());
+    waylandState.xdgToplevel->sendSetAppId("aquamarine");
+
+    auto inputRegion = makeShared<CCWlRegion>(backend->waylandState.compositor->sendCreateRegion());
+    inputRegion->sendAdd(0, 0, INT32_MAX, INT32_MAX);
+
+    waylandState.surface->sendSetInputRegion(inputRegion.get());
+    waylandState.surface->sendAttach(nullptr, 0, 0);
+    waylandState.surface->sendCommit();
+
+    inputRegion->sendDestroy();
+
+    backend->backend->log(AQ_LOG_DEBUG, std::format("Output {}: initialized", name));
+}
+
+void Aquamarine::CWaylandOutput::applyConfigure() {
+    if (!backend->backend->ready || !swapchain || modes.empty())
+        return;
+
+    // Signal handlers may destroy the output. Keep it alive and stop notifying it
+    // if it is removed from the backend during an announcement or state change.
+    const auto OUTPUT = self.lock();
+    const auto ACTIVE = [&]() { return std::ranges::find(backend->outputs, OUTPUT) != backend->outputs.end(); };
+    if (!ACTIVE())
+        return;
+
+    if (!waylandState.announced) {
+        waylandState.announced = true;
+        backend->backend->events.newOutput.emit(SP<IOutput>(OUTPUT));
+        if (!ACTIVE())
+            return;
+    }
+
+    events.state.emit(SStateEvent{.size = modes.front()->pixelSize});
+    if (!ACTIVE())
+        return;
+
+    needsFrame = true;
+    sched.frameReady.emit();
+}
+
+Aquamarine::CWaylandOutput::~CWaylandOutput() {
+    events.destroy.emit();
+    // frameIdle captures a raw this and may still be queued; pull it before we die.
+    backend->backend->removeIdleEvent(frameIdle);
+    if (waylandState.xdgToplevel)
+        waylandState.xdgToplevel->sendDestroy();
+    if (waylandState.xdgSurface)
+        waylandState.xdgSurface->sendDestroy();
+    if (waylandState.surface)
+        waylandState.surface->sendDestroy();
+}
+
+std::vector<SDRMFormat> Aquamarine::CWaylandOutput::getRenderFormats() {
+    // TODO
+    // this is technically wrong because this returns the format table formats
+    // the actually supported formats are given by tranche formats
+    return backend->getRenderFormats();
+}
+
+bool Aquamarine::CWaylandOutput::pendingPageFlip() {
+    return sched.frameInFlight();
+}
+
+bool Aquamarine::CWaylandOutput::pendingIdleFrame() {
+    return sched.frameScheduled();
+}
+
+bool Aquamarine::CWaylandOutput::destroy() {
+    if (backend->focusedOutput.lock() == self.lock())
+        backend->focusedOutput = {};
+
+    events.destroy.emit();
+    waylandState.surface->sendAttach(nullptr, 0, 0);
+    waylandState.surface->sendCommit();
+    waylandState.frameCallback.reset();
+    sched.invalidate();
+    std::erase(backend->outputs, self.lock());
+    return true;
+}
+
+bool Aquamarine::CWaylandOutput::test() {
+    return true; // TODO:
+}
+
+bool Aquamarine::CWaylandOutput::commit() {
+    const auto  snapshot  = state->snapshot();
+    const auto& STATE     = snapshot.state();
+    Vector2D    pixelSize = {};
+
+    if (STATE.customMode)
+        pixelSize = STATE.customMode->pixelSize;
+    else if (STATE.mode)
+        pixelSize = STATE.mode->pixelSize;
+    else {
+        backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: pending state rejected: invalid mode", name));
+        return false;
+    }
+
+    uint32_t format = STATE.drmFormat;
+
+    if (format == DRM_FORMAT_INVALID) {
+        backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: pending state rejected: invalid format", name));
+        return false;
+    }
+
+    if (!swapchain) {
+        backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: no swapchain, lying because it will soon be here", name));
+        return true;
+    }
+
+    if (!swapchain->reconfigure(SSwapchainOptions{.length = swapchain->currentOptions().length, .size = pixelSize, .format = format})) {
+        backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: pending state rejected: swapchain failed reconfiguring", name));
+        return false;
+    }
+
+    if (!STATE.buffer) {
+        // if the consumer explicitly committed a null buffer, that's a violation.
+        if (STATE.committed & COutputState::AQ_OUTPUT_STATE_BUFFER) {
+            backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: pending state rejected: no buffer", name));
+            return false;
+        }
+
+        events.commit.emit();
+        state->consume(snapshot);
+        return true;
+    }
+
+    auto wlBuffer = wlBufferFromBuffer(STATE.buffer);
+
+    if (!wlBuffer) {
+        backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: pending state rejected: no wlBuffer??", name));
+        return false;
+    }
+
+    if (wlBuffer->pendingRelease)
+        backend->backend->log(AQ_LOG_WARNING, std::format("Output {}: pending state has a non-released buffer??", name));
+
+    wlBuffer->pendingRelease = true;
+
+    waylandState.surface->sendAttach(wlBuffer->waylandState.buffer.get(), 0, 0);
+    waylandState.surface->sendDamageBuffer(0, 0, INT32_MAX, INT32_MAX);
+
+    // Register the next wl_surface.frame callback as part of this commit's pending state,
+    // but only if one isn't already pending. A consumer that commits twice in quick
+    // succession (e.g. cursor + buffer) shares the in-flight callback — when it fires,
+    // onFrameDone runs and the next render cycle registers a fresh one. Mirrors DRM's
+    // "one flip in flight per CRTC" invariant, expressed via the scheduler.
+    //
+    // PROTOCOL: wl_surface.frame becomes part of pending state and takes effect on the
+    // NEXT wl_surface.commit. So the frame request must precede sendCommit() — sending
+    // it after commit would queue the callback for a future commit that never happens.
+    if (!sched.frameInFlight()) {
+        waylandState.frameCallback = makeShared<CCWlCallback>(waylandState.surface->sendFrame());
+        waylandState.frameCallback->setDone([this](CCWlCallback* r, uint32_t ms) { onFrameDone(); });
+        sched.onFrameSubmitted();
+    }
+
+    waylandState.surface->sendCommit();
+    waylandState.surfaceSize = STATE.buffer->size;
+
+    // Flush immediately: commit() runs from the consumer's render path, outside
+    // dispatchEvents() (which flushes only at its top). Without this the buffer commit and
+    // frame request sit unflushed, the host never sends wl_callback.done, the fd never
+    // becomes readable, and the frame loop deadlocks.
+    wl_display_flush(backend->waylandState.display);
+
+    events.commit.emit();
+    state->consume(snapshot);
+    needsFrame = false;
+
+    return true;
+}
+
+SP<IBackendImplementation> Aquamarine::CWaylandOutput::getBackend() {
+    return SP<IBackendImplementation>(backend.lock());
+}
+
+SP<CWaylandBuffer> Aquamarine::CWaylandOutput::wlBufferFromBuffer(SP<IBuffer> buffer) {
+    std::erase_if(backendState.buffers, [this](const auto& el) { return el.first.expired() || !swapchain->contains(el.first.lock()); });
+
+    for (auto const& [k, v] : backendState.buffers) {
+        if (k != buffer)
+            continue;
+
+        return v;
+    }
+
+    // create a new one
+    auto wlBuffer = makeShared<CWaylandBuffer>(buffer, backend);
+
+    if (!wlBuffer->good())
+        return nullptr;
+
+    backendState.buffers.emplace_back(std::make_pair<>(buffer, wlBuffer));
+
+    return wlBuffer;
+}
+
+void Aquamarine::CWaylandOutput::onFrameDone() {
+    // Mirrors DRM's handlePF: settle scheduler state, emit present, then emit frame
+    // via the scheduler signal. The loop self-limits — if the consumer doesn't
+    // commit (its needsFrame bit clears in renderMonitor), no new wl_surface.frame
+    // is registered (registration lives in commit()), so no further done arrives.
+    waylandState.frameCallback.reset();
+    sched.onFrameComplete();
+
+    CFrameRunningGuard frameRunning(sched);
+
+    events.present.emit(IOutput::SPresentEvent{.presented = true});
+
+    sched.frameReady.emit();
+}
+
+bool Aquamarine::CWaylandOutput::setCursor(Hyprutils::Memory::CSharedPointer<IBuffer> buffer, const Hyprutils::Math::Vector2D& hotspot) {
+    if (!cursorState.cursorSurface)
+        cursorState.cursorSurface = makeShared<CCWlSurface>(backend->waylandState.compositor->sendCreateSurface());
+
+    if (!cursorState.cursorSurface) {
+        backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: Failed to create a wl_surface for the cursor", name));
+        return false;
+    }
+
+    if (!buffer) {
+        cursorState.cursorBuffer.reset();
+        cursorState.cursorWlBuffer.reset();
+        if (!backend->pointers.empty())
+            backend->pointers.at(0)->pointer->sendSetCursor(cursorState.serial, nullptr, cursorState.hotspot.x, cursorState.hotspot.y);
+        return true;
+    }
+
+    cursorState.cursorBuffer = buffer;
+    cursorState.hotspot      = hotspot;
+
+    if (buffer->shm().success) {
+        auto attrs                    = buffer->shm();
+        auto [pixelData, fmt, bufLen] = buffer->beginDataPtr(0);
+
+        int fd = allocateSHMFile(bufLen);
+        if (fd < 0) {
+            backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: Failed to allocate a shm file", name));
+            return false;
+        }
+
+        void* data = mmap(nullptr, bufLen, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (data == MAP_FAILED) {
+            backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: Failed to mmap the cursor pixel data", name));
+            close(fd);
+            return false;
+        }
+
+        memcpy(data, pixelData, bufLen);
+        munmap(data, bufLen);
+
+        auto pool = makeShared<CCWlShmPool>(backend->waylandState.shm->sendCreatePool(fd, bufLen));
+        if (!pool) {
+            backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: Failed to submit a wl_shm pool", name));
+            close(fd);
+            return false;
+        }
+
+        cursorState.cursorWlBuffer = makeShared<CCWlBuffer>(pool->sendCreateBuffer(0, attrs.size.x, attrs.size.y, attrs.stride, shmFormatFromDRM(attrs.format)));
+
+        pool.reset();
+
+        close(fd);
+    } else if (auto attrs = buffer->dmabuf(); attrs.success) {
+        auto params = makeShared<CCZwpLinuxBufferParamsV1>(backend->waylandState.dmabuf->sendCreateParams());
+
+        for (int i = 0; i < attrs.planes; ++i) {
+            params->sendAdd(attrs.fds.at(i), i, attrs.offsets.at(i), attrs.strides.at(i), attrs.modifier >> 32, attrs.modifier & 0xFFFFFFFF);
+        }
+
+        cursorState.cursorWlBuffer = makeShared<CCWlBuffer>(params->sendCreateImmed(attrs.size.x, attrs.size.y, attrs.format, (zwpLinuxBufferParamsV1Flags)0));
+    } else {
+        backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: Failed to create a buffer for cursor: No known attrs (tried dmabuf / shm)", name));
+        return false;
+    }
+
+    if (!cursorState.cursorWlBuffer) {
+        backend->backend->log(AQ_LOG_ERROR, std::format("Output {}: Failed to create a buffer for cursor", name));
+        return false;
+    }
+
+    cursorState.cursorSurface->sendSetBufferScale(1);
+    cursorState.cursorSurface->sendSetBufferTransform(WL_OUTPUT_TRANSFORM_NORMAL);
+    cursorState.cursorSurface->sendAttach(cursorState.cursorWlBuffer.get(), 0, 0);
+    cursorState.cursorSurface->sendDamage(0, 0, INT32_MAX, INT32_MAX);
+    cursorState.cursorSurface->sendCommit();
+
+    // this may fail if we are not in focus
+    if (!backend->pointers.empty() && cursorState.serial)
+        backend->pointers.at(0)->pointer->sendSetCursor(cursorState.serial, cursorState.cursorSurface.get(), cursorState.hotspot.x, cursorState.hotspot.y);
+
+    return true;
+}
+
+void Aquamarine::CWaylandOutput::moveCursor(const Hyprutils::Math::Vector2D& coord, bool skipSchedule) {
+    ;
+}
+
+void Aquamarine::CWaylandOutput::onEnter(SP<CCWlPointer> pointer, uint32_t serial) {
+    cursorState.serial = serial;
+
+    if (!cursorState.cursorSurface)
+        return;
+
+    pointer->sendSetCursor(serial, cursorState.cursorSurface.get(), cursorState.hotspot.x, cursorState.hotspot.y);
+}
+
+Hyprutils::Math::Vector2D Aquamarine::CWaylandOutput::cursorPlaneSize() {
+    return {-1, -1}; // no limit
+}
+
+void Aquamarine::CWaylandOutput::scheduleFrame(const scheduleFrameReason reason) {
+    TRACE(backend->backend->log(AQ_LOG_TRACE,
+                                std::format("CWaylandOutput::scheduleFrame: reason {}, needsFrame {}, canSchedule {}", (uint32_t)reason, needsFrame, sched.canSchedule())));
+    needsFrame = true;
+
+    // scheduled from inside a running frame, schedule it once the running frame is done.
+    if (sched.frameRunning()) {
+        sched.requestReschedule();
+        return;
+    }
+
+    if (!sched.canSchedule())
+        return;
+
+    sched.setFrameScheduled(true);
+    backend->backend->addIdleEvent(frameIdle);
+}
+
+Aquamarine::CWaylandBuffer::CWaylandBuffer(SP<IBuffer> buffer_, Hyprutils::Memory::CWeakPointer<CWaylandBackend> backend_) : buffer(buffer_), backend(backend_) {
+    auto params = makeShared<CCZwpLinuxBufferParamsV1>(backend->waylandState.dmabuf->sendCreateParams());
+
+    if (!params) {
+        backend->backend->log(AQ_LOG_ERROR, "WaylandBuffer: failed to query params");
+        return;
+    }
+
+    auto attrs = buffer->dmabuf();
+
+    for (int i = 0; i < attrs.planes; ++i) {
+        params->sendAdd(attrs.fds.at(i), i, attrs.offsets.at(i), attrs.strides.at(i), attrs.modifier >> 32, attrs.modifier & 0xFFFFFFFF);
+    }
+
+    waylandState.buffer = makeShared<CCWlBuffer>(params->sendCreateImmed(attrs.size.x, attrs.size.y, attrs.format, (zwpLinuxBufferParamsV1Flags)0));
+
+    waylandState.buffer->setRelease([this](CCWlBuffer* r) { pendingRelease = false; });
+
+    params->sendDestroy();
+}
+
+Aquamarine::CWaylandBuffer::~CWaylandBuffer() {
+    if (waylandState.buffer && waylandState.buffer->resource())
+        waylandState.buffer->sendDestroy();
+}
+
+bool Aquamarine::CWaylandBuffer::good() {
+    return waylandState.buffer && waylandState.buffer->resource();
+}

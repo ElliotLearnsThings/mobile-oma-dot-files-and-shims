@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=notifytest
+Exec=/opt/omamango/webapps/webapp-launch notifytest
+StartupWMClass=webapp-notifytest
+Categories=Network;WebBrowser;
+Terminal=false

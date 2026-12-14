@@ -1,0 +1,19 @@
+#!/bin/sh
+# Waybar mode: top (normal top bar, always visible, reserves space) or compact (the phone-friendly bar
+# at the bottom, hidden until ☰). State: ~/.cache/omahypr/barmode "<mode> <epoch>"; default top.
+#   barmode [status]            print the current mode
+#   barmode top|compact|toggle  switch (bar-manager restarts waybar within half a second)
+#   barmode auto on|off|status  whether any keyboard input switches compact -> top (default on)
+d=$HOME/.cache/omahypr; mkdir -p "$d"; f=$d/barmode
+cur() { read m t < "$f" 2>/dev/null; case $m in compact) echo compact;; *) echo top;; esac; }
+set_mode() { echo "$1 $(date +%s)" > "$f"; echo "$1"; }
+case $1 in
+  ""|status) cur ;;
+  top|compact) set_mode "$1" ;;
+  toggle) [ "$(cur)" = top ] && set_mode compact || set_mode top ;;
+  auto) case $2 in
+          on|off) echo "$2" > "$d/barauto" ;;
+          *) cat "$d/barauto" 2>/dev/null || echo on ;;
+        esac ;;
+  *) echo "usage: barmode [status|top|compact|toggle|auto on|off]" >&2; exit 1 ;;
+esac

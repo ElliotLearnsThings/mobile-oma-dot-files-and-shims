@@ -1,0 +1,3 @@
+#!/bin/sh
+# Toggles the modern touch-native drun & app launcher (replaces slow nwg-drawer).
+exec /opt/omamango/ui/mango-launcher toggle

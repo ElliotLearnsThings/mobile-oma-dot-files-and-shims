@@ -1,0 +1,13 @@
+#!/bin/sh
+# Runs inside the Hyprland session (started from hyprland.lua). Nested Hyprland keeps its monitor at the
+# size it first got, though the launcher resizes the window (rotation, keyboard, fullscreen), and at 60 Hz.
+# Twice a second: if the output's size changed or the rate isn't $HYPR_HZ (120), set the monitor to
+# <window size>@HZ (aquamarine's wayland output takes any mode; frames follow the launcher's callbacks).
+hz=${HYPR_HZ:-120}
+while sleep 0.5; do
+  m=$(hyprctl monitors all 2>/dev/null) || exit 0
+  cur=$(printf '%s\n' "$m" | sed -n '2s/^[[:space:]]*\([0-9]*x[0-9]*@[0-9]*\).*/\1/p')
+  want=$(printf '%s\n' "$m" | sed -n 's/^[[:space:]]*availableModes: \([0-9]*x[0-9]*\)@.*/\1/p' | head -1)
+  [ -n "$cur" ] && [ -n "$want" ] && [ "$cur" != "$want@$hz" ] &&
+    hyprctl eval "hl.monitor({ output = \"\", mode = \"$want@$hz\", position = \"auto\", scale = 2 })" >/dev/null 2>&1
+done

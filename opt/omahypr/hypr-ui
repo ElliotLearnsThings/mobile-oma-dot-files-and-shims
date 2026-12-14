@@ -1,0 +1,25 @@
+#!/bin/sh
+# The hypr session's bar and on-screen keyboard, toggled from one place so they stay consistent:
+#   hypr-ui bar      show/hide waybar (the ☰ button)
+#   hypr-ui kbd      show/hide wvkbd (⌨ pill, Alt+Ctrl+Shift+K, the keyboard's own ▼ key, the page's menu);
+#                    the bar hides while the keyboard is up and comes back as it was when it goes down
+# State in ~/.cache/omahypr: bar (shown|hidden), kbd (shown|hidden), waybar.pid (hypr-bar writes it).
+d=$HOME/.cache/omahypr; mkdir -p "$d"
+get() { cat "$d/$1" 2>/dev/null || echo hidden; }
+bar_set() { # shown|hidden: waybar's SIGUSR1 flips its visibility, so only signal on a change
+  [ "$(get barvis)" = "$1" ] && return
+  p=$(cat "$d/waybar.pid" 2>/dev/null) && kill -USR1 "$p" 2>/dev/null
+  echo "$1" > "$d/barvis"
+}
+case "$1" in
+  bar)
+    [ "$(get bar)" = shown ] && b=hidden || b=shown; echo $b > "$d/bar"
+    [ "$(get kbd)" = shown ] || bar_set $b ;;
+  kbd)
+    pkill -34 -x wvkbd-mobintl
+    if [ "$(get kbd)" = shown ]; then echo hidden > "$d/kbd"; bar_set "$(get bar)"
+    else echo shown > "$d/kbd"; bar_set hidden; fi ;;
+  reset) # a fresh waybar (started hidden) or wvkbd (started hidden)
+    echo hidden > "$d/barvis"; [ "$2" = kbd ] && echo hidden > "$d/kbd"
+    [ "$(get kbd)" = shown ] || bar_set "$(get bar)" ;;
+esac

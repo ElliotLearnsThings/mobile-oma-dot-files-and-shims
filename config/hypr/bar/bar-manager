@@ -1,0 +1,29 @@
+#!/bin/sh
+# Replaces /opt/omahypr/hypr-bar: runs waybar with the config for the current mode (barmode) and
+# orientation, restarting it when either changes (checked twice a second; the monitor once a second).
+#   top     config-top.jsonc / config-top-portrait.jsonc        (~/.config/waybar)
+#   compact config.jsonc / config-portrait.jsonc                (hidden until ☰; /opt/omahypr/hypr-ui drives it)
+cfg=$HOME/.config/waybar; d=$HOME/.cache/omahypr; mkdir -p "$d"; pid=; want=; o=; n=0
+trap '[ -n "$pid" ] && kill $pid 2>/dev/null; exit 0' TERM INT
+while :; do
+  if [ $((n % 2)) = 0 ]; then
+    m=$(hyprctl monitors 2>/dev/null) || { [ -n "$pid" ] && kill $pid 2>/dev/null; exit 0; }
+    set -- $(printf '%s\n' "$m" | sed -n '2s/^[[:space:]]*\([0-9]*\)x\([0-9]*\)@.*/\1 \2/p')
+    [ -n "$2" ] && { o=landscape; [ "$1" -lt "$2" ] && o=portrait; }
+  fi
+  n=$((n + 1))
+  if [ -n "$o" ]; then
+    mode=$(/root/.config/hypr/bar/barmode status)
+    now=$mode-$o
+    if [ "$now" != "$want" ] || ! kill -0 "$pid" 2>/dev/null; then
+      [ -n "$pid" ] && { kill $pid 2>/dev/null; sleep 0.2; }
+      if [ $mode = top ]; then c=$cfg/config-top.jsonc; [ $o = portrait ] && c=$cfg/config-top-portrait.jsonc
+      else c=$cfg/config.jsonc; [ $o = portrait ] && c=$cfg/config-portrait.jsonc; fi
+      waybar -c "$c" -s "$cfg/style.css" >/dev/null 2>&1 & pid=$!; want=$now
+      echo $pid > "$d/waybar.pid"
+      if [ $mode = top ]; then echo shown > "$d/topvis"
+      else sleep 1; /opt/omahypr/hypr-ui reset; fi
+    fi
+  fi
+  sleep 0.5
+done

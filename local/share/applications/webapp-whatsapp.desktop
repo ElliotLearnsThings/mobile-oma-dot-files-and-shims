@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=WhatsApp
+Exec=/opt/omamango/webapps/webapp-launch whatsapp
+StartupWMClass=webapp-whatsapp
+Categories=Network;WebBrowser;
+Terminal=false
+Icon=/root/.local/share/webapps/whatsapp/icon.png

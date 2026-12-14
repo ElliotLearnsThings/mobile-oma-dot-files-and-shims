@@ -1,0 +1,13 @@
+/* kanagawa app grid */
+window { background-color: rgba(22, 22, 22, 0.95); color: #d4be98; font-family: Monocraft; }
+entry { background-color: #282828; color: #d4be98; border: 2px solid #504945; border-radius: 10px; padding: 10px 14px; caret-color: #d4be98; }
+entry:focus { border-color: #d4be98; }
+button, image { background: none; border: none; box-shadow: none; color: #d4be98; }
+button { padding: 10px; border-radius: 12px; }
+button:hover, button:focus { background-color: rgba(216, 166, 87, 0.15); }
+#category-button { margin: 0 6px; padding: 6px 14px; border-radius: 16px; color: #a89984; }
+#category-button:hover, #category-button:checked { color: #d4be98; background-color: #504945; }
+#pinned-box { padding-bottom: 8px; border-bottom: 1px solid #504945; }
+#files-box { padding: 6px; border: 1px solid #504945; border-radius: 10px; }
+/* the back (close) button, big enough for a thumb */
+#close-button { min-width: 48px; min-height: 48px; margin: 8px; border-radius: 24px; background-color: rgba(216, 166, 87, 0.15); color: #d8a657; }

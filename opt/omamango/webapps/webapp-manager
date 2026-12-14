@@ -1,0 +1,811 @@
+#!/usr/bin/env python3
+"""webapp-manager: touch-native WebApp Creator & Manager for Mango (/opt/omamango/webapps).
+
+Integrates directly with:
+  - /opt/omamango/webapps/webapp-add
+  - /opt/omamango/webapps/webapp-launch
+  - /opt/omamango/ui/notify-bridge (auto-fetches crisp PNG icons for launcher & Android notifications)
+"""
+import glob
+import os
+import re
+import shlex
+import socket
+import subprocess
+import sys
+import threading
+import urllib.parse
+import urllib.request
+
+import cairo
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gtk, Gdk, GLib, Pango  # noqa: E402
+
+HOME = os.path.expanduser("~")
+WEBAPP_DIR = "/opt/omamango/webapps"
+APPS_DIR = os.path.join(WEBAPP_DIR, "apps")
+WEBAPP_ADD = os.path.join(WEBAPP_DIR, "webapp-add")
+WEBAPP_LAUNCH = os.path.join(WEBAPP_DIR, "webapp-launch")
+DESKTOP_DIR = os.path.join(HOME, ".local/share/applications")
+PROFILES_DIR = os.path.join(HOME, ".local/share/webapps")
+RT = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+
+PRESETS = [
+    ("gmail", "Gmail", "https://mail.google.com/mail/"),
+    ("whatsapp", "WhatsApp", "https://web.whatsapp.com/"),
+    ("discord", "Discord", "https://discord.com/app"),
+    ("slack", "Slack", "https://app.slack.com/"),
+    ("telegram", "Telegram", "https://web.telegram.org/"),
+    ("github", "GitHub", "https://github.com/"),
+    ("chatgpt", "ChatGPT", "https://chatgpt.com/"),
+    ("youtube", "YouTube", "https://www.youtube.com/"),
+    ("calendar", "Calendar", "https://calendar.google.com/"),
+    ("spotify", "Spotify", "https://open.spotify.com/"),
+    ("notion", "Notion", "https://www.notion.so/"),
+    ("ntfy", "ntfy", "https://ntfy.sh/app"),
+]
+
+CSS = """
+window {
+  background-color: #1d2021;
+  color: #ebdbb2;
+  font-family: 'GeistMono Nerd Font', 'Symbols Nerd Font', monospace;
+  font-size: 13pt;
+}
+.header {
+  background-color: #242424;
+  border-bottom: 1px solid rgba(216, 166, 87, 0.28);
+  padding: 14px 18px;
+}
+.title {
+  font-size: 17pt;
+  font-weight: bold;
+  color: #ebdbb2;
+}
+.subtitle {
+  font-size: 10.5pt;
+  color: #a89984;
+}
+button {
+  min-height: 46px;
+  min-width: 46px;
+  border-radius: 13px;
+  background-image: none;
+  background-color: #282828;
+  color: #d4be98;
+  border: 1px solid rgba(212, 190, 152, 0.16);
+  box-shadow: none;
+  padding: 0 14px;
+  font-weight: bold;
+}
+button:hover, button:active {
+  background-color: #3c3836;
+  color: #ebdbb2;
+}
+button.primary {
+  background-color: #d8a657;
+  color: #1d2021;
+  border-color: #d8a657;
+}
+button.primary:hover {
+  background-color: #e7b86a;
+}
+button.danger {
+  color: #ea6962;
+  border-color: rgba(234, 105, 98, 0.32);
+}
+button.pill {
+  min-height: 38px;
+  border-radius: 19px;
+  font-size: 11pt;
+  padding: 0 14px;
+}
+button.pill.active, button.tab.active {
+  background-color: #d8a657;
+  color: #1d2021;
+  border-color: #d8a657;
+}
+entry {
+  min-height: 46px;
+  border-radius: 13px;
+  background-color: #282828;
+  background-image: none;
+  color: #ebdbb2;
+  border: 1.5px solid rgba(212, 190, 152, 0.18);
+  padding: 0 14px;
+  caret-color: #d8a657;
+}
+entry:focus {
+  border-color: #d8a657;
+}
+.field-label {
+  color: #d8a657;
+  font-size: 11pt;
+  font-weight: bold;
+}
+.card {
+  background-color: #282828;
+  border: 1px solid rgba(212, 190, 152, 0.12);
+  border-radius: 16px;
+  padding: 12px 14px;
+}
+.card-title {
+  font-size: 13.5pt;
+  font-weight: bold;
+  color: #ebdbb2;
+}
+.card-url {
+  font-size: 10.5pt;
+  color: #a89984;
+}
+.badge {
+  background-color: #32302f;
+  color: #7daea3;
+  border-radius: 8px;
+  padding: 2px 8px;
+  font-size: 10pt;
+  font-weight: bold;
+}
+.status-ok {
+  background-color: rgba(169, 182, 101, 0.18);
+  border: 1px solid #a9b665;
+  color: #a9b665;
+  border-radius: 12px;
+  padding: 8px 14px;
+  font-size: 11.5pt;
+}
+.status-err {
+  background-color: rgba(234, 105, 98, 0.18);
+  border: 1px solid #ea6962;
+  color: #ea6962;
+  border-radius: 12px;
+  padding: 8px 14px;
+  font-size: 11.5pt;
+}
+.glyph-icon {
+  font-size: 20pt;
+  font-weight: bold;
+  color: #d8a657;
+  background-color: rgba(216, 166, 87, 0.15);
+  border-radius: 12px;
+  min-width: 44px;
+  min-height: 44px;
+}
+"""
+
+
+def slugify(text):
+    return re.sub(r"[^a-z0-9]+", "-", (text or "").strip().lower()).strip("-")
+
+
+def reload_mango():
+    sp = os.environ.get("MANGO_INSTANCE_SIGNATURE")
+    if not sp or not os.path.exists(sp):
+        socks = sorted(glob.glob(os.path.join(RT, "mango-*.sock")), key=os.path.getmtime)
+        sp = socks[-1] if socks else None
+    if not sp:
+        return
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(1.0)
+    try:
+        s.connect(sp)
+        s.sendall(b"dispatch reload_config\n")
+        s.shutdown(socket.SHUT_WR)
+        s.recv(4096)
+    except Exception:
+        pass
+    finally:
+        s.close()
+
+
+def load_png_widget(path, fallback_letter, size=44):
+    if path and os.path.isfile(path):
+        try:
+            surf = cairo.ImageSurface.create_from_png(path)
+            w, h = surf.get_width(), surf.get_height()
+            if w > 0 and h > 0:
+                if w != size or h != size:
+                    dst = cairo.ImageSurface(cairo.FORMAT_ARGB32, size, size)
+                    cr = cairo.Context(dst)
+                    cr.scale(size / float(w), size / float(h))
+                    cr.set_source_surface(surf, 0, 0)
+                    cr.paint()
+                    surf = dst
+                pb = Gdk.pixbuf_get_from_surface(surf, 0, 0, surf.get_width(), surf.get_height())
+                if pb:
+                    return Gtk.Image.new_from_pixbuf(pb)
+        except Exception:
+            pass
+    lbl = Gtk.Label(label=(fallback_letter[:1] or "W").upper())
+    lbl.get_style_context().add_class("glyph-icon")
+    return lbl
+
+
+DASHBOARD_ICON_RULES = [
+    ("mail.google.com", "", "gmail"),
+    ("google.com", "/maps", "google-maps"),
+    ("maps.google.com", "", "google-maps"),
+    ("calendar.google.com", "", "google-calendar"),
+    ("drive.google.com", "", "google-drive"),
+    ("docs.google.com", "", "google-docs"),
+    ("sheets.google.com", "", "google-sheets"),
+    ("photos.google.com", "", "google-photos"),
+    ("meet.google.com", "", "google-meet"),
+    ("keep.google.com", "", "google-keep"),
+    ("whatsapp.com", "", "whatsapp"),
+    ("youtube.com", "", "youtube"),
+    ("music.youtube.com", "", "youtube-music"),
+    ("spotify.com", "", "spotify"),
+    ("discord.com", "", "discord"),
+    ("github.com", "", "github"),
+    ("gitlab.com", "", "gitlab"),
+    ("chatgpt.com", "", "chatgpt"),
+    ("chat.openai.com", "", "chatgpt"),
+    ("claude.ai", "", "claude-ai"),
+    ("notion.so", "", "notion"),
+    ("slack.com", "", "slack"),
+    ("telegram.org", "", "telegram"),
+    ("ntfy.sh", "", "ntfy"),
+    ("reddit.com", "", "reddit"),
+    ("linear.app", "", "linear"),
+    ("figma.com", "", "figma"),
+]
+
+
+def _dashboard_icon_slug(name, url):
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    path = (parsed.path or "").lower()
+    for h_pat, p_pat, slug in DASHBOARD_ICON_RULES:
+        if (host == h_pat or host.endswith("." + h_pat)) and (not p_pat or path.startswith(p_pat)):
+            return slug
+    # Fallback by webapp slug name for common apps
+    low = (name or "").lower()
+    for alias, slug in (("gmail", "gmail"), ("maps", "google-maps"), ("gmaps", "google-maps"),
+                        ("whatsapp", "whatsapp"), ("youtube", "youtube"), ("spotify", "spotify"),
+                        ("calendar", "google-calendar"), ("gcal", "google-calendar"),
+                        ("drive", "google-drive"), ("ntfy", "ntfy")):
+        if low == alias:
+            return slug
+    return ""
+
+
+def fetch_favicon_png(name, url):
+    """Fetch a crisp PNG icon into ~/.local/share/webapps/<name>/icon.png."""
+    try:
+        parsed = urllib.parse.urlparse(url)
+        host = parsed.hostname or ""
+        if not host or host in ("127.0.0.1", "localhost"):
+            return ""
+        dest_dir = os.path.join(PROFILES_DIR, name)
+        os.makedirs(dest_dir, exist_ok=True)
+        dest = os.path.join(dest_dir, "icon.png")
+        candidates = []
+        slug = _dashboard_icon_slug(name, url)
+        if slug:
+            candidates.append(f"https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/{slug}.png")
+        candidates += [
+            f"https://www.google.com/s2/favicons?domain_url={urllib.parse.quote(url, safe='')}&sz=128",
+            f"https://www.google.com/s2/favicons?domain={urllib.parse.quote(host)}&sz=128",
+            f"https://icons.duckduckgo.com/ip3/{urllib.parse.quote(host)}.ico",
+        ]
+        for u in candidates:
+            try:
+                req = urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=6) as resp:
+                    data = resp.read(1024 * 1024)
+                if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) > 200:
+                    with open(dest, "wb") as f:
+                        f.write(data)
+                    # Pad non-square icons onto a centered square canvas so launchers never stretch them
+                    try:
+                        src_s = cairo.ImageSurface.create_from_png(dest)
+                        sw, sh = src_s.get_width(), src_s.get_height()
+                        if sw > 0 and sh > 0 and sw != sh:
+                            side = max(sw, sh)
+                            sq = cairo.ImageSurface(cairo.FORMAT_ARGB32, side, side)
+                            cr = cairo.Context(sq)
+                            cr.set_source_surface(src_s, (side - sw) / 2.0, (side - sh) / 2.0)
+                            cr.paint()
+                            sq.write_to_png(dest)
+                    except Exception:
+                        pass
+                    return dest
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return ""
+
+
+def patch_desktop(name, display_name="", icon_path=""):
+    """Update Name= and Icon= in ~/.local/share/applications/webapp-<name>.desktop."""
+    path = os.path.join(DESKTOP_DIR, f"webapp-{name}.desktop")
+    if not os.path.isfile(path):
+        return
+    try:
+        lines = open(path, encoding="utf-8", errors="replace").read().splitlines()
+        out = []
+        has_icon = False
+        for ln in lines:
+            if display_name and ln.startswith("Name="):
+                out.append(f"Name={display_name}")
+            elif icon_path and ln.startswith("Icon="):
+                out.append(f"Icon={icon_path}")
+                has_icon = True
+            else:
+                out.append(ln)
+        if icon_path and not has_icon:
+            out.append(f"Icon={icon_path}")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(out) + "\n")
+    except OSError:
+        pass
+
+
+def load_installed_webapps():
+    apps = []
+    for path in sorted(glob.glob(os.path.join(APPS_DIR, "*.env"))):
+        try:
+            v = {}
+            for tok in shlex.split(open(path, encoding="utf-8", errors="replace").read()):
+                k, _, val = tok.partition("=")
+                v[k] = val
+            name = v.get("NAME")
+            if not name:
+                continue
+            icon = os.path.join(PROFILES_DIR, name, "icon.png")
+            if not os.path.isfile(icon):
+                icon = ""
+            display = name.capitalize()
+            dpath = os.path.join(DESKTOP_DIR, f"webapp-{name}.desktop")
+            if os.path.isfile(dpath):
+                for ln in open(dpath, encoding="utf-8", errors="replace"):
+                    if ln.startswith("Name="):
+                        display = ln.split("=", 1)[1].strip()
+                    elif ln.startswith("Icon=") and not icon:
+                        ic = ln.split("=", 1)[1].strip()
+                        if os.path.isfile(ic):
+                            icon = ic
+            apps.append({
+                "name": name,
+                "display": display,
+                "url": v.get("URL", ""),
+                "browser": v.get("BROWSER", "chromium"),
+                "size": v.get("SIZE", ""),
+                "float": v.get("FLOAT", "0") == "1",
+                "tag": v.get("TAG", ""),
+                "icon": icon,
+            })
+        except Exception:
+            continue
+    return apps
+
+
+class WebAppManager(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Web Apps")
+        self.set_wmclass("webapp-manager", "webapp-manager")
+        self.set_default_size(760, 740)
+        self.connect("destroy", Gtk.main_quit)
+
+        css = Gtk.CssProvider()
+        css.load_from_data(CSS.encode("utf-8"))
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        self.browser = "chromium"
+        self.tag = ""
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+
+        # Header
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        hdr.get_style_context().add_class("header")
+        tbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        t = Gtk.Label(label="󰖟  Web Apps")
+        t.set_xalign(0)
+        t.get_style_context().add_class("title")
+        sub = Gtk.Label(label="Create isolated web apps with native Android notifications")
+        sub.set_xalign(0)
+        sub.get_style_context().add_class("subtitle")
+        tbox.pack_start(t, False, False, 0)
+        tbox.pack_start(sub, False, False, 0)
+        hdr.pack_start(tbox, True, True, 0)
+
+        ntui_btn = Gtk.Button(label="󰂚 TUI")
+        ntui_btn.set_tooltip_text("Open Notification Passthrough TUI")
+        ntui_btn.connect("clicked", lambda *_: subprocess.Popen(["kitty", "-e", "/opt/omamango/ui/notify-tui"]))
+        hdr.pack_end(ntui_btn, False, False, 0)
+        root.pack_start(hdr, False, False, 0)
+
+        # Status banner
+        self.status_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        self.status_box.set_margin_start(16)
+        self.status_box.set_margin_end(16)
+        self.status_box.set_margin_top(10)
+        self.status_lbl = Gtk.Label(label="")
+        self.status_lbl.set_xalign(0)
+        self.status_lbl.set_hexpand(True)
+        self.status_lbl.set_line_wrap(True)
+        self.status_box.pack_start(self.status_lbl, True, True, 0)
+        self.status_box.set_no_show_all(True)
+        root.pack_start(self.status_box, False, False, 0)
+
+        # Tabs
+        trow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        trow.set_margin_start(16)
+        trow.set_margin_end(16)
+        trow.set_margin_top(12)
+        trow.set_margin_bottom(8)
+        self.tab_btns = {}
+        for tid, lbl in (("create", "＋ Create"), ("list", "󰀻 Installed")):
+            b = Gtk.Button(label=lbl)
+            b.get_style_context().add_class("tab")
+            b.set_hexpand(True)
+            b.connect("clicked", self.switch_tab, tid)
+            self.tab_btns[tid] = b
+            trow.pack_start(b, True, True, 0)
+        root.pack_start(trow, False, False, 0)
+
+        self.stack = Gtk.Stack()
+        self.stack.set_transition_type(Gtk.StackTransitionType.NONE)
+        self.stack.add_named(self._build_create_page(), "create")
+        self.stack.add_named(self._build_list_page(), "list")
+        root.pack_start(self.stack, True, True, 0)
+
+        self.add(root)
+        self.switch_tab(None, "create")
+        self.refresh_list()
+
+    def set_status(self, text, ok=True):
+        self.status_lbl.set_text(text)
+        ctx = self.status_lbl.get_style_context()
+        ctx.remove_class("status-ok")
+        ctx.remove_class("status-err")
+        ctx.add_class("status-ok" if ok else "status-err")
+        self.status_lbl.show()
+        self.status_box.show()
+
+    def switch_tab(self, _btn, tid):
+        self.stack.set_visible_child_name(tid)
+        for k, b in self.tab_btns.items():
+            ctx = b.get_style_context()
+            if k == tid:
+                ctx.add_class("active")
+            else:
+                ctx.remove_class("active")
+        if tid == "list":
+            self.refresh_list()
+
+    def _build_create_page(self):
+        sc = Gtk.ScrolledWindow()
+        sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sc.set_kinetic_scrolling(True)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.set_margin_start(16)
+        box.set_margin_end(16)
+        box.set_margin_top(6)
+        box.set_margin_bottom(20)
+
+        # Quick Presets
+        plbl = Gtk.Label(label="Quick Presets")
+        plbl.set_xalign(0)
+        plbl.get_style_context().add_class("field-label")
+        box.pack_start(plbl, False, False, 0)
+
+        psc = Gtk.ScrolledWindow()
+        psc.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
+        psc.set_kinetic_scrolling(True)
+        prow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        for slug, disp, url in PRESETS:
+            b = Gtk.Button(label=disp)
+            b.get_style_context().add_class("pill")
+            b.connect("clicked", self._apply_preset, slug, disp, url)
+            prow.pack_start(b, False, False, 0)
+        psc.add(prow)
+        box.pack_start(psc, False, False, 0)
+
+        # Display name + slug row (shrinkable for narrow half-screen tiles)
+        grid = Gtk.Grid()
+        grid.set_column_spacing(10)
+        grid.set_row_spacing(6)
+        grid.set_column_homogeneous(True)
+
+        l1 = Gtk.Label(label="Display Name")
+        l1.set_xalign(0); l1.get_style_context().add_class("field-label")
+        l2 = Gtk.Label(label="App ID")
+        l2.set_xalign(0); l2.get_style_context().add_class("field-label")
+        self.disp_entry = Gtk.Entry()
+        self.disp_entry.set_width_chars(8)
+        self.disp_entry.set_placeholder_text("WhatsApp")
+        self.disp_entry.connect("changed", self._on_disp_changed)
+        self.slug_entry = Gtk.Entry()
+        self.slug_entry.set_width_chars(8)
+        self.slug_entry.set_placeholder_text("whatsapp")
+        grid.attach(l1, 0, 0, 1, 1)
+        grid.attach(l2, 1, 0, 1, 1)
+        grid.attach(self.disp_entry, 0, 1, 1, 1)
+        grid.attach(self.slug_entry, 1, 1, 1, 1)
+        box.pack_start(grid, False, False, 0)
+
+        # URL
+        ulbl = Gtk.Label(label="Website URL")
+        ulbl.set_xalign(0); ulbl.get_style_context().add_class("field-label")
+        self.url_entry = Gtk.Entry()
+        self.url_entry.set_width_chars(10)
+        self.url_entry.set_placeholder_text("https://...")
+        box.pack_start(ulbl, False, False, 0)
+        box.pack_start(self.url_entry, False, False, 0)
+
+        # Browser pills
+        blbl = Gtk.Label(label="Engine (Chromium = chromeless + notifications)")
+        blbl.set_xalign(0); blbl.set_ellipsize(Pango.EllipsizeMode.END)
+        blbl.get_style_context().add_class("field-label")
+        box.pack_start(blbl, False, False, 0)
+        brow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.browser_btns = {}
+        for bid, blabel in (("chromium", "Chromium"), ("firefox", "Firefox")):
+            b = Gtk.Button(label=blabel)
+            b.get_style_context().add_class("pill")
+            b.set_hexpand(True)
+            if bid == self.browser:
+                b.get_style_context().add_class("active")
+            b.connect("clicked", self._set_browser, bid)
+            self.browser_btns[bid] = b
+            brow.pack_start(b, True, True, 0)
+        box.pack_start(brow, False, False, 0)
+
+        # Tag pills
+        tlbl = Gtk.Label(label="Workspace Tag")
+        tlbl.set_xalign(0); tlbl.get_style_context().add_class("field-label")
+        box.pack_start(tlbl, False, False, 0)
+        tag_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.tag_btns = {}
+        for tv, tl in (("", "Auto"), ("1", "1"), ("2", "2"), ("3", "3"), ("4", "4"), ("5", "5")):
+            b = Gtk.Button(label=tl)
+            b.get_style_context().add_class("pill")
+            b.set_hexpand(True)
+            if tv == self.tag:
+                b.get_style_context().add_class("active")
+            b.connect("clicked", self._set_tag, tv)
+            self.tag_btns[tv] = b
+            tag_row.pack_start(b, True, True, 0)
+        box.pack_start(tag_row, False, False, 0)
+
+        # Floating + Auto-icon + optional Size (two clean rows so narrow tiles never clip)
+        chk_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        self.float_chk = Gtk.CheckButton(label="Floating")
+        self.icon_chk = Gtk.CheckButton(label="Fetch icon")
+        self.icon_chk.set_active(True)
+        chk_row.pack_start(self.float_chk, False, False, 0)
+        chk_row.pack_start(self.icon_chk, False, False, 0)
+        box.pack_start(chk_row, False, False, 0)
+
+        self.size_entry = Gtk.Entry()
+        self.size_entry.set_width_chars(10)
+        self.size_entry.set_placeholder_text("Optional window size (e.g. 900x600)")
+        box.pack_start(self.size_entry, False, False, 0)
+
+        # Submit button
+        self.create_btn = Gtk.Button(label="＋  Create Web App")
+        self.create_btn.get_style_context().add_class("primary")
+        self.create_btn.set_margin_top(6)
+        self.create_btn.connect("clicked", self._on_create)
+        box.pack_start(self.create_btn, False, False, 0)
+
+        sc.add(box)
+        return sc
+
+    def _build_list_page(self):
+        sc = Gtk.ScrolledWindow()
+        sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sc.set_kinetic_scrolling(True)
+        self.list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.list_box.set_margin_start(16)
+        self.list_box.set_margin_end(16)
+        self.list_box.set_margin_top(6)
+        self.list_box.set_margin_bottom(20)
+        sc.add(self.list_box)
+        return sc
+
+    def _apply_preset(self, _btn, slug, disp, url):
+        self.disp_entry.set_text(disp)
+        self.slug_entry.set_text(slug)
+        self.url_entry.set_text(url)
+
+    def _on_disp_changed(self, _e):
+        self.slug_entry.set_text(slugify(self.disp_entry.get_text()))
+
+    def _set_browser(self, _btn, bid):
+        self.browser = bid
+        for k, b in self.browser_btns.items():
+            ctx = b.get_style_context()
+            ctx.add_class("active") if k == bid else ctx.remove_class("active")
+
+    def _set_tag(self, _btn, tv):
+        self.tag = tv
+        for k, b in self.tag_btns.items():
+            ctx = b.get_style_context()
+            ctx.add_class("active") if k == tv else ctx.remove_class("active")
+
+    def _on_create(self, _btn):
+        slug = slugify(self.slug_entry.get_text() or self.disp_entry.get_text())
+        disp = self.disp_entry.get_text().strip() or slug.capitalize()
+        url = self.url_entry.get_text().strip()
+        if not slug:
+            self.set_status("Please enter a valid app name.", ok=False)
+            return
+        if not url:
+            self.set_status("Please enter a website URL.", ok=False)
+            return
+        if not re.match(r"^https?://", url):
+            url = "https://" + url
+            self.url_entry.set_text(url)
+        size = self.size_entry.get_text().strip()
+        if size and not re.match(r"^[0-9]+x[0-9]+$", size):
+            self.set_status("Size must be WxH (e.g. 900x600).", ok=False)
+            return
+
+        argv = [WEBAPP_ADD, slug, url, "--browser", self.browser]
+        if self.float_chk.get_active():
+            argv.append("--float")
+        if size:
+            argv += ["--size", size]
+        if self.tag:
+            argv += ["--tag", self.tag]
+
+        self.create_btn.set_sensitive(False)
+        self.set_status(f"Creating '{disp}'...", ok=True)
+        do_icon = self.icon_chk.get_active()
+
+        def worker():
+            res = subprocess.run(argv, capture_output=True, text=True)
+            if res.returncode != 0:
+                err = (res.stderr or res.stdout or "webapp-add failed").strip()
+                GLib.idle_add(self._finish_create, False, err, slug)
+                return
+            icon_path = fetch_favicon_png(slug, url) if do_icon else ""
+            patch_desktop(slug, display_name=disp, icon_path=icon_path)
+            reload_mango()
+            msg = f"Created '{disp}' ({slug}) · notifications pre-granted & mango rules reloaded"
+            if icon_path:
+                msg += " · icon saved"
+            GLib.idle_add(self._finish_create, True, msg, slug)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_create(self, ok, msg, slug):
+        self.create_btn.set_sensitive(True)
+        self.set_status(msg, ok=ok)
+        if ok:
+            self.disp_entry.set_text("")
+            self.slug_entry.set_text("")
+            self.url_entry.set_text("")
+            self.size_entry.set_text("")
+            self.refresh_list()
+            self.switch_tab(None, "list")
+        return False
+
+    def refresh_list(self):
+        for ch in self.list_box.get_children():
+            ch.destroy()
+        apps = load_installed_webapps()
+        self.tab_btns["list"].set_label(f"󰀻 Installed ({len(apps)})")
+        if not apps:
+            lbl = Gtk.Label(label="No web apps yet. Create one in the first tab!")
+            lbl.set_margin_top(40)
+            self.list_box.pack_start(lbl, False, False, 0)
+            self.list_box.show_all()
+            return
+
+        for app in apps:
+            card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            card.get_style_context().add_class("card")
+
+            ico = load_png_widget(app["icon"], app["display"], 44)
+            ico.set_valign(Gtk.Align.CENTER)
+            card.pack_start(ico, False, False, 0)
+
+            info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            info.set_hexpand(True)
+            info.set_valign(Gtk.Align.CENTER)
+
+            top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            name_l = Gtk.Label(label=app["display"])
+            name_l.set_xalign(0)
+            name_l.get_style_context().add_class("card-title")
+            top.pack_start(name_l, False, False, 0)
+
+            b1 = Gtk.Label(label=app["browser"])
+            b1.get_style_context().add_class("badge")
+            top.pack_start(b1, False, False, 0)
+            if app["tag"]:
+                bt = Gtk.Label(label=f"tag {app['tag']}")
+                bt.get_style_context().add_class("badge")
+                top.pack_start(bt, False, False, 0)
+            if app["float"]:
+                bf = Gtk.Label(label="float")
+                bf.get_style_context().add_class("badge")
+                top.pack_start(bf, False, False, 0)
+            info.pack_start(top, False, False, 0)
+
+            url_l = Gtk.Label(label=app["url"])
+            url_l.set_xalign(0)
+            url_l.set_ellipsize(Pango.EllipsizeMode.END)
+            url_l.get_style_context().add_class("card-url")
+            info.pack_start(url_l, False, False, 0)
+            card.pack_start(info, True, True, 0)
+
+            # Action buttons
+            b_run = Gtk.Button(label="▶")
+            b_run.get_style_context().add_class("primary")
+            b_run.set_tooltip_text("Launch web app")
+            b_run.connect("clicked", self._launch_app, app)
+            card.pack_start(b_run, False, False, 0)
+
+            b_test = Gtk.Button(label="󰂚")
+            b_test.set_tooltip_text("Send test notification")
+            b_test.connect("clicked", self._test_app_notif, app)
+            card.pack_start(b_test, False, False, 0)
+
+            b_ico = Gtk.Button(label="󰑐")
+            b_ico.set_tooltip_text("Fetch/refresh icon")
+            b_ico.connect("clicked", self._refresh_icon, app)
+            card.pack_start(b_ico, False, False, 0)
+
+            b_del = Gtk.Button(label="✕")
+            b_del.get_style_context().add_class("danger")
+            b_del.set_tooltip_text("Remove web app")
+            b_del.connect("clicked", self._remove_app, app)
+            card.pack_start(b_del, False, False, 0)
+
+            self.list_box.pack_start(card, False, False, 0)
+        self.list_box.show_all()
+
+    def _launch_app(self, _btn, app):
+        subprocess.Popen([WEBAPP_LAUNCH, app["name"]], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        self.set_status(f"Launched '{app['display']}'", ok=True)
+
+    def _test_app_notif(self, _btn, app):
+        argv = ["notify-send", "-a", app["display"], "-h", f"string:desktop-entry:webapp-{app['name']}"]
+        if app["icon"]:
+            argv += ["-i", app["icon"]]
+        argv += [f"{app['display']} Test", "Native notification passthrough check"]
+        subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.set_status(f"Sent test notification as '{app['display']}'", ok=True)
+
+    def _refresh_icon(self, _btn, app):
+        self.set_status(f"Fetching icon for '{app['display']}'...", ok=True)
+        def worker():
+            p = fetch_favicon_png(app["name"], app["url"])
+            if p:
+                patch_desktop(app["name"], display_name=app["display"], icon_path=p)
+                GLib.idle_add(lambda: (self.refresh_list(), self.set_status(f"Saved icon for '{app['display']}'", ok=True)) and False)
+            else:
+                GLib.idle_add(lambda: self.set_status(f"Could not download PNG icon for '{app['display']}'", ok=False) and False)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _remove_app(self, _btn, app):
+        res = subprocess.run([WEBAPP_ADD, "--remove", app["name"]], capture_output=True, text=True)
+        if res.returncode == 0:
+            reload_mango()
+            self.refresh_list()
+            self.set_status(f"Removed '{app['display']}' (browser profile preserved)", ok=True)
+        else:
+            self.set_status((res.stderr or "Remove failed").strip(), ok=False)
+
+
+def main():
+    win = WebAppManager()
+    win.show_all()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+# The hypr session's ☰ button: a small glass button in the bottom left corner, in the overlay layer so it
+# stays above fullscreen windows. Tap: show/hide waybar (hypr-ui bar), which holds the keyboard (⌨),
+# fullscreen (⛶) and close buttons. Long press: the on-screen keyboard directly (the launcher may click
+# on lift, so a long press can arrive as a plain tap; ⌨ on the bar always works).
+import subprocess, gi
+gi.require_version("Gtk", "3.0"); gi.require_version("GtkLayerShell", "0.1")
+from gi.repository import Gtk, Gdk, GtkLayerShell
+
+css = b"""
+window { background: transparent; }
+#b { font-family: "GeistMono Nerd Font", "Symbols Nerd Font", monospace; font-size: 24px; color: #d8a657;
+     background: rgba(29,32,33,0.88); border: 1px solid rgba(216,166,87,0.28);
+     border-radius: 14px; min-width: 68px; min-height: 50px; }
+"""
+p = Gtk.CssProvider(); p.load_from_data(css)
+Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), p, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+w = Gtk.Window()
+GtkLayerShell.init_for_window(w)
+GtkLayerShell.set_layer(w, GtkLayerShell.Layer.OVERLAY)
+GtkLayerShell.set_namespace(w, "hypr-burger")
+for e in (GtkLayerShell.Edge.BOTTOM, GtkLayerShell.Edge.LEFT):
+    GtkLayerShell.set_anchor(w, e, True)
+GtkLayerShell.set_margin(w, GtkLayerShell.Edge.BOTTOM, 6)
+GtkLayerShell.set_margin(w, GtkLayerShell.Edge.LEFT, 6)
+GtkLayerShell.set_exclusive_zone(w, 0)
+
+ev = Gtk.EventBox()
+lab = Gtk.Label(label="☰"); lab.set_name("b")
+ev.add(lab); w.add(ev)
+t0 = [0]
+def press(_w, e):
+    t0[0] = e.time; return True
+def release(_w, e):
+    what = "kbd" if e.time - t0[0] > 450 else "bar"
+    subprocess.Popen(["/root/.config/mango/bar/ui", what]); return True
+ev.connect("button-press-event", press)
+ev.connect("button-release-event", release)
+w.show_all()
+# out of the way while the on-screen keyboard is up (its ▼ key hides it again)
+from gi.repository import GLib
+import os
+sd = os.environ.get("OMA_STATE") or os.path.expanduser("~/.cache/omamango/state")
+os.makedirs(sd, exist_ok=True)
+def rd(name, default):
+    try: return open(os.path.join(sd, name)).read().split()[0]
+    except (OSError, IndexError): return default
+def watch():
+    # hidden while the on-screen keyboard is up, and in top mode (the top bar has its own button)
+    up = rd("kbd", "hidden") == "shown" or rd("barmode", "top") != "compact"
+    (w.hide if up else w.show_all)() if up == w.get_visible() else None
+    return True
+GLib.timeout_add(300, watch)
+Gtk.main()

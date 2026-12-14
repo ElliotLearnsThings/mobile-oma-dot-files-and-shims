@@ -1,0 +1,15 @@
+#!/bin/sh
+# Hyprland nested in the launcher, as the user hypr (started by hypr-tile). libomagbm.so supplies GPU
+# buffers (Turnip, linear dma-bufs) where Hyprland expects a DRM device proot can't open; OMAGBM_SCALE=2
+# renders at the screen's real pixels. Log: ~/.cache/hypr-session.log
+ICD=/usr/local/share/vulkan/icd.d/freedreno_icd.aarch64.json
+export VK_ICD_FILENAMES="$ICD" VK_DRIVER_FILES="$ICD" MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink \
+  LIBGL_DRIVERS_PATH=/usr/local/omalauncher-mesa/lib/dri \
+  __EGL_VENDOR_LIBRARY_FILENAMES=/usr/local/share/glvnd/egl_vendor.d/50_mesa.json \
+  OMAGBM_SCALE="${OMAGBM_SCALE:-2}" XCURSOR_SIZE=24 XDG_CURRENT_DESKTOP=Hyprland XDG_SESSION_TYPE=wayland GTK_THEME=Adwaita:dark
+# the launcher's socket by absolute path: Hyprland's own runtime folder never touches wayland-0
+export WAYLAND_DISPLAY=/run/user/0/wayland-0
+mkdir -p "$HOME/.cache"
+# touch ~/.cache/omahypr/wldebug: trace Hyprland's own connection to the launcher for one start
+if [ -e "$HOME/.cache/omahypr/wldebug" ]; then rm -f "$HOME/.cache/omahypr/wldebug"; export WAYLAND_DEBUG=client; fi
+AQ_TAP3_CMD=/opt/omahypr/drawer-toggle LD_LIBRARY_PATH=/opt/omahypr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} LD_PRELOAD=/opt/omahypr/libomagbm.so:/opt/omahypr/appid-shim.so exec Hyprland -c "$HOME/.config/hypr/hyprland.lua" >"$HOME/.cache/hypr-session.log" 2>&1

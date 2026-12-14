@@ -1,0 +1,16 @@
+#!/bin/sh
+# On-screen keyboard with swipe typing (mango session): wvkbd prints the letters a finger crosses (-O), oma-swipe picks the word whose
+# letters best follow that path (geometry first, frequency second; swipeGuess was the first version), oma-typeword types its remaining letters (+ a space) with wtype.
+# Same arguments as wvkbd-mobintl. OMA_SWIPE=0 runs the plain keyboard. Word list: ~/.local/share/swipeguess/words-sv-en.txt
+# State and logs in the mango state dir ($OMA_STATE, default ~/.cache/omamango/state): swipe.log, wvkbd.pid (wvkbd's pid while it runs).
+# libwvkbd-popupfix.so: mango destroys a layer popup committed before its parent is mapped, and wvkbd then ignores all input;
+# the preload holds the popup commit until the keyboard surface has a buffer (WVKBD_POPUPFIX=0 disables). Source /opt/omamango/src/wvkbd-popupfix.
+d="${OMA_STATE:-$HOME/.cache/omamango/state}"; mkdir -p "$d"
+export PATH="/opt/omamango/bin:/opt/omamango:/opt/omahypr/bin:$PATH"
+words="$HOME/.local/share/swipeguess/words-sv-en.txt"
+if [ "${OMA_SWIPE:-1}" = 0 ] || [ ! -f "$words" ] || ! command -v python3 >/dev/null; then
+  env LD_PRELOAD=/root/.local/lib/wvkbd-noaxis.so:/opt/omamango/lib/libwvkbd-popupfix.so wvkbd-mobintl "$@" & echo $! > "$d/wvkbd.pid"; wait $!; rc=$?; rm -f "$d/wvkbd.pid"; exit $rc
+fi
+[ -f "$d/swipe.log" ] && [ "$(wc -c < "$d/swipe.log")" -gt 200000 ] && mv "$d/swipe.log" "$d/swipe.log.old"
+export OMA_SWIPE_LOG="${OMA_SWIPE_LOG:-$d/swipe.log}"   # OMA_SWIPE_LOG=/dev/null stops it
+{ env LD_PRELOAD=/root/.local/lib/wvkbd-noaxis.so:/opt/omamango/lib/libwvkbd-popupfix.so wvkbd-mobintl -O "$@" & echo $! > "$d/wvkbd.pid"; wait $!; } | /opt/omahypr/oma-swipe "$words" | oma-typeword ; rm -f "$d/wvkbd.pid"

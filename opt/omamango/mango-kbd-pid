@@ -1,0 +1,10 @@
+#!/bin/sh
+# Prints the pid of the running on-screen keyboard (wvkbd, recorded by mango-kbd in the mango state dir's wvkbd.pid) and exits 0
+# only if that process is alive and still wvkbd-mobintl; otherwise prints nothing and exits 1.
+d="${OMA_STATE:-$HOME/.cache/omamango/state}"; mkdir -p "$d"
+p=$(cat "$d/wvkbd.pid" 2>/dev/null) || exit 1
+[ -n "$p" ] && [ "$(cat "/proc/$p/comm" 2>/dev/null)" = wvkbd-mobintl ] || exit 1
+if [ -n "$OMAMANGO_SESSION" ]; then
+  tr '\0' '\n' 2>/dev/null < "/proc/$p/environ" | grep -qx "OMAMANGO_SESSION=$OMAMANGO_SESSION" || exit 1
+fi
+echo "$p"

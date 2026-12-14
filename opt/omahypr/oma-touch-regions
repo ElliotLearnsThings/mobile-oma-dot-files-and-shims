@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+# oma-touch-regions: keeps $XDG_RUNTIME_DIR/oma-touch-regions up to date for libaquamarine: the rectangle (physical output
+# px) of the on-screen keyboard while it is showing. Fingers that land inside get real multi-touch (several keys at once);
+# the rest of the screen is mouse emulation. Event-driven on Hyprland's layer events, plus a slow poll as a safety net.
+# Also (same event loop): while a window is fullscreen the bar is hidden (and shown again after), and while the keyboard is
+# up a fullscreen window shrinks above it (internal state "maximized", the app still thinks it is fullscreen).
+import json, os, socket, subprocess, sys, time, select
+rt = os.environ.get("XDG_RUNTIME_DIR", "/run/user/1002")
+out = os.path.join(rt, "oma-touch-regions")
+kbdstate = os.path.expanduser("~/.cache/omahypr/kbd")
+NS = {"wvkbd"}
+
+def hc(*a):
+    return subprocess.run(["hyprctl", *a], capture_output=True, text=True, timeout=5).stdout
+
+barstate = os.path.expanduser("~/.cache/omahypr/")
+bar_hidden_by_us = False
+maxed = None
+
+def jget(*a):
+    try:
+        return json.loads(hc(*a))
+    except Exception:
+        return {}
+
+def bar_file():
+    mode = subprocess.run(["/root/.config/hypr/bar/barmode", "status"], capture_output=True, text=True, timeout=5).stdout.strip()
+    return barstate + ("topvis" if mode == "top" else "barvis")
+
+def fullscreen_policy(kbd_shown):
+    global bar_hidden_by_us, maxed
+    aw = jget("activewindow", "-j")
+    fs = aw.get("fullscreen", 0) == 2 or aw.get("fullscreenClient", 0) == 2
+    try:
+        vis = open(bar_file()).read().strip()
+    except OSError:
+        vis = "hidden"
+    if fs and vis == "shown":
+        # also when waybar was restarted (rotation, resize): its state file says shown again
+        subprocess.run(["/root/.config/hypr/bar/ui", "bar"], timeout=5)
+        bar_hidden_by_us = True
+    elif not fs and bar_hidden_by_us:
+        if vis == "hidden":
+            subprocess.run(["/root/.config/hypr/bar/ui", "bar"], timeout=5)
+        bar_hidden_by_us = False
+    if fs and kbd_shown and aw.get("fullscreen") == 2:
+        hc("dispatch", "hl.dsp.window.fullscreen_state({ internal = 1, client = 2 })")
+        maxed = aw.get("address")
+    elif fs and not kbd_shown and aw.get("fullscreen") == 1 and aw.get("address") == maxed:
+        hc("dispatch", "hl.dsp.window.fullscreen_state({ internal = 2, client = 2 })")
+        maxed = None
+    elif not fs:
+        maxed = None
+
+def update():
+    rects = []
+    shown = False
+    try:
+        shown = open(kbdstate).read().strip() == "shown"
+        if shown:
+            scale = {m["name"]: m["scale"] for m in json.loads(hc("monitors", "-j"))}
+            for mon, v in json.loads(hc("layers", "-j")).items():
+                for ls in v["levels"].values():
+                    for l in ls:
+                        if l["namespace"] in NS and l["w"] > 0 and l["h"] > 0:
+                            s = scale.get(mon, 1)
+                            rects.append("%d %d %d %d" % (l["x"] * s, l["y"] * s, (l["x"] + l["w"]) * s, (l["y"] + l["h"]) * s))
+    except Exception:
+        pass
+    try:
+        fullscreen_policy(shown)
+    except Exception:
+        pass
+    text = "\n".join(rects) + ("\n" if rects else "")
+    try:
+        if not os.path.exists(out) or open(out).read() != text:
+            tmp = out + ".tmp"
+            open(tmp, "w").write(text)
+            os.replace(tmp, out)
+    except OSError:
+        pass
+
+sock = os.path.join(rt, "hypr", os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", ""), ".socket2.sock")
+while True:
+    try:
+        s = socket.socket(socket.AF_UNIX); s.connect(sock); s.setblocking(False)
+    except OSError:
+        time.sleep(2); continue
+    update()
+    buf = b""
+    while True:
+        r, _, _ = select.select([s], [], [], 3.0)
+        if r:
+            d = s.recv(4096)
+            if not d: break
+            buf += d
+            lines = buf.split(b"\n"); buf = lines.pop()
+            if any(l.startswith((b"openlayer", b"closelayer", b"monitor", b"configreloaded", b"fullscreen", b"activewindow", b"workspace")) for l in lines):
+                time.sleep(0.15); update()
+        else:
+            update()
+    s.close()

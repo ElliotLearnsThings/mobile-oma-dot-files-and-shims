@@ -1,0 +1,14 @@
+#!/bin/sh
+# For the workspace face: `zen-beat <tab> <engine>`. While Zen's web tab shows it keeps Zen alive
+# (see zen-idle-watch), and it prints Zen's state: running, stopped (once, just after Zen ended,
+# so the face drops its tile) or off.
+dir="$HOME/.cache/omazen"
+mkdir -p "$dir"
+[ "$1" = web ] && [ "$2" != webview ] && touch "$dir/beat"
+s=$(cat "$dir/state" 2>/dev/null)
+case "$s" in
+  running) pgrep -f '^/opt/zen/zen( |$)|^/usr/lib/firefox/firefox( |$)' >/dev/null || { echo off > "$dir/state"; s=stopped; } ;;
+  stopped) echo off > "$dir/state" ;;
+  *) s=off ;;
+esac
+echo "$s"

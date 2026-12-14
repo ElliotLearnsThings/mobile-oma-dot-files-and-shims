@@ -1,0 +1,5 @@
+#!/bin/sh
+# tmux status: phone battery, e.g. "41%" or "⚡82%"
+omalauncher battery 2>/dev/null | python3 -c 'import json,sys
+try: b=json.load(sys.stdin); print(("⚡" if b.get("charging") else "")+str(b["level"])+"%")
+except Exception: pass'

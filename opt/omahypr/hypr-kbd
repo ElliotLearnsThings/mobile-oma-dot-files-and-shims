@@ -1,0 +1,11 @@
+#!/bin/sh
+# On-screen keyboard with swipe typing: wvkbd prints the letters a finger crosses (-O), oma-swipe picks the word whose
+# letters best follow that path (geometry first, frequency second; swipeGuess was the first version), oma-typeword types its remaining letters (+ a space) with wtype.
+# Same arguments as wvkbd-mobintl. OMA_SWIPE=0 runs the plain keyboard. Word list: ~/.local/share/swipeguess/words-sv-en.txt
+words="$HOME/.local/share/swipeguess/words-sv-en.txt"
+if [ "${OMA_SWIPE:-1}" = 0 ] || [ ! -f "$words" ] || ! command -v python3 >/dev/null; then
+  exec env LD_PRELOAD=/root/.local/lib/wvkbd-noaxis.so wvkbd-mobintl "$@"
+fi
+[ -f "$HOME/.cache/omahypr/swipe.log" ] && [ "$(wc -c < "$HOME/.cache/omahypr/swipe.log")" -gt 200000 ] && mv "$HOME/.cache/omahypr/swipe.log" "$HOME/.cache/omahypr/swipe.log.old"
+export OMA_SWIPE_LOG="${OMA_SWIPE_LOG:-$HOME/.cache/omahypr/swipe.log}"   # OMA_SWIPE_LOG=/dev/null stops it
+env LD_PRELOAD=/root/.local/lib/wvkbd-noaxis.so wvkbd-mobintl -O "$@" | /opt/omahypr/oma-swipe "$words" | oma-typeword

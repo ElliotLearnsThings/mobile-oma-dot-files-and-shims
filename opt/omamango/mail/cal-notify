@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+"""cal-notify: freedesktop notifications for upcoming Google Calendar events.
+
+Uses the existing OAuth token in ~/.config/mail-tui/token.json (same Google Calendar
+scopes as mail-tui). Tapping a reminder focuses the running webapp-calendar window
+in Mango or launches `/opt/omamango/webapps/webapp-launch calendar`.
+
+Modes:
+  watch       poll Google Calendar every --poll seconds (default 120)
+  once        run one check and print count of reminders sent
+  open        focus webapp-calendar window in Mango, else launch it
+  --dry-run   print upcoming events & reminders without notifying or saving state
+"""
+import argparse
+import datetime as dt
+import glob
+import hashlib
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+H = os.path.expanduser("~")
+TOKEN_PATH = os.path.join(H, ".config", "mail-tui", "token.json")
+CLIENT_PATH = os.path.join(H, ".config", "mail-tui", "client_secret.json")
+STATE_PATH = os.environ.get("CAL_NOTIFY_STATE") or os.path.join(H, ".local", "state", "cal-notify", "seen.json")
+CAL_ICON_PATH = os.path.join(H, ".local", "share", "webapps", "calendar", "icon.png")
+CAL_ICON = CAL_ICON_PATH if os.path.isfile(CAL_ICON_PATH) else "x-office-calendar"
+SELF = os.path.abspath(__file__)
+WEBAPP_LAUNCH = "/opt/omamango/webapps/webapp-launch"
+GCAL = "https://www.googleapis.com/calendar/v3"
+
+MAX_SEEN = 1000
+LOOKAHEAD_H = 24
+DEFAULT_LEAD_MIN = 10
+LATE_GRACE_S = 300  # still alert if started within last 5 min
+
+OPEN_SH = (
+    'k=$(notify-send -w "$@") || exit 0\n'
+    'case "$k" in default|open) exec "$CAL_OPEN_BIN" open ;; esac'
+)
+
+
+def log(msg):
+    print("cal-notify: " + msg, file=sys.stderr, flush=True)
+
+
+def load_json(path, default=None):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def write_private(path, text):
+    d = os.path.dirname(os.path.abspath(path))
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def http_json(method, url, data=None, headers=None, form=False, timeout=25):
+    hdrs = dict(headers or {})
+    body = None
+    if data is not None:
+        if form:
+            body = urllib.parse.urlencode(data).encode("utf-8")
+            hdrs["Content-Type"] = "application/x-www-form-urlencoded"
+        else:
+            body = json.dumps(data).encode("utf-8")
+            hdrs["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=body, headers=hdrs, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        raw = r.read()
+        return json.loads(raw.decode("utf-8")) if raw else {}
+
+
+def access_token():
+    tok = load_json(TOKEN_PATH)
+    if not isinstance(tok, dict) or not tok.get("access_token"):
+        raise RuntimeError("no token in ~/.config/mail-tui/token.json")
+    if time.time() < float(tok.get("expires_at", 0)):
+        return tok["access_token"]
+    rt = tok.get("refresh_token")
+    if not rt:
+        raise RuntimeError("token expired and no refresh_token")
+    c = load_json(CLIENT_PATH)
+    if not isinstance(c, dict):
+        raise RuntimeError("no client_secret.json")
+    c = c.get("installed") or c.get("web") or c
+    new = http_json(
+        "POST",
+        c.get("token_uri", "https://oauth2.googleapis.com/token"),
+        {
+            "refresh_token": rt,
+            "client_id": c["client_id"],
+            "client_secret": c.get("client_secret", ""),
+            "grant_type": "refresh_token",
+        },
+        form=True,
+    )
+    tok.update(new)
+    tok["expires_at"] = time.time() + float(new.get("expires_in", 3600)) - 60
+    write_private(TOKEN_PATH, json.dumps(tok))
+    return tok["access_token"]
+
+
+def gcal_get(path):
+    return http_json("GET", GCAL + path, headers={"Authorization": "Bearer " + access_token()})
+
+
+def parse_event_start(start_obj):
+    if not isinstance(start_obj, dict):
+        return None, False
+    if "dateTime" in start_obj:
+        s = str(start_obj["dateTime"])
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        return dt.datetime.fromisoformat(s).timestamp(), False
+    if "date" in start_obj:
+        d = dt.date.fromisoformat(str(start_obj["date"]))
+        local_tz = dt.datetime.now().astimezone().tzinfo
+        return dt.datetime(d.year, d.month, d.day, 0, 0, tzinfo=local_tz).timestamp(), True
+    return None, False
+
+
+def esc(s):
+    return str(s or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def load_seen():
+    data = load_json(STATE_PATH, [])
+    if isinstance(data, dict):
+        data = data.get("seen", [])
+    if not isinstance(data, list):
+        return []
+    return [str(x) for x in data][-MAX_SEEN:]
+
+
+def save_seen(ids):
+    write_private(STATE_PATH, json.dumps(ids[-MAX_SEEN:]))
+
+
+def fetch_upcoming(now):
+    cals = [c for c in gcal_get("/users/me/calendarList").get("items", []) if not c.get("hidden")]
+    lo = dt.datetime.fromtimestamp(now - LATE_GRACE_S, dt.timezone.utc).isoformat()
+    hi = dt.datetime.fromtimestamp(now + LOOKAHEAD_H * 3600, dt.timezone.utc).isoformat()
+    out = []
+    for c in cals:
+        cal_id = c["id"]
+        cal_name = c.get("summaryOverride") or c.get("summary") or "Calendar"
+        cal_defaults = [
+            int(r["minutes"])
+            for r in (c.get("defaultReminders") or [])
+            if isinstance(r, dict) and r.get("method") in ("popup", None) and "minutes" in r
+        ]
+        q = urllib.parse.urlencode({
+            "timeMin": lo,
+            "timeMax": hi,
+            "singleEvents": "true",
+            "orderBy": "startTime",
+            "maxResults": 100,
+        })
+        try:
+            items = gcal_get(f"/calendars/{urllib.parse.quote(cal_id)}/events?{q}").get("items", [])
+        except Exception as e:
+            log(f"fetch {cal_name} failed: {e}")
+            continue
+        for it in items:
+            if it.get("status") == "cancelled" or "start" not in it:
+                continue
+            if any(a.get("self") and a.get("responseStatus") == "declined" for a in it.get("attendees", [])):
+                continue
+            start_ts, all_day = parse_event_start(it["start"])
+            if start_ts is None:
+                continue
+            rem = it.get("reminders") or {}
+            if rem.get("useDefault", True):
+                leads = list(cal_defaults)
+            else:
+                leads = [
+                    int(r["minutes"])
+                    for r in (rem.get("overrides") or [])
+                    if isinstance(r, dict) and r.get("method") in ("popup", None) and "minutes" in r
+                ]
+            if not leads and not all_day:
+                leads = [DEFAULT_LEAD_MIN]
+            leads = sorted(set(m for m in leads if 0 <= m <= LOOKAHEAD_H * 60))
+            if not leads:
+                continue
+            out.append({
+                "id": f"{cal_id}/{it.get('id', '')}",
+                "title": (it.get("summary") or "(Untitled event)").strip(),
+                "start": start_ts,
+                "all_day": all_day,
+                "location": (it.get("location") or "").strip(),
+                "calendar": cal_name,
+                "leads": leads,
+            })
+    out.sort(key=lambda e: e["start"])
+    return out
+
+
+def fmt_when(start_ts, now, all_day):
+    if all_day:
+        return "All day"
+    diff = int(round((start_ts - now) / 60.0))
+    tstr = time.strftime("%H:%M", time.localtime(start_ts))
+    if diff <= 0:
+        return f"Now ({tstr})"
+    if diff == 1:
+        return f"In 1 min ({tstr})"
+    if diff < 60:
+        return f"In {diff} min ({tstr})"
+    hrs = diff // 60
+    mins = diff % 60
+    return f"In {hrs}h {mins}m ({tstr})" if mins else f"In {hrs}h ({tstr})"
+
+
+def send_reminder(ev, lead, now, dry_run):
+    when = fmt_when(ev["start"], now, ev["all_day"])
+    parts = [when]
+    if ev["location"]:
+        parts.append(ev["location"])
+    elif ev["calendar"]:
+        parts.append(ev["calendar"])
+    body = esc(" · ".join(parts))
+    title = esc(ev["title"])
+    sync_tag = "cal-" + hashlib.sha256(f"{ev['id']}:{int(ev['start'])}".encode()).hexdigest()[:16]
+    argv = [
+        "notify-send", "-a", "Calendar", "-c", "calendar.reminder",
+        "-i", CAL_ICON, "-t", "0",
+        "-h", "string:desktop-entry:webapp-calendar",
+        "-h", f"string:x-canonical-private-synchronous:{sync_tag}",
+        "-u", "normal",
+        "-A", "default=Open", "-A", "open=Open",
+        "--", title, body,
+    ]
+    if dry_run:
+        print(json.dumps({"event": ev["title"], "when": when, "lead_min": lead, "argv": argv}, ensure_ascii=False))
+        return True
+    run = ["sh", "-c", OPEN_SH, "sh"] + argv[1:]
+    env = dict(os.environ, CAL_OPEN_BIN=SELF)
+    try:
+        subprocess.Popen(
+            run, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, start_new_session=True,
+        )
+        return True
+    except OSError as e:
+        log(f"notify-send failed: {e}")
+        return False
+
+
+def mango_ipc(cmd):
+    rt = os.environ.get("XDG_RUNTIME_DIR", "/run/user/0")
+    sp = os.environ.get("MANGO_INSTANCE_SIGNATURE")
+    if not sp or not os.path.exists(sp):
+        socks = sorted(glob.glob(os.path.join(rt, "mango-*.sock")), key=os.path.getmtime)
+        sp = socks[-1] if socks else None
+    if not sp:
+        return None
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(1.0)
+    try:
+        s.connect(sp)
+        s.sendall((cmd + "\n").encode("utf-8"))
+        s.shutdown(socket.SHUT_WR)
+        chunks = []
+        while True:
+            b = s.recv(65536)
+            if not b:
+                break
+            chunks.append(b)
+        raw = b"".join(chunks).decode("utf-8", "replace").strip()
+        try:
+            return json.loads(raw)
+        except ValueError:
+            return raw
+    except Exception:
+        return None
+    finally:
+        s.close()
+
+
+def open_calendar():
+    data = mango_ipc("get all-clients")
+    if isinstance(data, dict):
+        for c in data.get("clients", []):
+            aid = str(c.get("appid") or "").lower()
+            if aid == "webapp-calendar" or "calendar" in aid:
+                cid = int(c["id"])
+                mango_ipc(f"dispatch focusid client,{cid}")
+                return 0
+    subprocess.Popen(
+        [WEBAPP_LAUNCH, "calendar"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    return 0
+
+
+def run_pass(dry_run):
+    now = time.time()
+    events = fetch_upcoming(now)
+    seen = load_seen()
+    seen_set = set(seen)
+    sent_keys = []
+    count = 0
+    for ev in events:
+        for lead in ev["leads"]:
+            fire_at = ev["start"] - lead * 60
+            if fire_at <= now <= ev["start"] + LATE_GRACE_S:
+                key = f"{ev['id']}|{int(ev['start'])}|{lead}"
+                if key in seen_set:
+                    continue
+                if send_reminder(ev, lead, now, dry_run):
+                    seen_set.add(key)
+                    sent_keys.append(key)
+                    count += 1
+    if dry_run:
+        print(json.dumps({"dry_run": True, "upcoming_events": len(events), "due_now": count}))
+    elif sent_keys:
+        save_seen(seen + sent_keys)
+    return count
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Google Calendar desktop reminder notifications.")
+    ap.add_argument("mode", nargs="?", choices=["watch", "once", "open"], default="watch")
+    ap.add_argument("--poll", type=int, default=120, help="poll interval in seconds (default 120)")
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args()
+
+    if args.mode == "open":
+        return open_calendar()
+    if args.mode == "once" or args.dry_run:
+        try:
+            n = run_pass(args.dry_run)
+            if not args.dry_run:
+                print(n)
+            return 0
+        except Exception as e:
+            log(f"check failed: {e}")
+            return 1
+
+    while True:
+        try:
+            run_pass(False)
+        except Exception as e:
+            log(f"poll error: {e}")
+        time.sleep(max(30, args.poll))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

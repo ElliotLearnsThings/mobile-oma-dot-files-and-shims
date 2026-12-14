@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>notify test</title>
+</head>
+<body>
+<button id="ask">Ask permission and notify</button>
+<script>
+function fire() {
+  if (!('Notification' in window)) { document.title = 'no Notification API'; return; }
+  Notification.requestPermission().then(p => {
+    if (p === 'granted') new Notification('webapp test', { body: 'hello from the web page' });
+    document.title = 'perm=' + p;
+  });
+}
+document.getElementById('ask').addEventListener('click', fire);
+setTimeout(fire, 1000);
+</script>
+</body>
+</html>

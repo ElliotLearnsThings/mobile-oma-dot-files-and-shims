@@ -1,0 +1,17 @@
+#!/bin/sh
+# Zen inside an owl Terminal tile: `Terminal { command: "zen-tile [url]" }`.
+# omalauncher starts the tile's foot with --app-id=<id> and shows whichever window has
+# that app_id; Zen's main window takes it (fxscale-shim in ~/.local/lib/omazen sets it),
+# so the tile shows Zen while foot waits behind it. When Zen quits, the tile stops.
+# zen-idle-watch closes Zen after 5 minutes without the web tab showing.
+id=$(tr '\0' '\n' < /proc/$PPID/cmdline | sed -n 's/^--app-id=//p' | head -1)
+[ -z "$id" ] && id=$(tr '\0' '\n' < "/proc/$(ps -o ppid= -p $PPID | tr -d ' ')/cmdline" | sed -n 's/^--app-id=//p' | head -1)
+if [ -z "$id" ]; then echo "zen-tile: not in a Terminal tile (no foot --app-id above me)"; exec "$HOME/.local/bin/zen" "$@"; fi
+dir="$HOME/.cache/omazen"
+mkdir -p "$dir"
+touch "$dir/beat"
+echo running > "$dir/state"; echo $$ > "$dir/pid"
+# exec keeps this pid, so the watchdog watches Zen itself
+setsid "$HOME/.local/bin/zen-idle-watch" $$ </dev/null >/dev/null 2>&1 &
+printf '\033]0;zen\007opening Zen…\n'
+OMA_APP_ID="$id" exec "$HOME/.local/bin/zen" "$@"

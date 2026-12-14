@@ -1,0 +1,8 @@
+{
+  "enabled": true,
+  "respect_dnd": true,
+  "min_urgency": "low",
+  "dedupe_seconds": 2.0,
+  "window_target": "auto",
+  "apps": {}
+}

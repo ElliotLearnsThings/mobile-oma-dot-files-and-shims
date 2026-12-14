@@ -1,0 +1,621 @@
+#!/usr/bin/env python3
+"""notify-tui: Gruvbox TUI & CLI for Mango -> Android notification passthrough.
+
+Controls /opt/omamango/ui/notify-bridge (present16 native passthrough) via
+~/.config/omamango/notify-passthrough.json (hot-reloaded automatically).
+
+Usage:
+  notify-tui                  launch interactive TUI
+  notify-tui --status         print bridge & passthrough status
+  notify-tui --enable         enable Android passthrough
+  notify-tui --disable        disable Android passthrough
+  notify-tui --restart        restart notify-bridge daemon
+  notify-tui --test [app]     send a test notification through the full stack
+"""
+import argparse
+import curses
+import glob
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, "/opt/omamango/ui")
+try:
+    import notif_store
+except Exception:
+    notif_store = None
+
+HOME = os.path.expanduser("~")
+CONFIG_PATH = os.environ.get("OMA_NOTIFY_CONFIG") or os.path.join(HOME, ".config/omamango/notify-passthrough.json")
+BRIDGE_BIN = "/opt/omamango/ui/notify-bridge"
+BRIDGE_LOCK = "/run/user/0/omamango-notify-bridge.lock"
+BRIDGE_LOG = os.path.join(HOME, ".cache/omamango/notify-bridge.log")
+WEBAPPS_DIR = "/opt/omamango/webapps/apps"
+
+DEFAULT_CFG = {
+    "enabled": True,
+    "respect_dnd": True,
+    "min_urgency": "low",
+    "dedupe_seconds": 2.0,
+    "window_target": "auto",
+    "apps": {},
+}
+
+URG_CYCLE = ["low", "normal", "critical"]
+PRIO_CYCLE = ["auto", "high", "default", "low", "min"]
+WIN_CYCLE = ["auto", "mango", "none"]
+
+
+def slugify(text):
+    return re.sub(r"[^a-z0-9]+", "-", (text or "").strip().lower()).strip("-")[:48] or "linux"
+
+
+def load_cfg():
+    cfg = json.loads(json.dumps(DEFAULT_CFG))
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict):
+            cfg.update(d)
+            if not isinstance(cfg.get("apps"), dict):
+                cfg["apps"] = {}
+    except Exception:
+        pass
+    return cfg
+
+
+def save_cfg(cfg):
+    os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
+    tmp = CONFIG_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, CONFIG_PATH)
+
+
+def bridge_pids():
+    pids = []
+    my = os.getpid()
+    for p in os.listdir("/proc"):
+        if not p.isdigit() or int(p) == my:
+            continue
+        try:
+            cmd = open(f"/proc/{p}/cmdline", "rb").read().replace(b"\x00", b" ").decode("utf-8", "replace")
+            if "/opt/omamango/ui/notify-bridge" in cmd and "flock" not in cmd and "notify-tui" not in cmd:
+                pids.append(int(p))
+        except Exception:
+            pass
+    return pids
+
+
+def start_bridge():
+    if bridge_pids():
+        return True, "already running"
+    os.makedirs(os.path.dirname(BRIDGE_LOG), exist_ok=True)
+    env = os.environ.copy()
+    if os.path.exists("/usr/local/lib/libfastpath.so"):
+        env["LD_PRELOAD"] = "/usr/local/lib/libfastpath.so"
+    with open(BRIDGE_LOG, "a") as lf:
+        subprocess.Popen(
+            ["flock", "-n", BRIDGE_LOCK, BRIDGE_BIN],
+            stdin=subprocess.DEVNULL,
+            stdout=lf,
+            stderr=lf,
+            start_new_session=True,
+            env=env,
+        )
+    time.sleep(0.35)
+    pids = bridge_pids()
+    return (bool(pids), f"started (pid {pids[0]})" if pids else "failed to start")
+
+
+def stop_bridge():
+    pids = bridge_pids()
+    if not pids:
+        return True, "already stopped"
+    for p in pids:
+        try:
+            os.kill(p, signal.SIGTERM)
+        except OSError:
+            pass
+    time.sleep(0.3)
+    return True, "stopped"
+
+
+def restart_bridge():
+    stop_bridge()
+    return start_bridge()
+
+
+def mako_dnd_is_on():
+    try:
+        r = subprocess.run(["makoctl", "mode"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=0.8, text=True)
+        return r.returncode == 0 and "do-not-disturb" in r.stdout.split()
+    except Exception:
+        return False
+
+
+def toggle_mako_dnd():
+    subprocess.run(["makoctl", "mode", "-t", "do-not-disturb"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0)
+
+
+def signal_waybar_badge():
+    try:
+        p = int(open(os.path.join(HOME, ".cache/omamango/state/waybar.pid")).read().strip())
+        os.kill(p, 42)
+    except Exception:
+        pass
+
+
+def send_test_notif(app_name="Mango"):
+    try:
+        subprocess.run(
+            ["notify-send", "-a", app_name, "-u", "normal",
+             f"Passthrough Test ({app_name})",
+             f"Desktop -> Android bridge check at {time.strftime('%H:%M:%S')}"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0,
+        )
+        return True, f"Sent test notification as '{app_name}'"
+    except Exception as e:
+        return False, f"notify-send failed: {e}"
+
+
+def collect_apps(cfg):
+    """Merge webapps, history apps, and configured per-app rules into a sorted list."""
+    items = {}
+    # 1. Configured webapps
+    for path in sorted(glob.glob(os.path.join(WEBAPPS_DIR, "*.env"))):
+        try:
+            v = {}
+            for tok in shlex.split(open(path).read()):
+                k, _, val = tok.partition("=")
+                v[k] = val
+            n = v.get("NAME")
+            if n:
+                items[slugify(n)] = {"key": slugify(n), "label": n, "source": "webapp", "url": v.get("URL", "")}
+        except Exception:
+            pass
+    # 2. Seen in notif_store
+    if notif_store is not None:
+        try:
+            for r in notif_store.load_all():
+                a = (r.get("app") or "").strip()
+                if not a:
+                    continue
+                k = slugify(a)
+                if k not in items:
+                    items[k] = {"key": k, "label": a, "source": "seen", "url": ""}
+        except Exception:
+            pass
+    # 3. Custom rules
+    for k, rule in cfg.get("apps", {}).items():
+        if k not in items:
+            items[k] = {"key": k, "label": k, "source": "rule", "url": ""}
+
+    out = []
+    for k in sorted(items.keys()):
+        it = items[k]
+        rule = cfg.get("apps", {}).get(k, {})
+        it["enabled"] = rule.get("enabled", True)
+        it["priority"] = rule.get("priority", "auto")
+        it["has_rule"] = k in cfg.get("apps", {})
+        out.append(it)
+    return out
+
+
+def fmt_age(ts):
+    if not ts:
+        return ""
+    d = max(0, int(time.time() - float(ts)))
+    if d < 60:
+        return f"{d}s"
+    if d < 3600:
+        return f"{d // 60}m"
+    if d < 86400:
+        return f"{d // 3600}h"
+    return f"{d // 86400}d"
+
+
+class NotifyTUI:
+    def __init__(self, stdscr):
+        self.scr = stdscr
+        self.tab = 0  # 0=Overview, 1=Apps, 2=History
+        self.sel = [0, 0, 0]
+        self.scroll = [0, 0, 0]
+        self.cfg = load_cfg()
+        self.apps = []
+        self.history = []
+        self.handled = set()
+        self.status_msg = "Ready · Hot-reloads notify-bridge automatically"
+        self.refresh_data()
+
+    def refresh_data(self):
+        self.cfg = load_cfg()
+        self.apps = collect_apps(self.cfg)
+        if notif_store is not None:
+            try:
+                self.history = notif_store.load_all()[:80]
+                self.handled = notif_store.get_handled()
+            except Exception:
+                self.history = []
+                self.handled = set()
+
+    def init_colors(self):
+        curses.start_color()
+        curses.use_default_colors()
+        # Gruvbox-friendly ANSI palette
+        curses.init_pair(1, curses.COLOR_YELLOW, -1)              # amber accent
+        curses.init_pair(2, curses.COLOR_GREEN, -1)               # active / ON
+        curses.init_pair(3, curses.COLOR_RED, -1)                 # stopped / muted
+        curses.init_pair(4, curses.COLOR_CYAN, -1)                # info / webapp
+        curses.init_pair(5, curses.COLOR_BLACK, curses.COLOR_YELLOW)  # selected / active tab
+        curses.init_pair(6, curses.COLOR_WHITE, -1)               # primary text
+        curses.init_pair(7, curses.COLOR_BLACK, curses.COLOR_CYAN)    # secondary badge
+
+    def safe_add(self, y, x, text, attr=0):
+        h, w = self.scr.getmaxyx()
+        if y < 0 or y >= h or x >= w:
+            return
+        max_len = w - x - 1
+        if max_len <= 0:
+            return
+        try:
+            self.scr.addnstr(y, x, text, max_len, attr)
+        except curses.error:
+            pass
+
+    def overview_rows(self):
+        pids = bridge_pids()
+        dnd = mako_dnd_is_on()
+        return [
+            ("bridge", "Bridge Daemon", f"● RUNNING (pid {pids[0]})" if pids else "○ STOPPED",
+             "Enter/r: restart · s: start · x: stop", 2 if pids else 3),
+            ("enabled", "Android Passthrough", "ON  (forwarding to phone)" if self.cfg.get("enabled", True) else "OFF (history & mako only)",
+             "Enter/Space: toggle master passthrough", 2 if self.cfg.get("enabled", True) else 3),
+            ("respect_dnd", "Respect Mako DND", "ON  (pause phone in DND)" if self.cfg.get("respect_dnd", True) else "OFF (always forward)",
+             "Enter/Space: toggle", 2 if self.cfg.get("respect_dnd", True) else 1),
+            ("mako_dnd", "Mako Do Not Disturb", "ACTIVE (silenced)" if dnd else "OFF",
+             "Enter/D: toggle mako DND mode", 1 if dnd else 6),
+            ("min_urgency", "Minimum Urgency", str(self.cfg.get("min_urgency", "low")).upper(),
+             "Enter/u: cycle low (all) -> normal -> critical", 4),
+            ("dedupe", "Dedupe Window", f"{float(self.cfg.get('dedupe_seconds', 2.0)):.1f} s",
+             "+/- or Enter: adjust duplicate suppression", 4),
+            ("window_target", "Tap Window Target", str(self.cfg.get("window_target", "auto")),
+             "Enter/w: cycle auto -> mango -> none", 4),
+            ("test", "Send Test Notification", "▶ Fire D-Bus -> Mako -> Android",
+             "Enter/t: verify live end-to-end passthrough", 1),
+        ]
+
+    def draw(self):
+        self.scr.erase()
+        h, w = self.scr.getmaxyx()
+
+        # Header
+        pids = bridge_pids()
+        unread = sum(1 for r in self.history if r.get("id") not in self.handled)
+        title = "  󰂚 NOTIFICATION PASSTHROUGH  "
+        self.safe_add(0, 0, title, curses.color_pair(5) | curses.A_BOLD)
+        badge = f" {'● BRIDGE ON' if pids else '○ BRIDGE OFF'} │ {'PASSTHROUGH ON' if self.cfg.get('enabled', True) else 'PAUSED'} │ {unread} unread "
+        self.safe_add(0, len(title) + 1, badge, curses.color_pair(2 if pids and self.cfg.get("enabled", True) else 3) | curses.A_BOLD)
+
+        # Tabs
+        tabs = [f" [1] Controls ", f" [2] Apps & WebApps ({len(self.apps)}) ", f" [3] History ({unread}/{len(self.history)}) "]
+        tx = 1
+        for i, tb in enumerate(tabs):
+            attr = (curses.color_pair(5) | curses.A_BOLD) if i == self.tab else curses.color_pair(6)
+            self.safe_add(2, tx, tb, attr)
+            tx += len(tb) + 2
+        self.safe_add(3, 0, "─" * max(1, w - 1), curses.color_pair(1))
+
+        body_top = 4
+        body_h = max(1, h - 7)
+
+        if self.tab == 0:
+            rows = self.overview_rows()
+            self.sel[0] = max(0, min(len(rows) - 1, self.sel[0]))
+            for idx, (key, label, val, hint, col) in enumerate(rows):
+                y = body_top + idx * 2
+                if y + 1 >= h - 3:
+                    break
+                selected = (idx == self.sel[0])
+                prefix = "▸ " if selected else "  "
+                row_attr = (curses.color_pair(5) | curses.A_BOLD) if selected else curses.color_pair(6)
+                self.safe_add(y, 1, f"{prefix}{label:<24}", row_attr)
+                val_attr = (curses.color_pair(5) | curses.A_BOLD) if selected else (curses.color_pair(col) | curses.A_BOLD)
+                self.safe_add(y, 28, f" {val} ", val_attr)
+                self.safe_add(y + 1, 4, hint, curses.A_DIM)
+
+        elif self.tab == 1:
+            self.safe_add(body_top, 2, f"{'APP / WEBAPP':<24} {'TYPE':<9} {'PHONE':<10} {'PRIORITY':<10} {'INFO'}", curses.color_pair(1) | curses.A_BOLD)
+            list_top = body_top + 1
+            vis_h = max(1, body_h - 1)
+            if not self.apps:
+                self.safe_add(list_top + 1, 3, "No apps yet. Press 'a' to add a rule or create a webapp.", curses.A_DIM)
+            else:
+                self.sel[1] = max(0, min(len(self.apps) - 1, self.sel[1]))
+                if self.sel[1] < self.scroll[1]:
+                    self.scroll[1] = self.sel[1]
+                elif self.sel[1] >= self.scroll[1] + vis_h:
+                    self.scroll[1] = self.sel[1] - vis_h + 1
+                for i in range(self.scroll[1], min(len(self.apps), self.scroll[1] + vis_h)):
+                    a = self.apps[i]
+                    y = list_top + (i - self.scroll[1])
+                    selected = (i == self.sel[1])
+                    st = "ON" if a["enabled"] else "MUTED"
+                    pr = a["priority"]
+                    line = f"{'▸ ' if selected else '  '}{a['label'][:22]:<22} {a['source']:<9} {st:<10} {pr:<10} {a.get('url', '')}"
+                    if selected:
+                        attr = curses.color_pair(5) | curses.A_BOLD
+                    elif not a["enabled"]:
+                        attr = curses.color_pair(3)
+                    elif a["source"] == "webapp":
+                        attr = curses.color_pair(4)
+                    else:
+                        attr = curses.color_pair(6)
+                    self.safe_add(y, 0, line, attr)
+
+        else:
+            self.safe_add(body_top, 2, f"{'ST':<3} {'AGE':<5} {'APP':<16} {'TITLE & BODY'}", curses.color_pair(1) | curses.A_BOLD)
+            list_top = body_top + 1
+            vis_h = max(1, body_h - 1)
+            if not self.history:
+                self.safe_add(list_top + 1, 3, "No notifications recorded yet. Press 't' to send a test.", curses.A_DIM)
+            else:
+                self.sel[2] = max(0, min(len(self.history) - 1, self.sel[2]))
+                if self.sel[2] < self.scroll[2]:
+                    self.scroll[2] = self.sel[2]
+                elif self.sel[2] >= self.scroll[2] + vis_h:
+                    self.scroll[2] = self.sel[2] - vis_h + 1
+                for i in range(self.scroll[2], min(len(self.history), self.scroll[2] + vis_h)):
+                    r = self.history[i]
+                    y = list_top + (i - self.scroll[2])
+                    selected = (i == self.sel[2])
+                    is_h = r.get("id") in self.handled
+                    dot = "✓" if is_h else "●"
+                    age = fmt_age(r.get("t"))
+                    app = (r.get("app") or "?")[:15]
+                    msg = f"{r.get('title', '')} — {r.get('text', '')}".replace("\n", " ")
+                    line = f"{'▸' if selected else ' '} {dot} {age:<5} {app:<16} {msg}"
+                    attr = (curses.color_pair(5) | curses.A_BOLD) if selected else (curses.A_DIM if is_h else curses.color_pair(6))
+                    self.safe_add(y, 0, line, attr)
+
+        # Footer / status bar
+        self.safe_add(h - 3, 0, "─" * max(1, w - 1), curses.color_pair(1))
+        self.safe_add(h - 2, 1, self.status_msg, curses.color_pair(2))
+        if self.tab == 0:
+            help_txt = "j/k:Move  Enter/Space:Toggle  t:Test  r:Restart  D:Mako DND  Tab/1-3:Tabs  q:Quit"
+        elif self.tab == 1:
+            help_txt = "j/k:Move  Space:Mute/Unmute  p:Priority  t:Test App  a:Add App  d:Reset  Tab/1-3:Tabs  q:Quit"
+        else:
+            help_txt = "j/k:Move  Space:Mark Handled  c:Clear All Unread  t:Test  R:Refresh  Tab/1-3:Tabs  q:Quit"
+        self.safe_add(h - 1, 1, help_txt, curses.A_DIM)
+        self.scr.refresh()
+
+    def prompt_text(self, label):
+        h, w = self.scr.getmaxyx()
+        curses.echo()
+        curses.curs_set(1)
+        self.safe_add(h - 2, 0, " " * (w - 1), curses.color_pair(5))
+        self.safe_add(h - 2, 1, label, curses.color_pair(5) | curses.A_BOLD)
+        self.scr.refresh()
+        try:
+            raw = self.scr.getstr(h - 2, len(label) + 2, 40)
+            val = raw.decode("utf-8", errors="replace").strip()
+        except Exception:
+            val = ""
+        curses.noecho()
+        curses.curs_set(0)
+        return val
+
+    def activate_overview(self, key, delta=1):
+        if key == "bridge":
+            ok, msg = restart_bridge()
+            self.status_msg = f"Bridge: {msg}"
+        elif key == "enabled":
+            self.cfg["enabled"] = not self.cfg.get("enabled", True)
+            save_cfg(self.cfg)
+            self.status_msg = f"Android passthrough {'ENABLED' if self.cfg['enabled'] else 'DISABLED'}"
+        elif key == "respect_dnd":
+            self.cfg["respect_dnd"] = not self.cfg.get("respect_dnd", True)
+            save_cfg(self.cfg)
+            self.status_msg = f"Respect Mako DND: {'ON' if self.cfg['respect_dnd'] else 'OFF'}"
+        elif key == "mako_dnd":
+            toggle_mako_dnd()
+            self.status_msg = f"Mako DND is now {'ON' if mako_dnd_is_on() else 'OFF'}"
+        elif key == "min_urgency":
+            cur = self.cfg.get("min_urgency", "low")
+            nxt = URG_CYCLE[(URG_CYCLE.index(cur) + delta) % len(URG_CYCLE)] if cur in URG_CYCLE else "low"
+            self.cfg["min_urgency"] = nxt
+            save_cfg(self.cfg)
+            self.status_msg = f"Minimum urgency -> {nxt}"
+        elif key == "dedupe":
+            cur = float(self.cfg.get("dedupe_seconds", 2.0))
+            nxt = round(max(0.0, min(10.0, cur + (0.5 * delta))), 1)
+            self.cfg["dedupe_seconds"] = nxt
+            save_cfg(self.cfg)
+            self.status_msg = f"Dedupe window -> {nxt:.1f}s"
+        elif key == "window_target":
+            cur = self.cfg.get("window_target", "auto")
+            nxt = WIN_CYCLE[(WIN_CYCLE.index(cur) + delta) % len(WIN_CYCLE)] if cur in WIN_CYCLE else "auto"
+            self.cfg["window_target"] = nxt
+            save_cfg(self.cfg)
+            self.status_msg = f"Tap-to-open window target -> {nxt}"
+        elif key == "test":
+            _, self.status_msg = send_test_notif("Mango")
+            time.sleep(0.2)
+            self.refresh_data()
+
+    def run(self):
+        curses.curs_set(0)
+        self.scr.timeout(1500)
+        self.scr.keypad(True)
+        curses.mousemask(curses.ALL_MOUSE_EVENTS)
+        self.init_colors()
+
+        while True:
+            self.draw()
+            ch = self.scr.getch()
+            if ch == -1:
+                self.refresh_data()
+                continue
+            if ch in (ord("q"), ord("Q"), 27):
+                break
+            elif ch == ord("1"):
+                self.tab = 0
+            elif ch == ord("2"):
+                self.tab = 1
+                self.refresh_data()
+            elif ch == ord("3"):
+                self.tab = 2
+                self.refresh_data()
+            elif ch == 9:  # Tab
+                self.tab = (self.tab + 1) % 3
+                self.refresh_data()
+            elif ch in (curses.KEY_DOWN, ord("j")):
+                self.sel[self.tab] += 1
+            elif ch in (curses.KEY_UP, ord("k")):
+                self.sel[self.tab] = max(0, self.sel[self.tab] - 1)
+            elif ch == ord("R"):
+                self.refresh_data()
+                self.status_msg = "Refreshed"
+            elif ch == ord("t"):
+                app_name = self.apps[self.sel[1]]["label"] if (self.tab == 1 and self.apps) else "Mango"
+                _, self.status_msg = send_test_notif(app_name)
+                time.sleep(0.2)
+                self.refresh_data()
+            elif ch == ord("D"):
+                toggle_mako_dnd()
+                self.status_msg = f"Mako DND is now {'ON' if mako_dnd_is_on() else 'OFF'}"
+            elif ch == curses.KEY_MOUSE:
+                try:
+                    _, mx, my, _, _ = curses.getmouse()
+                    if my == 2:
+                        if mx < 16:
+                            self.tab = 0
+                        elif mx < 42:
+                            self.tab = 1
+                        else:
+                            self.tab = 2
+                        self.refresh_data()
+                except curses.error:
+                    pass
+            elif self.tab == 0:
+                rows = self.overview_rows()
+                key = rows[self.sel[0]][0]
+                if ch in (10, 13, ord(" ")):
+                    self.activate_overview(key, 1)
+                elif ch in (ord("+"), ord("="), curses.KEY_RIGHT):
+                    self.activate_overview(key, 1)
+                elif ch in (ord("-"), curses.KEY_LEFT):
+                    self.activate_overview(key, -1)
+                elif ch == ord("r"):
+                    _, m = restart_bridge()
+                    self.status_msg = f"Bridge: {m}"
+                elif ch == ord("s"):
+                    _, m = start_bridge()
+                    self.status_msg = f"Bridge: {m}"
+                elif ch == ord("x"):
+                    _, m = stop_bridge()
+                    self.status_msg = f"Bridge: {m}"
+                elif ch == ord("u"):
+                    self.activate_overview("min_urgency", 1)
+                elif ch == ord("w"):
+                    self.activate_overview("window_target", 1)
+            elif self.tab == 1:
+                if ch == ord("a"):
+                    name = self.prompt_text("Add app name: ")
+                    if name:
+                        k = slugify(name)
+                        self.cfg.setdefault("apps", {})[k] = {"enabled": True, "priority": "auto"}
+                        save_cfg(self.cfg)
+                        self.refresh_data()
+                        self.status_msg = f"Added rule for '{k}'"
+                elif self.apps:
+                    a = self.apps[self.sel[1]]
+                    k = a["key"]
+                    if ch in (10, 13, ord(" ")):
+                        rule = self.cfg.setdefault("apps", {}).setdefault(k, {"enabled": True, "priority": "auto"})
+                        rule["enabled"] = not rule.get("enabled", True)
+                        save_cfg(self.cfg)
+                        self.refresh_data()
+                        self.status_msg = f"{a['label']}: phone passthrough {'ON' if rule['enabled'] else 'MUTED'}"
+                    elif ch == ord("p"):
+                        rule = self.cfg.setdefault("apps", {}).setdefault(k, {"enabled": True, "priority": "auto"})
+                        cur = rule.get("priority", "auto")
+                        nxt = PRIO_CYCLE[(PRIO_CYCLE.index(cur) + 1) % len(PRIO_CYCLE)] if cur in PRIO_CYCLE else "auto"
+                        rule["priority"] = nxt
+                        save_cfg(self.cfg)
+                        self.refresh_data()
+                        self.status_msg = f"{a['label']}: Android priority -> {nxt}"
+                    elif ch in (ord("d"), curses.KEY_DC):
+                        if k in self.cfg.get("apps", {}):
+                            del self.cfg["apps"][k]
+                            save_cfg(self.cfg)
+                            self.refresh_data()
+                            self.status_msg = f"Reset custom rule for '{a['label']}'"
+            elif self.tab == 2:
+                if ch == ord("c") and notif_store is not None:
+                    for r in self.history:
+                        if r.get("id") not in self.handled:
+                            notif_store.set_handled(r.get("id"), True)
+                    signal_waybar_badge()
+                    self.refresh_data()
+                    self.status_msg = "Cleared all unread notifications"
+                elif self.history and ch in (10, 13, ord(" ")) and notif_store is not None:
+                    r = self.history[self.sel[2]]
+                    rid = r.get("id")
+                    new_flag = rid not in self.handled
+                    notif_store.set_handled(rid, new_flag)
+                    signal_waybar_badge()
+                    self.refresh_data()
+                    self.status_msg = "Marked handled" if new_flag else "Restored to unread"
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="notify-tui", description="Mango -> Android notification passthrough TUI")
+    ap.add_argument("--status", action="store_true", help="Print bridge & passthrough status JSON")
+    ap.add_argument("--enable", action="store_true", help="Enable Android notification passthrough")
+    ap.add_argument("--disable", action="store_true", help="Disable Android notification passthrough")
+    ap.add_argument("--restart", action="store_true", help="Restart notify-bridge daemon")
+    ap.add_argument("--test", nargs="?", const="Mango", metavar="APP", help="Send a test notification")
+    args = ap.parse_args()
+
+    if args.enable:
+        c = load_cfg(); c["enabled"] = True; save_cfg(c)
+        print("Android notification passthrough: ENABLED")
+        return 0
+    if args.disable:
+        c = load_cfg(); c["enabled"] = False; save_cfg(c)
+        print("Android notification passthrough: DISABLED")
+        return 0
+    if args.restart:
+        ok, msg = restart_bridge()
+        print(f"notify-bridge: {msg}")
+        return 0 if ok else 1
+    if args.test is not None:
+        ok, msg = send_test_notif(args.test)
+        print(msg)
+        return 0 if ok else 1
+    if args.status:
+        c = load_cfg()
+        pids = bridge_pids()
+        print(json.dumps({
+            "bridge_running": bool(pids),
+            "bridge_pids": pids,
+            "mako_dnd": mako_dnd_is_on(),
+            "config_path": CONFIG_PATH,
+            "config": c,
+        }, indent=2))
+        return 0
+
+    curses.wrapper(lambda scr: NotifyTUI(scr).run())
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

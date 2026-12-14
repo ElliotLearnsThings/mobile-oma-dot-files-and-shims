@@ -1,0 +1,38 @@
+#!/bin/sh
+# Mango nested in the launcher (additive twin of /opt/omahypr/hypr-session). Runs as root; mango has no root check.
+# TARGET: WAYLAND_DISPLAY_TARGET (default /run/user/0/wayland-0). appid-shim always preloaded (keeps the launcher socket safe).
+# A/B switches without editing this file (e.g. OMAGBM_SCALE=1, OMAGBM_LIB=..., OMA_TOUCH_POINTER=0, OMA_SWIPE_RATIO=2); see /root/claude/reports/mango-perf.md
+if [ -f "$HOME/.config/mango/session.env" ]; then . "$HOME/.config/mango/session.env"; fi
+ICD=/usr/local/share/vulkan/icd.d/freedreno_icd.aarch64.json
+export VK_ICD_FILENAMES="$ICD" VK_DRIVER_FILES="$ICD" MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink \
+  LIBGL_DRIVERS_PATH=/usr/local/omalauncher-mesa/lib/dri \
+  __EGL_VENDOR_LIBRARY_FILENAMES=/usr/local/share/glvnd/egl_vendor.d/50_mesa.json \
+  OMAGBM_SCALE="${OMAGBM_SCALE:-2}" XCURSOR_SIZE=24 XDG_CURRENT_DESKTOP=mango XDG_SESSION_TYPE=wayland GTK_THEME=Adwaita:dark \
+  OMA_EDGE_TOP_PX="${OMA_EDGE_TOP_PX:-44}" \
+  OMA_EDGE_SIDE_PX="${OMA_EDGE_SIDE_PX:-10}" \
+  WLR_BACKENDS=wayland
+export WAYLAND_DISPLAY="${WAYLAND_DISPLAY_TARGET:-/run/user/0/wayland-0}"
+[ -n "$MANGO_RT" ] && export XDG_RUNTIME_DIR="$MANGO_RT"
+mkdir -p "$HOME/.cache"
+# touch shim hooks (libomagbm-wlr.so): 3-finger gestures and the top-edge swipe
+B=/root/.config/mango/bar
+# swipes: like Hyprland's workspace swipe, these also go to empty tags; the *_have_client variants skip empty ones
+export OMA_TAP3_CMD="${OMA_TAP3_CMD:-/opt/omamango/drawer-toggle}" OMA_PINCH_CMD="${OMA_PINCH_CMD:-mmsg dispatch togglefullscreen}" \
+  OMA_SWIPE_LEFT_CMD="${OMA_SWIPE_LEFT_CMD:-mmsg dispatch viewtoright,0}" OMA_SWIPE_RIGHT_CMD="${OMA_SWIPE_RIGHT_CMD:-mmsg dispatch viewtoleft,0}" \
+  OMA_SWIPE_UP_CMD="${OMA_SWIPE_UP_CMD:-$B/kbd-set show}" OMA_SWIPE_DOWN_CMD="${OMA_SWIPE_DOWN_CMD:-$B/kbd-set hide}" \
+  OMA_EDGE_TOP_CMD="${OMA_EDGE_TOP_CMD:-/opt/omamango/ui/notif-drawer toggle}" \
+  OMA_EDGE_BOTTOM_LEFT_CMD="${OMA_EDGE_BOTTOM_LEFT_CMD:-mmsg dispatch viewtoright,0}" OMA_EDGE_BOTTOM_RIGHT_CMD="${OMA_EDGE_BOTTOM_RIGHT_CMD:-mmsg dispatch viewtoleft,0}" \
+  PATH=/opt/omamango/bin:/opt/omamango:/opt/omahypr/bin:$PATH
+OMA_STATE="${OMA_STATE:-$HOME/.cache/omamango/state}"; mkdir -p "$OMA_STATE"
+OMA_TOUCH_REGIONS="${OMA_TOUCH_REGIONS:-${MANGO_RT:-${XDG_RUNTIME_DIR:-/run/user/1002}}/omamango-touch-regions}"
+OMA_GESTURE_LOG="${OMA_GESTURE_LOG:-$OMA_STATE/gesture.log}"
+# keep the gesture log from growing without bound: past 200000 bytes it is moved aside once
+if [ -f "$OMA_GESTURE_LOG" ] && [ "$(wc -c < "$OMA_GESTURE_LOG")" -gt 200000 ]; then mv -f "$OMA_GESTURE_LOG" "$OMA_GESTURE_LOG.old"; fi
+OMA_TOUCH_FIFO="${OMA_TOUCH_FIFO:-$OMA_STATE/touch.fifo}"
+# marker inherited by every process of this session; mango-window stop reaps by it
+OMAMANGO_SESSION=$$
+export OMA_STATE OMA_TOUCH_REGIONS OMA_GESTURE_LOG OMA_TOUCH_FIFO OMAMANGO_SESSION
+export OMAGBM_SIZE_FILE="${MANGO_RT:-${XDG_RUNTIME_DIR:-/run/user/1002}}/omagbm-size"
+mkdir -p "$HOME/.cache/omamango"; echo $$ > "$HOME/.cache/omamango/pid"   # exec keeps this pid: it becomes mango's
+FP=""; [ -f /usr/local/lib/libfastpath.so ] && FP=":/usr/local/lib/libfastpath.so"
+exec env LD_PRELOAD="${OMAGBM_LIB:-/opt/omamango/libomagbm-wlr.so}:/opt/omahypr/appid-shim.so${FP}" mango ${MANGO_DEBUG:+-d} -c "${MANGO_CONF:-$HOME/.config/mango/config.conf}" >"${MANGO_LOG:-$HOME/.cache/mango-session.log}" 2>&1

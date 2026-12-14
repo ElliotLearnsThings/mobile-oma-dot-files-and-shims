@@ -1,0 +1,9 @@
+set selection-clipboard clipboard
+set recolor false
+set adjust-open best-fit
+set scroll-step 80
+set guioptions sv
+map <C-d> scroll half-down
+map <C-u> scroll half-up
+map D toggle_page_mode
+map i recolor

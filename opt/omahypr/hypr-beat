@@ -1,0 +1,12 @@
+#!/bin/sh
+# For the workspace face: `hypr-beat <tab>`. While the hypr tab shows it keeps Hyprland alive (hypr-idle-watch)
+# and prints its state: running, stopped (once, just after it ended, so the face drops its tile) or off.
+dir="$HOME/.cache/omahypr"; mkdir -p "$dir"
+[ "$1" = hypr ] && touch "$dir/beat"
+s=$(cat "$dir/state" 2>/dev/null)
+case "$s" in
+  running) pgrep -x Hyprland >/dev/null || { echo off > "$dir/state"; s=stopped; } ;;
+  stopped) echo off > "$dir/state" ;;
+  *) s=off ;;
+esac
+echo "$s"

@@ -1,0 +1,12 @@
+{
+  "host": "imap.gmail.com",
+  "port": 993,
+  "tls": true,
+  "tlsOptions": { "rejectUnauthorized": true },
+  "username": "you@gmail.com",
+  "passwordCmd": "<PLACEHOLDER: command that prints the password or token>",
+  "xoauth2": true,
+  "boxes": ["INBOX"],
+  "onNewMail": "notify-send -a mail -c email.arrived -i mail-unread 'New mail' 'You have new mail'",
+  "onNewMailPost": ""
+}

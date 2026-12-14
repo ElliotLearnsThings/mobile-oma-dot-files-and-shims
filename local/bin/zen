@@ -1,0 +1,3 @@
+#!/bin/sh
+# Zen browser (aarch64 build in /opt/zen), launched like Firefox: see ~/.local/bin/ff
+FF_BIN=/opt/zen/zen exec "$HOME/.local/bin/ff" "$@"

@@ -1,0 +1,63 @@
+#!/bin/sh
+# Start PipeWire (video/portal only), WirePlumber, and refresh xdg-desktop-portal(-wlr)
+# for the current Mango Wayland session. Leaves PulseAudio (/run/user/0/pulse/native) untouched.
+set -u
+
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/0}"
+export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-mango}"
+export XDG_SESSION_TYPE="${XDG_SESSION_TYPE:-wayland}"
+
+# Keep only libfastpath.so in LD_PRELOAD if present (never preload compositor shims into daemons)
+if [ -f /usr/local/lib/libfastpath.so ]; then
+  export LD_PRELOAD=/usr/local/lib/libfastpath.so
+else
+  unset LD_PRELOAD
+fi
+
+logdir="${HOME:-/root}/.cache/omamango"
+mkdir -p "$logdir"
+
+# Push current Wayland/desktop env to the D-Bus session daemon so activated portals see this Mango socket
+if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+  dbus-update-activation-environment \
+    WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_RUNTIME_DIR DISPLAY \
+    >"$logdir/portals-env.log" 2>&1 || true
+fi
+
+# Start PipeWire if not running (video/ScreenCast only; PulseAudio owns audio output)
+if ! pgrep -x pipewire >/dev/null 2>&1; then
+  setsid pipewire >"$logdir/pipewire.log" 2>&1 </dev/null &
+  i=0
+  while [ ! -S "$XDG_RUNTIME_DIR/pipewire-0" ] && [ "$i" -lt 40 ]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+fi
+
+# Start WirePlumber (video/portal-only profile configured in ~/.config/wireplumber/wireplumber.conf.d/)
+if ! pgrep -x wireplumber >/dev/null 2>&1; then
+  setsid wireplumber >"$logdir/wireplumber.log" 2>&1 </dev/null &
+  sleep 0.3
+fi
+
+# Refresh portals so they bind the current WAYLAND_DISPLAY and load xdg-desktop-portal-wlr
+pkill -TERM -f '[/]usr/lib/xdg-desktop-portal-wlr' 2>/dev/null || true
+pkill -TERM -f '[/]usr/lib/xdg-desktop-portal( |$)' 2>/dev/null || true
+sleep 0.3
+
+if [ -x /usr/lib/xdg-desktop-portal-wlr ]; then
+  WLR_PRELOAD="${LD_PRELOAD:-}"
+  if [ -f /opt/omamango/lib/libxdpw-gbm-guard.so ]; then
+    WLR_PRELOAD="/opt/omamango/lib/libxdpw-gbm-guard.so${WLR_PRELOAD:+:$WLR_PRELOAD}"
+  fi
+  setsid env ${WLR_PRELOAD:+LD_PRELOAD="$WLR_PRELOAD"} /usr/lib/xdg-desktop-portal-wlr -r >"$logdir/portal-wlr.log" 2>&1 </dev/null &
+  sleep 0.2
+fi
+
+if [ -x /usr/lib/xdg-desktop-portal ]; then
+  PORTAL_PRELOAD="${LD_PRELOAD:-}"
+  if [ -f /opt/omamango/lib/libprocroot-shim.so ]; then
+    PORTAL_PRELOAD="/opt/omamango/lib/libprocroot-shim.so${PORTAL_PRELOAD:+:$PORTAL_PRELOAD}"
+  fi
+  setsid env ${PORTAL_PRELOAD:+LD_PRELOAD="$PORTAL_PRELOAD"} /usr/lib/xdg-desktop-portal -r >"$logdir/portal.log" 2>&1 </dev/null &
+fi

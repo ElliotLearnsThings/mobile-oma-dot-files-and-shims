@@ -1,0 +1,78 @@
+#!/bin/sh
+# Fast status + heartbeat for mango.owl: `mango-beat mango [n]`.
+# Touches ~/.cache/omamango/beat while the mango face is visible, checks real process/window/crash state,
+# and outputs one structured line:
+#   status=<running|starting|window|nowin|hung|crashed|stopped|off> closed=<0|1> reason=<...>
+dir="$HOME/.cache/omamango"; mkdir -p "$dir"
+[ "$1" = mango ] && touch "$dir/beat"
+
+closed=0
+[ -e "$dir/closed" ] && closed=1
+
+mp=$(cat "$dir/pid" 2>/dev/null)
+alive=0
+[ -n "$mp" ] && [ "$(cat "/proc/$mp/comm" 2>/dev/null)" = mango ] && alive=1
+
+st=$(cat "$dir/state" 2>/dev/null)
+owner=$(cat "$dir/owner" 2>/dev/null)
+last=$(cat "$dir/last-exit" 2>/dev/null)
+now=$(date +%s)
+started=$(cat "$dir/started-at" 2>/dev/null || echo 0)
+age=$((now - started))
+
+status="off"
+reason="-"
+
+if [ "$alive" = 1 ]; then
+  # Give a fresh launch up to 6s to bind its IPC socket & map output before declaring nowin
+  if [ "$st" = starting ] && [ "$age" -lt 6 ]; then
+    status="starting"
+    reason="${owner:-tile}"
+  else
+    ws=$(/opt/omamango/mango-window status 2>/dev/null)
+    case "$ws" in
+      running)
+        if [ "$owner" = window ]; then
+          status="window"
+          reason="standalone"
+        else
+          status="running"
+          reason="tile"
+        fi ;;
+      hung)
+        status="hung"
+        reason="unresponsive" ;;
+      *)
+        if [ "$age" -lt 6 ]; then
+          status="starting"
+          reason="${owner:-tile}"
+        else
+          status="nowin"
+          reason="no-output"
+        fi ;;
+    esac
+  fi
+else
+  # Mango is not running
+  case "$st" in
+    crashed)
+      status="crashed"
+      reason="${last#crashed:}"
+      [ -z "$reason" ] && reason="unknown" ;;
+    stopped)
+      status="stopped"
+      reason="${last#stopped:}"
+      [ -z "$reason" ] && reason="stopped" ;;
+    running|starting)
+      # Died without mango-tile updating state (e.g. SIGKILL to both foot & mango)
+      echo crashed > "$dir/state"
+      echo "crashed:killed" > "$dir/last-exit"
+      status="crashed"
+      reason="killed" ;;
+    *)
+      status="off"
+      reason="-" ;;
+  esac
+fi
+
+echo "status=$status closed=$closed reason=$reason"

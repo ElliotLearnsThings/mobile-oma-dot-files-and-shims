@@ -1,0 +1,13 @@
+#!/bin/sh
+# hypr-gesture next|prev|kbd — what the launcher runs for a touch gesture on the Hyprland tile
+# (window.gesture-* in style.toml). The launcher's commands run as root with no Hyprland environment.
+export XDG_RUNTIME_DIR=/run/user/1002
+sig=$(ls -t /run/user/1002/hypr 2>/dev/null | head -1)
+[ -n "$sig" ] || exit 1
+export HYPRLAND_INSTANCE_SIGNATURE=$sig
+case "$1" in
+  next) hyprctl dispatch 'hl.dsp.focus({ workspace = "r+1" })' ;;
+  prev) hyprctl dispatch 'hl.dsp.focus({ workspace = "r-1" })' ;;
+  kbd)  /root/.config/hypr/bar/ui kbd ;;
+  *) echo "usage: hypr-gesture next|prev|kbd" >&2; exit 2 ;;
+esac

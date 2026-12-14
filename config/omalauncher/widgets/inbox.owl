@@ -1,0 +1,1717 @@
+face "inbox" {
+  // A whole home page in three tabs, left of the workspace page:
+  //   mail      new Gmail mail, sorted by jev, with the next steps jev suggests for each. Swipe left:
+  //             handled; swipe right: current; long-press: groups and Gmail links. Wide: read it,
+  //             let Sonnet draft a reply, save it to Gmail Drafts and send it from the Gmail app.
+  //   chats     WhatsApp, from its notifications
+  //   calendar  day, week and month views of Google Calendar. Long-press an event (or ✎) for edit
+  //             mode: drag events to move them, drag their bottom edge to change their length,
+  //             then save. Before signing in, the phone's calendars show, read only.
+  // Mail and calendar come from ~/.config/mail-tui/mail.py (Google APIs + OAuth; jev through Vercel's API).
+  meta { owl: 29 }
+  requires { pacman: ["python"] }
+  // Monocraft for every text and field on this page only; the launcher's own font stays as it is.
+  let mc = "~/.local/share/fonts/Monocraft.ttf"
+  // No lock: while editing, the dragged event keeps the finger, so home doesn't move; the bar at the
+  // top of the page shows edit mode instead of the launcher's chip.
+  // the whole screen: under the status bar too, which stays hidden (a swipe down from the top shows it)
+  edge: true
+  statusBar: false
+  // no frame around the page: its own background runs to every edge
+  padding: 0
+
+  // What the mail tab shows: "inbox" is the built-in inbox (jev sorting, swipe to handle, drafts);
+  // "app" makes the tab open the Gmail app instead.
+  let mailMode = "inbox"
+  let mailNative = mailMode != "inbox"
+  source sync = cmd(mailNative ? "true" : "python3 ~/.config/mail-tui/mail.py sync") every 3m timeout 90s
+  source inbox = file("~/.cache/mail-tui/inbox.json") json
+  // the reply being written (Sonnet, in the background), its goal and attachments: see mail.py compose-*
+  source compose = file("~/.cache/mail-tui/compose.json") json
+  source now = clock every 1m
+  source cal = android.calendar
+  source bat = android.battery
+  source modes = android.modes
+  source notes = android.notifications
+  source dr = android.drawer
+  source waIdx = file("~/.local/share/inbox-chats/index.json") json
+  source waTh = cmd(waChat == "" ? "echo null" : "python3 ~/.config/mail-tui/wa.py thread ${sh(waChat)} ${waShown}") json every 10m
+
+  state tab = "mail" persist
+  state full = false
+  state navDrag = 0
+  // chats: WhatsApp messages kept from its notifications, in ~/.local/share/inbox-chats (wa.py).
+  // waLog is the old in-widget log: moved to those files once, then emptied.
+  state waLog = [] persist
+  state waMig = null
+  state waAdd = null
+  state waChat = ""
+  state waRead = {} persist
+  // notification key -> chat: after a reply WhatsApp titles the chat's notification "You"
+  state waKeys = {} persist
+  // what was already sent to wa.py: "chat|time|text"
+  state waSeen = [] persist
+  // the thread loads its newest waShown messages; "earlier messages" loads 40 more
+  state waShown = 40
+  state waMore = false
+  state waScroll = -1
+  // mail
+  state filter = "inbox"
+  state sel = null
+  state bodyRes = null
+  state renderRes = null
+  state mailView = "rendered" persist
+  state draftRes = null
+  state sendRes = null
+  state actRes = null
+  state draftShown = ""
+  state typed = ""
+  state hint = ""
+  state shownBody = ""
+  state busy = ""
+  state status = ""
+  state flips = {}
+  // current: the user's own flag (swipe right); flips and curFlips show a change before the next sync does
+  state curFlips = {}
+  // long-press a mail: its menu of the user's groups ("g:<name>" filters show one)
+  state grpMenu = ""
+  state newGroup = ""
+  state dragId = ""
+  state dragX = 0
+  // calendar
+  state calView = "week" persist
+  state calDay = 0
+  state editing = false
+  state moves = {}
+  // saved moves Google hasn't shown back yet: drawn where they were moved to at once (optimistic),
+  // dropped once a fetch agrees; a failed one goes back into moves, unsaved, to retry or cancel
+  state pending = {}
+  state dragKey = ""
+  state dragMode = "move"
+  state dragDX = 0
+  state dragDY = 0
+  state selKey = ""
+  state applyRes = null
+  state calStatus = ""
+  // colors picked here, shown at once until a fetch shows them back: {event key: "#rrggbb"}, {label: "#rrggbb" or ""}
+  state colorFlips = {}
+  state labelFlips = {}
+  state colorRes = null
+  state colorBusy = 0
+  // a new event or task being made (long-press empty space, or +): {start, end, allDay, kind, colorId, calId}
+  state newEv = null
+  state newTitle = ""
+  state newRes = null
+  // one create per cache id: {sid, body, busy}; a retry of the same body keeps its sid, so mail.py replays it
+  state newSend = null
+  state saveReq = 0
+  state newDY = 0
+  state monthDrag = 0
+
+  // ---------- mail values ----------
+  let wide = (tileWidth ?? 0) > (tileHeight ?? 1) || (tileWidth ?? 0) >= 720
+  let paneW = wide ? (tileWidth ?? 400) * 0.4 : (tileWidth ?? 400)
+  let msgs = (inbox.messages ?? []).map(m => merge(m, {handled: get(flips, m.id, m.handled ?? false), current: get(curFlips, m.id, m.current ?? false)}))
+  let open = msgs.filter(m => !m.handled)
+  let done = msgs.filter(m => m.handled)
+  let currentList = msgs.filter(m => m.current)
+  let mailGroups = inbox.groups ?? []
+  // Gmail links: Android hands them to the Gmail app where it takes mail.google.com links, else the browser.
+  // authuser= picks the signed-in account (u/0 can be another one); find searches for exactly this mail.
+  let gmailAcct = enc(inbox.me ?? "")
+  let inGroup = startsWith(filter, "g:") ? replace(filter, "g:", "") : ""
+  let cats = ["urgent", "reply", "meeting", "receipt", "newsletter", "social", "other", "new"]
+  let present = cats.filter(c => any(open, m => m.category == c))
+  let shown = filter == "inbox" ? open : filter == "handled" ? done : filter == "current" ? currentList : inGroup != "" ? msgs.filter(m => any(m.groups ?? [], g => g == inGroup)) : open.filter(m => m.category == filter)
+  let cur = sel == null ? null : find(msgs, m => m.id == sel)
+  // the mail as its HTML draws it (headless Chromium, script off: mail.py render), sized to the reading pane
+  let rendered = renderRes == null ? null : parseJson(renderRes)
+  let paneW = ((tileWidth ?? 800) - 24) * 0.6 - 40
+  let showPic = cur != null && mailView == "rendered" && rendered != null && rendered.ok && rendered.html == true && contains(rendered.path ?? "", cur.id)
+  let cmp = cur != null && compose != "" && compose.id == cur.id ? compose : null
+  let writing = cmp != null && cmp.state == "writing"
+  let atts = cmp != null ? (cmp.attachments ?? []) : []
+  let body = bodyRes == null ? null : parseJson(bodyRes)
+  let unread = count(open, m => m.unread)
+  // ---------- calendar values ----------
+  let weekdays = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+  let today = fmtTime(now, "yyyy-MM-dd")
+  let todayNoon = parseTime(today + " 12:00")
+  let anchor = todayNoon + calDay * 86400
+  let weekStart = anchor - indexOf(weekdays, fmtTime(anchor, "EEE", null, "en")) * 86400
+  let monthFirst = parseTime(fmtTime(anchor, "yyyy-MM") + "-01 12:00")
+  let gridStart = monthFirst - indexOf(weekdays, fmtTime(monthFirst, "EEE", null, "en")) * 86400
+  let nextMonth = parseTime(fmtTime(monthFirst + 32 * 86400, "yyyy-MM") + "-01 12:00")
+  let prevMonth = parseTime(fmtTime(monthFirst - 86400, "yyyy-MM") + "-01 12:00")
+  // fetch in 4-week buckets, so stepping a day doesn't fetch again
+  let rangeFrom = floor(anchor / 2419200) * 2419200 - 21 * 86400
+  let rangeTo = rangeFrom + 84 * 86400
+
+  source gc = cmd("python3 ~/.config/mail-tui/mail.py cal ${rangeFrom} ${rangeTo}") every 5m timeout 60s json
+
+  let google = gc.ok == true
+  let evsRaw = google ? gc.events : (cal.events ?? []).map(e => merge(e, {key: e.id, days: [fmtTime(e.start, "yyyy-MM-dd")], lane: 0, lanes: 1, editable: false}))
+  let evsCol = evsRaw.map(e => get(colorFlips, e.key) != null ? merge(e, {color: get(colorFlips, e.key)}) : e.colorFrom != "event" && (e.label ?? "") != "" && get(labelFlips, e.label) != null ? merge(e, {color: get(labelFlips, e.label) != "" ? get(labelFlips, e.label) : e.calColor}) : e)
+  let evs = evsCol.map(e => get(moves, e.key) != null ? merge(e, {start: get(moves, e.key).start, end: get(moves, e.key).end, days: [fmtTime(get(moves, e.key).start, "yyyy-MM-dd")], lane: 0, lanes: 1, moved: true}) : get(pending, e.key) != null ? merge(e, {start: get(pending, e.key).start, end: get(pending, e.key).end, days: [fmtTime(get(pending, e.key).start, "yyyy-MM-dd")], lane: 0, lanes: 1, pending: true}) : e)
+  let nPending = count(values(pending), p => p.doneAt == null)
+  let byDay = groupBy(flatten(evs.map(e => e.days.map(d => {d: d, e: e}))), x => x.d)
+  let viewDays = calView == "day" ? [anchor] : range(7).map(i => weekStart + i * 86400)
+  let firstHour = 6
+  let hourH = wide ? 56 : 48
+  let totalH = (24 - firstHour) * hourH
+  let gutter = 44
+  let calW = (tileWidth ?? 400) - 32 - (editing && wide ? 284 : 0)
+  let colW = (calW - gutter) / len(viewDays)
+  let nMoves = len(keys(moves))
+  let calTitle = calView == "month" ? fmtTime(anchor, "MMMM yyyy") : calView == "week" ? fmtTime(weekStart, "d MMM") + " – " + fmtTime(weekStart + 6 * 86400, "d MMM yyyy") : fmtTime(anchor, "EEEE d MMMM")
+  let perCell = wide ? 4 : 2
+  let hexd = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+  let nowY = ((now - parseTime(today)) / 3600 - firstHour) * hourH
+  let todayInView = any(viewDays, t => fmtTime(t, "yyyy-MM-dd") == today)
+  // Google's event colors (what an event's color can be set to) and its full palette, for labels
+  let gEventColors = [{id: "11", c: "#d50000", n: "Tomato"}, {id: "4", c: "#e67c73", n: "Flamingo"}, {id: "6", c: "#f4511e", n: "Tangerine"}, {id: "5", c: "#f6bf26", n: "Banana"}, {id: "2", c: "#33b679", n: "Sage"}, {id: "10", c: "#0b8043", n: "Basil"}, {id: "7", c: "#039be5", n: "Peacock"}, {id: "9", c: "#3f51b5", n: "Blueberry"}, {id: "1", c: "#7986cb", n: "Lavender"}, {id: "3", c: "#8e24aa", n: "Grape"}, {id: "8", c: "#616161", n: "Graphite"}]
+  let gPalette = ["#d50000", "#e67c73", "#f4511e", "#ef6c00", "#f09300", "#f6bf26", "#e4c441", "#c0ca33", "#7cb342", "#33b679", "#0b8043", "#009688", "#039be5", "#4285f4", "#3f51b5", "#7986cb", "#b39ddb", "#9e69af", "#8e24aa", "#ad1457", "#d81b60", "#795548", "#a79b8e", "#616161"]
+  let selEv = selKey == "" ? null : find(evs, e => e.key == selKey)
+  let selColorable = google && selEv != null && selEv.colorable == true
+  let gcCals = google ? (gc.calendars ?? []) : []
+  let newCal = newEv == null ? null : (find(gcCals, c => c.id == newEv.calId) ?? (len(gcCals) > 0 ? gcCals[0] : null))
+  let newColor = newEv == null ? accent : newEv.kind == "task" ? "#4285f4" : newEv.colorId != "" ? (find(gEventColors, g => g.id == newEv.colorId) ?? {c: "#039be5"}).c : (newCal ?? {color: "#039be5"}).color
+  let newDates = newEv == null ? "" : newEv.allDay || newEv.kind == "task" ? fmtTime(newEv.start, "yyyyMMdd") + "/" + fmtTime(newEv.start + 86400, "yyyyMMdd") : fmtTime(newEv.start, "yyyyMMdd'T'HHmmss") + "/" + fmtTime(newEv.end, "yyyyMMdd'T'HHmmss")
+  let newBody = newEv == null ? "" : newEv.kind == "task" ? toJson({title: newTitle, due: newEv.start}) : toJson({calId: newCal == null ? "" : newCal.id, title: newTitle, start: newEv.start, end: newEv.end, allDay: newEv.allDay, colorId: newEv.colorId})
+
+  // the drawer's apps (for the WhatsApp icon on the chats tab)
+  let pool = (dr.apps ?? []).filter(a => !a.paused)
+
+  // ---------- chats (WhatsApp, from its notifications) ----------
+  let waNotes = (notes.items ?? []).filter(i => i.package == "com.whatsapp" || i.package == "com.whatsapp.w4b")
+  let waLive = waNotes.filter(i => i.title != "WhatsApp" && i.title != "WhatsApp Business" && !match(i.text ?? "", "^[0-9]+ (new )?messages") && i.title != "")
+  let waIdxList = waIdx == null || waIdx == "" ? [] : waIdx
+  let waList = waIdxList.map(c => {chat: c.chat, last: c.last, n: count(c.inTimes ?? [], t => t > get(waRead, c.chat, 0))})
+  let waUnread = sum(waList, c => c.n)
+  let waThOk = waChat != "" && waTh != null && waTh != "" && waTh.chat == waChat
+  let waThread = waThOk ? waTh.messages : []
+  let waTotal = waThOk ? waTh.total : 0
+  // the chat's live notification, also once a reply has retitled it "You"
+  let waNote = waChat == "" ? null : find(waLive, i => i.title == waChat || (i.title == "You" && get(waKeys, i.key, "") == waChat))
+  let waReplyIdx = waNote == null ? -1 : indexOf((waNote.actions ?? []).map(x => x.reply == true), true)
+  let waAppIcon = (find(pool, a => a.name == "WhatsApp") ?? {}).icon
+
+  // Keep each WhatsApp message as it shows up in the shade (a chat's notification says its newest).
+  // A notification titled "You" is the user's own reply in the chat that notification belongs to.
+  on waLive first {
+    let named = value.filter(i => i.title != "You")
+    let keys2 = reduce(named, (acc, i) => set(acc, i.key, i.title), waKeys)
+    if len(named) > 0 { waKeys = keys2 }
+    let waMsgs = value.map(i => {chat: i.title == "You" ? get(keys2, i.key, "") : i.title, text: i.text ?? "", time: i.time, me: i.title == "You"}).filter(m => m.chat != "" && m.text != "")
+    let fresh = waMsgs.filter(m => !any(waSeen, s => s == "${m.chat}|${m.time}|${m.text}"))
+    if len(fresh) > 0 {
+      waSeen = take(flatten([fresh.map(m => "${m.chat}|${m.time}|${m.text}"), waSeen]), 200)
+      waAdd = run("python3 ~/.config/mail-tui/wa.py add ${sh(toJson(fresh))}")
+    }
+  }
+  // move the old in-widget log into the files once; empty it only when that worked
+  on waLog first {
+    if len(value) > 0 && waMig == null {
+      waMig = run("python3 ~/.config/mail-tui/wa.py add ${sh(toJson(value))}")
+    }
+  }
+  on waMig {
+    let r = parseJson(value ?? "")
+    if r != null && r.ok == true { waLog = [] }
+  }
+  // after "earlier messages", keep the place: glide to the message that was at the top
+  on waTh {
+    if waMore && waThOk {
+      waMore = false
+      waScroll = max(0, len(waThread) - 1 - (waShown - 40))
+    }
+  }
+
+  on draftRes {
+    let r = parseJson(value)
+    if !r.ok { status = r.error ?? "couldn't start the draft" }
+  }
+  // a finished draft lands in compose.json; show it once, and keep what's typed when only attachments change
+  on compose {
+    if value != "" && value.id != null && value.id == sel {
+      if value.state == "ready" && value.body != shownBody { shownBody = value.body; draftShown = value.body; typed = value.body; status = "draft ready: edit it, then save it to Gmail to check and send there" }
+      if value.state == "error" { status = value.error ?? "draft failed" }
+      if value.state == "cancelled" { status = "draft cancelled" }
+    }
+  }
+  // mail is never sent from here: it's saved to Gmail Drafts and checked and sent in the Gmail app
+  on sendRes {
+    let r = parseJson(value)
+    if r.ok { status = "saved to Gmail Drafts ✓ · check and send it in Gmail"; draftShown = ""; typed = ""; shownBody = ""; androidApp("com.google.android.gm") } else { status = r.error ?? "saving failed" }
+    busy = ""
+  }
+  on actRes {
+    let r = parseJson(value)
+    status = r.ok ? "added to Google Tasks ✓ " + (r.task ?? "") : (r.error ?? "failed")
+  }
+  on applyRes {
+    let r = parseJson(value)
+    let ok = r != null && r.ok == true
+    let failedIds = r == null ? null : (r.failedIds ?? null)
+    // unconfirmed ones that failed: all of them when the answer says nothing about which
+    let bad = values(pending).filter(p => p.doneAt == null && (ok ? false : failedIds == null ? true : any(failedIds, i => i == p.id)))
+    // the rest are saved: keep drawing them moved until a fetch shows them there
+    pending = reduce(values(pending), (acc, p) => p.doneAt != null ? acc : any(bad, b => b.key == p.key) ? remove(acc, p.key) : set(acc, p.key, merge(p, {doneAt: now})), pending)
+    if len(bad) > 0 {
+      moves = merge(reduce(bad, (acc, b) => set(acc, b.key, remove(b, "doneAt")), {}), moves)
+      editing = true
+      calStatus = (r == null ? "saving failed" : (r.error ?? "saving failed")) + " · try save again or cancel"
+    } else {
+      calStatus = "saved ${r.done} ✓"
+    }
+    refresh()
+  }
+  // a fetch that shows a saved move where it was moved to ends its overlay; one that never agrees
+  // (changed elsewhere, or out of range) is let go a minute after Google said it was saved
+  on gc {
+    if colorBusy == 0 && (len(keys(colorFlips)) > 0 || len(keys(labelFlips)) > 0) { colorFlips = {}; labelFlips = {} }
+    if nPending < len(keys(pending)) {
+      pending = reduce(values(pending), (acc, p) => p.doneAt != null && (any(value.events ?? [], e => e.key == p.key && e.start == p.start && e.end == p.end) || now - p.doneAt >= 60) ? remove(acc, p.key) : acc, pending)
+    }
+  }
+  // Enter and save both ask here; nothing is sent while a create is in flight
+  on saveReq {
+    if newEv != null && !(newSend != null && newSend.busy) {
+      let sid = newSend != null && newSend.body == newBody ? newSend.sid : "c" + str(int(now)) + "-" + str(random(1000000000))
+      newSend = {sid: sid, body: newBody, busy: true}
+      calStatus = "saving…"
+      newRes = run("python3 ~/.config/mail-tui/mail.py " + (newEv.kind == "task" ? "task-new " : "cal-new ") + sh(sid) + " " + sh(newBody))
+    }
+  }
+  // an answer for another sid is stale: a closed sheet's or an earlier try's
+  on newRes {
+    let r = parseJson(value ?? "")
+    if newSend != null && (r == null || r.sid == newSend.sid) {
+      if r != null && r.ok == true {
+        calStatus = (r.task != null ? "task added ✓ " : "event added ✓ ") + (r.task ?? r.title ?? "")
+        newEv = null
+        newTitle = ""
+        newSend = null
+      } else {
+        newSend = merge(newSend, {busy: false})
+        calStatus = r != null && r.busy == true ? "still saving, try again in a moment" : "couldn't save: " + (r == null ? "?" : (r.error ?? "?"))
+      }
+    } else if r != null && r.ok == true && newEv == null {
+      calStatus = (r.task != null ? "task added ✓ " : "event added ✓ ") + (r.task ?? r.title ?? "")
+    }
+  }
+  on colorRes {
+    let r = parseJson(value ?? "")
+    colorBusy = max(0, colorBusy - 1)
+    if r == null || r.ok != true { calStatus = "color: " + (r == null ? "failed" : (r.error ?? "failed")); colorFlips = {}; labelFlips = {} } else { calStatus = "color saved ✓" }
+  }
+  on bodyRes { busy = "" }
+  // Once the file agrees with what was swiped, forget the local overrides.
+  on inbox {
+    flips = {}; curFlips = {}
+    if inGroup != "" && !any(value.groups ?? [], g => g == inGroup) { filter = "inbox" }
+  }
+
+  // ---------- pieces ----------
+
+  component Chip(label, tint, on) {
+    Text { font: mc;
+      text: label
+      style: small
+      color: on ? background : tint
+      background: on ? tint : alpha(tint, 0.16)
+      padding: [10, 4]
+      radius: 10 * corners
+    }
+  }
+
+  // a pinned site: its icon, its name while it's the one showing, and an × to unpin while editing
+  // an open tab: its site's icon, and its name while it's the one showing
+  // a web shortcut: the site's own icon and its name
+  component ActionChip(a) {
+    Text { font: mc;
+      text: (a.kind == "calendar" ? "◷ " : a.kind == "task" ? "☐ " : a.kind == "reply" ? "↩ " : "✦ ") + a.label
+      style: small
+      color: a.kind == "calendar" ? blue : a.kind == "task" ? green : a.kind == "reply" ? yellow : purple
+      background: alpha(a.kind == "calendar" ? blue : a.kind == "task" ? green : a.kind == "reply" ? yellow : purple, 0.14)
+      padding: [9, 4]
+      radius: 10 * corners
+    }
+  }
+
+  component MailCard(m, picked, now) {
+    let tint = m.category == "urgent" ? red : m.category == "reply" ? yellow : m.category == "meeting" ? blue : m.category == "receipt" ? green : m.category == "newsletter" ? magenta : m.category == "social" ? cyan : muted
+    Row {
+      gap: 10
+      padding: [10, 9]
+      radius: 8 * corners
+      background: picked ? alpha(accent, 0.18) : alpha(foreground, 0.07)
+      Box { width: 3; height: 50; radius: 2; background: tint }
+      Column {
+        gap: 2
+        weight: 1
+        Row {
+          gap: 6
+          if m.unread {
+            Text { font: mc; text: "●"; style: small; color: accent }
+          }
+          Text { font: mc; text: m.fromName; bold: m.unread; maxLines: 1; weight: 1; color: m.unread ? foreground : dark_foreground }
+          if m.current {
+            Text { font: mc; text: "◆"; style: small; color: orange }
+          }
+          if m.starred {
+            Text { font: mc; text: "★"; style: small; color: yellow }
+          }
+          Text { font: mc; text: fmtAgo(m.time, now); style: small; color: muted }
+        }
+        Text { font: mc; text: m.subject; style: small; bold: m.unread; maxLines: 1 }
+        Row {
+          gap: 6
+          Text { font: mc; text: m.summary != "" ? m.summary : m.snippet; style: small; color: muted; maxLines: 1; weight: 1 }
+          Text { font: mc; text: m.category; style: label; color: tint }
+        }
+      }
+    }
+  }
+
+  // a card's header line: the glyph in the accent, the name, a quiet note
+  component Head(glyph, title, note) {
+    Row {
+      gap: 8
+      align: center
+      Text { font: mc; text: glyph; color: accent }
+      Text { font: mc; text: title; bold: true }
+      Text { font: mc; text: note; style: small; color: muted; maxLines: 1 }
+    }
+  }
+
+  // An event block, filled with its color, as a calendar app draws it.
+  component EventFace(e, compact, ink, tall) {
+    Column {
+      fill: true
+      gap: 0
+      padding: compact ? [4, 2] : [7, 4]
+      Text { font: mc; text: e.title != "" ? e.title : "(no title)"; style: small; bold: true; color: ink; maxLines: tall ? (compact ? 2 : 3) : 1 }
+      if tall && !compact {
+        Text { font: mc; text: fmtTime(e.start, "HH:mm") + (compact ? "" : "–" + fmtTime(e.end, "HH:mm") + (e.location != "" ? " · " + e.location : "")); style: label; color: alpha(ink, 0.75); maxLines: 1 }
+      }
+    }
+  }
+
+  // ---------- page ----------
+
+  Box {
+   align: topEnd
+   Column {
+    fill: true
+    gap: 10
+    padding: full ? 0 : [screenLeft + 8, screenTop + 4, screenRight + 8, 0]
+    background: alpha(background, 0.78)
+    frost: max(tileFrost, 18)
+
+    // edit mode, at the very top
+    if editing {
+      Row {
+        gap: 10
+        padding: [12, 6]
+        radius: 10 * corners
+        background: alpha(accent, 0.22)
+        border: 1
+        borderColor: alpha(accent, 0.6)
+        Text { font: mc; text: "✎"; color: accent }
+        Text { font: mc; text: nMoves == 0 ? "editing calendar · drag events to move, bottom edge to resize" : "editing calendar · ${nMoves} unsaved change" + (nMoves == 1 ? "" : "s"); style: small; weight: 1; maxLines: 1 }
+        if nMoves > 0 {
+          Text { font: mc;
+            text: "save"
+            style: small
+            bold: true
+            color: background
+            background: accent
+            padding: [10, 3]
+            radius: 8 * corners
+            onTap: {
+              let batch = values(moves)
+              pending = reduce(batch, (acc, m) => set(acc, m.key, merge(m, {doneAt: null})), pending)
+              calStatus = "saving ${len(batch)}…"
+              applyRes = run("python3 ~/.config/mail-tui/mail.py cal-apply ${sh(toJson(batch.map(m => {calId: m.calId, id: m.id, title: m.title, start: m.start, end: m.end})))}")
+              moves = {}; editing = false; selKey = ""
+            }
+          }
+        }
+        Text { font: mc; text: nMoves > 0 ? "cancel" : "done"; style: small; color: accent; padding: [6, 3]; onTap: { moves = {}; editing = false; selKey = ""; calStatus = "" } }
+      }
+      // the selected event's color
+      if selColorable {
+        Column {
+          gap: 8
+          padding: [12, 8]
+          radius: 10 * corners
+          background: alpha(foreground, 0.07)
+          Row {
+            gap: 8
+            Box { width: 12; height: 12; radius: 6; background: selEv.color }
+            Text { font: mc; text: selEv.title != "" ? selEv.title : "(no title)"; style: small; bold: true; maxLines: 1; weight: 1 }
+            Text { font: mc; text: "×"; color: muted; padding: [6, 0]; onTap: selKey = "" }
+          }
+          Row {
+            gap: 6
+            Text { font: mc; text: "google"; style: label; color: muted; width: 54 }
+            // the calendar's own color: no color of the event's own
+            Box {
+              width: 26
+              height: 26
+              radius: 13
+              align: center
+              background: selEv.calColor
+              border: selEv.colorId == "" && get(colorFlips, selEv.key) == null || get(colorFlips, selEv.key) == selEv.calColor ? 2 : 0
+              borderColor: foreground
+              onTap: {
+                colorFlips = set(colorFlips, selEv.key, selEv.calColor)
+                colorBusy = colorBusy + 1
+                calStatus = "saving color…"
+                colorRes = run("python3 ~/.config/mail-tui/mail.py cal-color ${sh(selEv.calId)} ${sh(selEv.id)} ''")
+              }
+              Text { font: mc; text: "∅"; fontSize: 11; color: white }
+            }
+            for g in gEventColors key g.id {
+              Box {
+                width: 26
+                height: 26
+                radius: 13
+                background: g.c
+                border: (get(colorFlips, selEv.key) ?? (selEv.colorId != "" ? selEv.color : "")) == g.c ? 2 : 0
+                borderColor: foreground
+                onTap: {
+                  colorFlips = set(colorFlips, selEv.key, g.c)
+                  colorBusy = colorBusy + 1
+                  calStatus = "saving " + g.n + "…"
+                  colorRes = run("python3 ~/.config/mail-tui/mail.py cal-color ${sh(selEv.calId)} ${sh(selEv.id)} ${sh(g.id)}")
+                }
+              }
+            }
+          }
+          // a custom Google label: the API doesn't say its color, so it's set here once for all its events
+          if (selEv.label ?? "") != "" && selEv.colorId == "" {
+            Row {
+              gap: 6
+              Text { font: mc; text: "label"; style: label; color: muted; width: 54 }
+              Grid {
+                columns: 12
+                gap: 6
+                weight: 1
+                for c in gPalette key c {
+                  Box {
+                    height: 22
+                    radius: 11
+                    background: c
+                    border: selEv.color == c && selEv.colorFrom == "label" ? 2 : 0
+                    borderColor: foreground
+                    onTap: {
+                      labelFlips = set(labelFlips, selEv.label, c)
+                      colorBusy = colorBusy + 1
+                      colorRes = run("python3 ~/.config/mail-tui/mail.py label-color ${sh(selEv.label)} ${sh(c)}")
+                    }
+                  }
+                }
+              }
+            }
+            Row {
+              gap: 8
+              Text { font: mc; text: "This event has a custom Google label, whose color Google doesn't share: pick it once under label and every event with it shows it. A google color replaces the label."; style: label; color: muted; weight: 1 }
+              if selEv.colorFrom == "label" {
+                Text { font: mc;
+                  text: "reset"
+                  style: small
+                  color: accent
+                  padding: [6, 2]
+                  onTap: {
+                    labelFlips = set(labelFlips, selEv.label, "")
+                    colorBusy = colorBusy + 1
+                    colorRes = run("python3 ~/.config/mail-tui/mail.py label-color ${sh(selEv.label)}")
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // tab bar
+    if !full {
+    Row {
+      gap: wide ? 22 : 15
+      padding: [12, 4]
+      // swipe up on the tabs to hide them; swipe down from the top edge to bring them back
+      drag: vertical
+      onDrag: navDrag = navDrag + dy
+      onDragEnd: {
+        if navDrag < -30 || vy < -600 { full = true }
+        navDrag = 0
+      }
+      Row {
+        weight: 1
+        gap: wide ? 22 : 16
+        scroll: true
+        Column {
+          gap: 3
+          align: center
+          onTap: { if mailMode == "app" { androidApp("com.google.android.gm") } else { tab = "mail" } }
+          Text { font: mc; text: mailMode == "app" ? "mail ↗" : !mailNative && len(open) > 0 ? "mail ${len(open)}" : "mail"; bold: tab == "mail"; color: tab == "mail" ? foreground : muted }
+          Box { width: 18; height: 2; radius: 1; background: tab == "mail" ? accent : transparent }
+        }
+        Column {
+          gap: 3
+          align: center
+          onTap: tab = "chats"
+          Text { font: mc; text: waUnread > 0 ? "chats ${waUnread}" : "chats"; bold: tab == "chats"; color: tab == "chats" ? foreground : muted }
+          Box { width: 18; height: 2; radius: 1; background: tab == "chats" ? accent : transparent }
+        }
+        Column {
+          gap: 3
+          align: center
+          onTap: tab = "calendar"
+          Text { font: mc; text: "calendar"; bold: tab == "calendar"; color: tab == "calendar" ? foreground : muted }
+          Box { width: 18; height: 2; radius: 1; background: tab == "calendar" ? accent : transparent }
+        }
+      }
+      Text { font: mc; text: (bat.charging ? "⚡" : "") + "${bat.level ?? ""}%  " + fmtTime(now, "HH:mm"); style: small; color: (bat.level ?? 100) < 15 && !bat.charging ? red : muted }
+      Text { font: mc; text: "⛶"; color: accent; padding: [8, 0, 2, 0]; onTap: full = true }
+    }
+    }
+
+    // the tab pages
+    Box {
+      weight: 1
+      clip: true
+      Column {
+        fill: true
+        gap: 0
+        // ================= mail =================
+        if tab == "mail" && !mailNative {
+          Column {
+            weight: 1
+            gap: 10
+
+            if inbox.needsAuth {
+              Column {
+                gap: 12
+                padding: 18
+                radius: 10 * corners
+                background: alpha(foreground, 0.07)
+                Text { font: mc; text: "connect Google"; style: title }
+                if !inbox.hasClient {
+                  Text { font: mc; text: "1. In Google Cloud Console, enable the Gmail, Google Tasks and Google Calendar APIs and create an OAuth client of type “Desktop app”."; style: small }
+                  Text { font: mc; text: "2. Download its JSON and save it as ~/.config/mail-tui/client_secret.json"; style: small }
+                }
+                Text { font: mc; text: "Put your Vercel key in ~/.config/mail-tui/secrets.env (JEV_API_KEY=…) for sorting, actions and drafts. Mail already in your inbox on the first sync counts as handled; jev sorts what arrives after."; style: small; color: muted }
+                Row {
+                  gap: 8
+                  Button { text: "sign in"; onTap: terminal("python3 ~/.config/mail-tui/mail.py auth", "google sign-in") }
+                  Button { text: "edit secrets"; onTap: run("omarchy-edit ~/.config/mail-tui/secrets.env") }
+                  Button { text: "check again"; onTap: refresh() }
+                }
+              }
+            } else {
+              Row {
+                gap: 8
+                padding: [4, 0]
+                Text { font: mc; text: filter == "handled" ? "handled" : filter == "current" ? "current" : inGroup != "" ? inGroup : "inbox"; style: title; maxLines: 1 }
+                Text { font: mc; text: "${unread} unread · ${len(open)} open"; style: small; color: muted }
+                Spacer { weight: 1 }
+                Text { font: mc; text: inbox.updated ? "synced " + fmtAgo(inbox.updated, now) : "syncing…"; style: small; color: muted }
+                Text { font: mc; text: "⟳"; color: accent; padding: [8, 0]; onTap: run("python3 ~/.config/mail-tui/mail.py sync") }
+              }
+              Row {
+                gap: 6
+                scroll: true
+                Box { onTap: filter = "inbox"; Chip { label: "open ${len(open)}"; tint: accent; on: filter == "inbox" } }
+                Box { onTap: filter = filter == "current" ? "inbox" : "current"; Chip { label: "◆ current ${len(currentList)}"; tint: orange; on: filter == "current" } }
+                for g in mailGroups key g {
+                  Box { onTap: filter = filter == "g:" + g ? "inbox" : "g:" + g; Chip { label: "▣ ${g} ${count(msgs, m => any(m.groups ?? [], x => x == g))}"; tint: blue; on: filter == "g:" + g } }
+                }
+                for c in present key c {
+                  Box {
+                    onTap: filter = filter == c ? "inbox" : c
+                    Chip {
+                      label: "${c} ${count(open, m => m.category == c)}"
+                      tint: c == "urgent" ? red : c == "reply" ? yellow : c == "meeting" ? blue : c == "receipt" ? green : c == "newsletter" ? magenta : c == "social" ? cyan : muted
+                      on: filter == c
+                    }
+                  }
+                }
+                Box { onTap: filter = filter == "handled" ? "inbox" : "handled"; Chip { label: "✓ handled ${len(done)}"; tint: muted; on: filter == "handled" } }
+              }
+              if inbox.error {
+                Text { font: mc; text: "⚠ " + inbox.error; style: small; color: orange; maxLines: 2 }
+              }
+              if status != "" && !wide {
+                Text { font: mc; text: status; style: small; color: contains(status, "✓") ? green : muted; onTap: status = "" }
+              }
+
+              Row {
+                gap: 12
+                weight: 1
+
+                Column {
+                  weight: wide ? 2 : 1
+                  fill: height
+                  lazy: true
+                  gap: 6
+                  for m in shown key m.id {
+                    Column {
+                      gap: 4
+                      Box {
+                        // under the card as it's swiped away
+                        Row {
+                          fill: true
+                          padding: [16, 0]
+                          radius: 8 * corners
+                          background: alpha(dragX > 0 ? orange : (m.handled ? accent : green), dragId == m.id ? min(0.5, abs(dragX) / paneW) : 0)
+                          align: center
+                          // swiped right: current (left edge shows); swiped left: handled (right edge shows)
+                          Text { font: mc; text: m.current ? "◇ not current" : "◆ current"; bold: true; color: orange; visible: dragId == m.id && dragX > 0 }
+                          Spacer { weight: 1 }
+                          Text { font: mc; text: m.handled ? "↺ back to inbox" : "✓ handled"; bold: true; color: m.handled ? accent : green; visible: dragId == m.id && dragX < 0 }
+                        }
+                        Box {
+                          offset: [dragId == m.id ? dragX : 0, 0]
+                          animate offset: spring(0.8, 400)
+                          opacity: dragId == m.id ? max(0.3, 1 - abs(dragX) / paneW) : (m.handled ? 0.7 : 1)
+                          drag: horizontal
+                          onLongPress: { grpMenu = m.id; newGroup = "" }
+                          onDrag: { dragId = m.id; dragX = dragX + dx }
+                          onDragEnd: {
+                            if dragId == m.id && (abs(dragX) > paneW / 3 || abs(vx) > 1000 && sign(vx) == sign(dragX)) {
+                              if dragX < 0 {
+                                flips = set(flips, m.id, !m.handled)
+                                if !m.handled { curFlips = set(curFlips, m.id, false) }
+                                if sel == m.id { sel = null }
+                                run("python3 ~/.config/mail-tui/mail.py ${m.handled ? "unhandle" : "handle"} ${sh(m.id)}")
+                              } else {
+                                curFlips = set(curFlips, m.id, !m.current)
+                                if !m.current { flips = set(flips, m.id, false) }
+                                run("python3 ~/.config/mail-tui/mail.py ${m.current ? "uncurrent" : "current"} ${sh(m.id)}")
+                              }
+                            }
+                            dragId = ""
+                            dragX = 0
+                          }
+                          // a mail opens in the phone's Gmail app (it can't be opened on one mail from
+                          // here); the built-in reader and drafting stay on the reply chip
+                          onTap: androidApp("com.google.android.gm")
+                          MailCard { m: m; picked: wide && sel == m.id; now: now }
+                          Popup {
+                            visible: grpMenu == m.id
+                            onDismiss: grpMenu = ""
+                            Column {
+                              gap: 4
+                              padding: 10
+                              width: 260
+                              Row {
+                                gap: 8
+                                padding: [4, 6]
+                                onTap: { grpMenu = ""; androidApp("com.google.android.gm") }
+                                Text { font: mc; text: "↗"; color: accent }
+                                Text { font: mc; text: "open in Gmail"; weight: 1 }
+                              }
+                              Row {
+                                gap: 8
+                                padding: [4, 6]
+                                onTap: { grpMenu = ""; url("https://mail.google.com/mail/?authuser=${gmailAcct}#search/${enc((m.msgid ?? "") != "" ? "rfc822msgid:" + m.msgid : "from:" + m.from + " subject:(" + m.subject + ")")}") }
+                                Text { font: mc; text: "🔍"; color: accent }
+                                Text { font: mc; text: "find in Gmail"; weight: 1 }
+                              }
+                              Box { height: 1; fill: width; background: border }
+                              Text { font: mc; text: "groups"; style: small; color: muted }
+                              for g in mailGroups key g {
+                                Row {
+                                  gap: 8
+                                  padding: [4, 6]
+                                  onTap: {
+                                    run("python3 ~/.config/mail-tui/mail.py ${any(m.groups ?? [], x => x == g) ? "group-remove" : "group-add"} ${sh(m.id)} ${sh(g)}")
+                                    grpMenu = ""
+                                  }
+                                  Text { font: mc; text: any(m.groups ?? [], x => x == g) ? "☑" : "☐"; color: blue }
+                                  Text { font: mc; text: g; maxLines: 1; weight: 1 }
+                                }
+                              }
+                              Row {
+                                gap: 6
+                                Input {
+                                  font: mc
+                                  placeholder: "＋ new group"
+                                  text: newGroup
+                                  onChange: newGroup = value
+                                  onSubmit: { if trim(value) != "" { run("python3 ~/.config/mail-tui/mail.py group-add ${sh(m.id)} ${sh(trim(value))}") }; newGroup = ""; grpMenu = "" }
+                                  weight: 1
+                                }
+                                Text { font: mc; text: "add"; color: accent; padding: [6, 4]; onTap: { if trim(newGroup) != "" { run("python3 ~/.config/mail-tui/mail.py group-add ${sh(m.id)} ${sh(trim(newGroup))}") }; newGroup = ""; grpMenu = "" } }
+                              }
+                            }
+                          }
+                        }
+                      }
+                      // jev's suggested next steps
+                      if !m.handled && len(m.actions ?? []) > 0 {
+                        Row {
+                          gap: 6
+                          padding: [14, 0, 0, 2]
+                          scroll: true
+                          for a, i in m.actions key i {
+                            Box {
+                              onTap: {
+                                if a.kind == "calendar" {
+                                  url("https://calendar.google.com/calendar/render?action=TEMPLATE&text=${enc(a.title)}&dates=${enc(a.dates)}&location=${enc(a.location ?? "")}&details=${enc(m.subject)}")
+                                }
+                                if a.kind == "task" {
+                                  status = "adding task…"
+                                  actRes = run("python3 ~/.config/mail-tui/mail.py task ${sh(m.id)} ${i}")
+                                }
+                                if a.kind == "claude" {
+                                  terminal("python3 ~/.config/mail-tui/mail.py claude ${sh(m.id)}", "claude · mail")
+                                }
+                                if a.kind == "reply" {
+                                  if wide {
+                                    sel = m.id; draftShown = ""; typed = ""; hint = ""; shownBody = ""; busy = "loading"; status = "say what the reply should achieve, then ✦ draft"
+                                    bodyRes = run("python3 ~/.config/mail-tui/mail.py body ${sh(m.id)}"); renderRes = null; renderRes = run("python3 ~/.config/mail-tui/mail.py render ${sh(m.id)}")
+                                  } else {
+                                    androidApp("com.google.android.gm")
+                                  }
+                                }
+                              }
+                              ActionChip { a: a }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                  if len(shown) == 0 {
+                    Column {
+                      gap: 6
+                      align: center
+                      padding: 30
+                      Text { font: mc; text: filter == "handled" ? "nothing handled yet" : filter == "current" ? "nothing current · swipe a mail right to flag it" : inGroup != "" ? "this group's mail isn't in the synced inbox" : "all handled ✓"; color: muted; align: center }
+                      if inbox.baseline && filter == "inbox" {
+                        Text { font: mc; text: "${inbox.baseline} older mails were marked handled on the first sync"; style: small; color: muted; align: center }
+                      }
+                    }
+                  }
+                }
+
+                if wide {
+                  Column {
+                    weight: 3
+                    fill: height
+                    gap: 10
+                    padding: 14
+                    radius: 10 * corners
+                    background: alpha(foreground, 0.05)
+                    if cur == null {
+                      Spacer { weight: 1 }
+                      Text { font: mc; text: "pick a mail · swipe left: handled · right: current · hold: groups"; color: muted; align: center }
+                      if status != "" {
+                        Text { font: mc; text: status; style: small; color: contains(status, "✓") ? green : muted; align: center }
+                      }
+                      Spacer { weight: 1 }
+                    } else {
+                      Text { font: mc; text: cur.subject; style: title; maxLines: 2 }
+                      Row {
+                        gap: 8
+                        Text { font: mc; text: cur.fromName; bold: true }
+                        Text { font: mc; text: cur.from; style: small; color: muted; maxLines: 1; weight: 1 }
+                        Text { font: mc; text: fmtTime(cur.time, "EEE d MMM HH:mm"); style: small; color: muted }
+                      }
+                      Row {
+                        gap: 10
+                        if cur.summary != "" {
+                          Text { font: mc; text: "jev · " + cur.summary; style: small; color: accent; italic: true; maxLines: 2; weight: 1 }
+                        } else {
+                          Spacer { weight: 1 }
+                        }
+                        Text { font: mc; text: "rendered"; style: small; color: mailView == "rendered" ? foreground : muted; bold: mailView == "rendered"; onTap: mailView = "rendered" }
+                        Text { font: mc; text: "text"; style: small; color: mailView == "text" ? foreground : muted; bold: mailView == "text"; onTap: mailView = "text" }
+                      }
+                      Column {
+                        weight: 1
+                        scroll: true
+                        padding: [0, 6]
+                        if showPic {
+                          Image { src: rendered.path; width: paneW; height: paneW * rendered.ratio; fit: contain; radius: 6 * corners }
+                        } else {
+                          if mailView == "rendered" && rendered == null {
+                            Text { font: mc; text: "drawing the mail…"; style: small; color: muted }
+                          }
+                          if mailView == "rendered" && rendered != null && !rendered.ok {
+                            Text { font: mc; text: "couldn't draw it (" + (rendered.error ?? "?") + "), so here is its text"; style: small; color: orange }
+                          }
+                          Text { font: sans; text: busy == "loading" ? "loading…" : (body != null && body.ok ? body.text : (body != null ? (body.error ?? cur.snippet) : cur.snippet)); fontSize: 15; color: foreground }
+                        }
+                      }
+                      Box { height: 1; fill: width; background: border }
+                      // the composer: a goal, Sonnet writes, you edit, it's saved to Gmail and sent from the Gmail app
+                      Row {
+                        gap: 8
+                        Input { font: sans; placeholder: "what should the reply achieve? e.g. accept, but ask to move it to Friday"; text: hint; lines: 3; onChange: hint = value; weight: 1 }
+                        Column {
+                          gap: 6
+                          if writing {
+                            Button { text: "cancel"; onTap: { status = "cancelling…"; run("python3 ~/.config/mail-tui/mail.py compose-cancel") } }
+                          } else {
+                            Button { text: draftShown != "" ? "✦ redo" : "✦ draft"; onTap: { status = "Sonnet is writing…"; draftRes = run("python3 ~/.config/mail-tui/mail.py compose-draft ${sh(cur.id)} ${sh(hint)}") } }
+                          }
+                          Text { font: mc; text: "base prompt"; style: small; color: accent; align: center; onTap: run("omarchy-edit ~/.config/mail-tui/draft-prompt.md") }
+                        }
+                      }
+                      if writing {
+                        Text { font: mc; text: "Sonnet is writing" + (cmp.goal != "" ? ": " + cmp.goal : "…"); style: small; color: accent; maxLines: 2 }
+                      }
+                      if draftShown != "" || typed != "" {
+                        Input { font: sans; text: draftShown; lines: 10; onChange: typed = value; padding: 8; background: alpha(foreground, 0.08); radius: 6 * corners }
+                      }
+                      Row {
+                        gap: 8
+                        Text { font: mc; text: cmp != null && cmp.picking == true ? "📎 picking…" : "📎 attach"; style: small; color: accent; padding: [4, 2]; onTap: run("python3 ~/.config/mail-tui/mail.py compose-attach ${sh(cur.id)}") }
+                        for f in atts key f.path {
+                          Row {
+                            gap: 4
+                            padding: [6, 2]
+                            radius: 4 * corners
+                            background: alpha(foreground, 0.08)
+                            Text { font: mc; text: f.name + " · " + (f.size > 1048576 ? "${round(f.size / 104857.6) / 10} MB" : "${round(f.size / 1024)} kB"); style: small; maxLines: 1 }
+                            Text { font: mc; text: "×"; style: small; color: muted; onTap: run("python3 ~/.config/mail-tui/mail.py compose-unattach ${sh(f.path)}") }
+                          }
+                        }
+                      }
+                      Row {
+                        gap: 8
+                        if draftShown != "" || typed != "" {
+                          Button { text: busy == "send" ? "saving…" : "save to Gmail & open ↗"; onTap: { busy = "send"; status = "saving to Gmail Drafts…"; sendRes = run("python3 ~/.config/mail-tui/mail.py save ${sh(cur.id)} ${sh(typed)}") } }
+                          Button { text: "discard"; onTap: { draftShown = ""; typed = ""; shownBody = ""; status = ""; run("python3 ~/.config/mail-tui/mail.py compose-clear") } }
+                        }
+                        Button {
+                          text: cur.handled ? "↺ inbox" : "✓ handled"
+                          onTap: {
+                            flips = set(flips, cur.id, !cur.handled)
+                            if !cur.handled { curFlips = set(curFlips, cur.id, false) }
+                            run("python3 ~/.config/mail-tui/mail.py ${cur.handled ? "unhandle" : "handle"} ${sh(cur.id)}")
+                            sel = null
+                          }
+                        }
+                        Button {
+                          text: cur.current ? "◇ not current" : "◆ current"
+                          onTap: {
+                            curFlips = set(curFlips, cur.id, !cur.current)
+                            if !cur.current { flips = set(flips, cur.id, false) }
+                            run("python3 ~/.config/mail-tui/mail.py ${cur.current ? "uncurrent" : "current"} ${sh(cur.id)}")
+                          }
+                        }
+                        Spacer { weight: 1 }
+                        Text { font: mc; text: "open in Gmail ↗"; style: small; color: accent; onTap: androidApp("com.google.android.gm") }
+                        Text { font: mc; text: "find 🔍"; style: small; color: accent; onTap: url("https://mail.google.com/mail/?authuser=${gmailAcct}#search/${enc((cur.msgid ?? "") != "" ? "rfc822msgid:" + cur.msgid : "from:" + cur.from + " subject:(" + cur.subject + ")")}") }
+                      }
+                      if status != "" {
+                        Text { font: mc; text: status; style: small; color: contains(status, "✓") ? green : muted }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        // ================= chats =================
+        if tab == "chats" {
+          Row {
+            weight: 1
+            gap: 12
+            // the chats
+            if wide || waChat == "" {
+              Column {
+                weight: wide ? 2 : 1
+                fill: height
+                gap: 8
+                Row {
+                  gap: 8
+                  Text { font: mc; text: "chats"; style: title; weight: 1 }
+                  Text { font: mc; text: "open WhatsApp ↗"; style: small; color: accent; onTap: androidApp("com.whatsapp") }
+                }
+                if !notes.available {
+                  Column {
+                    gap: 10
+                    padding: 16
+                    radius: 10 * corners
+                    background: alpha(foreground, 0.07)
+                    Text { font: mc; text: "Chats come from WhatsApp's notifications, so the launcher needs notification access."; style: small }
+                    Button { text: "allow notification access"; onTap: notification("open", "") }
+                  }
+                }
+                Column {
+                  weight: 1
+                  lazy: true
+                  gap: 6
+                  for c in waList key c.chat {
+                    Row {
+                      gap: 10
+                      padding: [10, 9]
+                      radius: 8 * corners
+                      background: waChat == c.chat ? alpha(accent, 0.18) : alpha(foreground, 0.07)
+                      onTap: { waChat = c.chat; waShown = 40; waMore = false; waScroll = -1; waRead = set(waRead, c.chat, now) }
+                      Text { font: mc;
+                        text: upper(sub(c.chat, 0, 1))
+                        bold: true
+                        align: center
+                        color: background
+                        background: hsl(hash(c.chat) * 360, 0.45, 0.6)
+                        width: 40
+                        height: 40
+                        radius: 20
+                        padding: [0, 10]
+                      }
+                      Column {
+                        gap: 1
+                        weight: 1
+                        Row {
+                          gap: 6
+                          Text { font: mc; text: c.chat; bold: c.n > 0; maxLines: 1; weight: 1 }
+                          Text { font: mc; text: fmtAgo(c.last.time, now); style: small; color: c.n > 0 ? green : muted }
+                        }
+                        Row {
+                          gap: 6
+                          Text { font: mc; text: (c.last.me ? "you: " : "") + c.last.text; style: small; color: muted; maxLines: 1; weight: 1 }
+                          if c.n > 0 {
+                            Text { font: mc; text: "${c.n}"; style: label; bold: true; color: background; background: green; padding: [6, 1]; radius: 8 }
+                          }
+                        }
+                      }
+                    }
+                  }
+                  if len(waList) == 0 {
+                    Text { font: mc; text: "New WhatsApp messages show here as they arrive, and stay after you've read them."; style: small; color: muted; align: center; padding: 30 }
+                  }
+                }
+              }
+            }
+            // the conversation
+            if waChat != "" || wide {
+              Column {
+                weight: 3
+                fill: height
+                gap: 8
+                padding: 12
+                radius: 10 * corners
+                background: alpha(foreground, 0.05)
+                if waChat == "" {
+                  Spacer { weight: 1 }
+                  Text { font: mc; text: "pick a chat"; color: muted; align: center }
+                  Spacer { weight: 1 }
+                } else {
+                  Row {
+                    gap: 8
+                    if !wide {
+                      Text { font: mc; text: "‹"; style: title; padding: [6, 0]; onTap: waChat = "" }
+                    }
+                    Text { font: mc; text: waChat; style: title; maxLines: 1; weight: 1 }
+                    Text { font: mc;
+                      text: "open ↗"
+                      style: small
+                      color: accent
+                      onTap: { if waNote != null { notification("open", waNote.key) } else { androidApp("com.whatsapp") } }
+                    }
+                  }
+                  Column {
+                    weight: 1
+                    lazy: true
+                    reverse: true
+                    gap: 6
+                    scroll: waScroll
+                    onTouch: { if waScroll >= 0 { waScroll = -1 } }
+                    onPull: { if waTotal > len(waThread) { waMore = true; waShown = waShown + 40 } }
+                    for m in reverse(waThread) key "${m.time}${m.me}${m.text}" {
+                      Row {
+                        if m.me {
+                          Spacer { weight: 1 }
+                        }
+                        Column {
+                          gap: 2
+                          padding: [10, 7]
+                          radius: 12 * corners
+                          background: m.me ? alpha(green, 0.3) : alpha(foreground, 0.1)
+                          Text { font: mc; text: m.text; style: small }
+                          Text { font: mc; text: fmtTime(m.time, "HH:mm"); fontSize: 9; color: muted; align: end }
+                        }
+                        if !m.me {
+                          Spacer { weight: 1 }
+                        }
+                      }
+                    }
+                    // last in a reversed list: at the top, above the oldest message loaded
+                    if waTotal > len(waThread) {
+                      Text { font: mc;
+                        text: "↑ earlier messages · ${waTotal - len(waThread)} more"
+                        style: small
+                        color: accent
+                        align: center
+                        padding: 10
+                        onTap: { waMore = true; waShown = waShown + 40 }
+                      }
+                    }
+                    if waThOk && waTotal == 0 {
+                      Text { font: mc; text: "no messages kept for this chat yet"; style: small; color: muted; align: center; padding: 20 }
+                    }
+                  }
+                  if waReplyIdx >= 0 {
+                    Input { font: mc;
+                      placeholder: "reply to " + waChat
+                      clear: true
+                      onSubmit: {
+                        notification("reply", waNote.key, value)
+                        waAdd = run("python3 ~/.config/mail-tui/wa.py add ${sh(toJson([{chat: waChat, text: value, time: now, me: true}]))}")
+                        waRead = set(waRead, waChat, now)
+                      }
+                    }
+                  } else {
+                    Text { font: mc; text: "Replying works while a message from this chat waits in your notifications; otherwise open WhatsApp."; style: label; color: muted }
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        // ================= calendar =================
+        if tab == "calendar" {
+          Row {
+            weight: 1
+            gap: 12
+            padding: full ? [8, 30, 8, 8] : 10
+            radius: full ? 0 : 12 * corners
+
+            // edits, on the left while editing on a wide screen
+            if editing && wide {
+              Column {
+                width: 272
+                fill: height
+                gap: 8
+                padding: 12
+                radius: 10 * corners
+                background: alpha(foreground, 0.07)
+                Text { font: mc; text: "editing"; style: title }
+                Text { font: mc; text: "Drag an event to move it, its bottom edge to change its length. Moves snap to 15 minutes; nothing changes in Google until you save."; style: small; color: muted }
+                Column {
+                  weight: 1
+                  scroll: true
+                  gap: 6
+                  if nMoves == 0 {
+                    Text { font: mc; text: "no changes yet"; style: small; color: muted; padding: [0, 12] }
+                  }
+                  for m in values(moves) key m.key {
+                    Row {
+                      gap: 8
+                      padding: 8
+                      radius: 6 * corners
+                      background: alpha(m.color, 0.22)
+                      Box { width: 4; height: 40; radius: 2; background: m.color }
+                      Column {
+                        gap: 0
+                        weight: 1
+                        Text { font: mc; text: m.title; style: small; bold: true; maxLines: 1 }
+                        Text { font: mc; text: fmtTime(m.oldStart, "EEE HH:mm") + " → " + fmtTime(m.start, "EEE HH:mm"); style: small; color: dark_foreground }
+                        Text { font: mc; text: fmtDuration(m.end - m.start) + (m.end - m.start != m.oldEnd - m.oldStart ? " (was " + fmtDuration(m.oldEnd - m.oldStart) + ")" : ""); style: label; color: muted }
+                      }
+                      Text { font: mc; text: "↺"; color: accent; padding: [8, 4]; onTap: moves = remove(moves, m.key) }
+                    }
+                  }
+                }
+                if calStatus != "" {
+                  Text { font: mc; text: calStatus; style: small; color: contains(calStatus, "✓") ? green : orange; maxLines: 3 }
+                }
+                Row {
+                  gap: 8
+                  Button {
+                    text: nMoves > 0 ? "save ${nMoves}" : "save"
+                    onTap: {
+                      if nMoves > 0 {
+                        let batch = values(moves)
+                        pending = reduce(batch, (acc, m) => set(acc, m.key, merge(m, {doneAt: null})), pending)
+                        calStatus = "saving ${len(batch)}…"
+                        applyRes = run("python3 ~/.config/mail-tui/mail.py cal-apply ${sh(toJson(batch.map(m => {calId: m.calId, id: m.id, title: m.title, start: m.start, end: m.end})))}")
+                        moves = {}; editing = false; selKey = ""
+                      }
+                    }
+                  }
+                  Button { text: nMoves > 0 ? "cancel" : "done"; onTap: { moves = {}; editing = false; selKey = ""; calStatus = "" } }
+                }
+              }
+            }
+
+            Column {
+              weight: 1
+              gap: 8
+
+              if !google && !cal.granted {
+                Column {
+                  gap: 12
+                  padding: 18
+                  radius: 10 * corners
+                  background: alpha(foreground, 0.07)
+                  Text { font: mc; text: "calendar"; style: title }
+                  Text { font: mc; text: "Sign in to Google on the mail tab to see and edit Google Calendar here, or show the phone's calendars, read only."; style: small; color: muted }
+                  Row {
+                    gap: 8
+                    Button { text: "show phone calendars"; onTap: calendar("request") }
+                    Button { text: "go to sign-in"; onTap: tab = "mail" }
+                  }
+                }
+              } else {
+                // title and steps
+                Row {
+                  gap: 4
+                  align: center
+                  Text { font: mc; text: calTitle; style: title; maxLines: 1; weight: 1 }
+                  Text { font: mc;
+                    text: "‹"; style: title; padding: [12, 2]
+                    onTap: calDay = calView == "day" ? calDay - 1 : calView == "week" ? calDay - 7 : calDay + round((prevMonth - anchor) / 86400)
+                  }
+                  Text { font: mc; text: "today"; style: small; color: calDay == 0 ? muted : accent; padding: [6, 4]; onTap: calDay = 0 }
+                  Text { font: mc;
+                    text: "›"; style: title; padding: [12, 2]
+                    onTap: calDay = calView == "day" ? calDay + 1 : calView == "week" ? calDay + 7 : calDay + round((nextMonth - anchor) / 86400)
+                  }
+                  if google && calView != "month" {
+                    Text { font: mc; text: editing ? "✓" : "✎"; style: title; color: editing ? green : accent; padding: [10, 2]; onTap: { editing = !editing; selKey = ""; calStatus = "" } }
+                  }
+                  Text { font: mc;
+                    text: "+"
+                    style: title
+                    color: accent
+                    padding: [10, 2]
+                    onTap: {
+                      if google {
+                        let s0 = calDay == 0 && calView != "month" ? ceil(now / 3600) * 3600 : parseTime(fmtTime(anchor, "yyyy-MM-dd")) + 9 * 3600
+                        newEv = {start: s0, end: s0 + 3600, allDay: false, kind: "event", colorId: "", calId: ""}
+                        newTitle = ""
+                        editing = false
+                        selKey = ""
+                      } else {
+                        url("https://calendar.google.com/calendar/render?action=TEMPLATE")
+                      }
+                    }
+                  }
+                }
+                Row {
+                  gap: 6
+                  Text { font: mc;
+                    text: "day"
+                    style: small
+                    color: calView == "day" ? background : accent
+                    background: calView == "day" ? accent : alpha(accent, 0.16)
+                    padding: [12, 4]
+                    radius: 10 * corners
+                    onTap: { calView = "day" }
+                  }
+                  Text { font: mc;
+                    text: "week"
+                    style: small
+                    color: calView == "week" ? background : accent
+                    background: calView == "week" ? accent : alpha(accent, 0.16)
+                    padding: [12, 4]
+                    radius: 10 * corners
+                    onTap: { calView = "week" }
+                  }
+                  Text { font: mc;
+                    text: "month"
+                    style: small
+                    color: calView == "month" ? background : accent
+                    background: calView == "month" ? accent : alpha(accent, 0.16)
+                    padding: [12, 4]
+                    radius: 10 * corners
+                    onTap: { calView = "month"; editing = false }
+                  }
+                  Text { font: mc;
+                    text: google && calStatus != "" && !(editing && wide) ? calStatus : google ? (editing ? "drag to move · bottom edge to resize" : "long-press an event to edit") : "phone calendars · read only"
+                    style: label
+                    color: google && calStatus != "" && !(editing && wide) ? (contains(calStatus, "✓") ? green : contains(calStatus, "…") ? muted : orange) : muted
+                    maxLines: 1
+                    weight: 1
+                    align: end
+                  }
+                }
+                if gc.error && !gc.needsAuth {
+                  Text { font: mc; text: "⚠ " + gc.error; style: small; color: orange; maxLines: 2 }
+                }
+
+                if calView == "month" {
+                  // ---------- month ----------
+                  Column {
+                    weight: 1
+                    gap: 4
+                    offset: [monthDrag, 0]
+                    animate offset: spring(0.8, 400)
+                    drag: horizontal
+                    onDrag: monthDrag = monthDrag + dx
+                    onDragEnd: {
+                      if monthDrag < -80 || vx < -900 { calDay = calDay + round((nextMonth - anchor) / 86400) }
+                      if monthDrag > 80 || vx > 900 { calDay = calDay + round((prevMonth - anchor) / 86400) }
+                      monthDrag = 0
+                    }
+                    Row {
+                      gap: 4
+                      for d in weekdays key d {
+                        Text { font: mc; text: d; style: label; color: muted; weight: 1; align: center }
+                      }
+                    }
+                    for w in range(6) key w {
+                      Row {
+                        weight: 1
+                        gap: 4
+                        for i in range(7) key i {
+                          let t = gridStart + (w * 7 + i) * 86400
+                          let k = fmtTime(t, "yyyy-MM-dd")
+                          let de = get(byDay, k, [])
+                          let inMonth = fmtTime(t, "MM") == fmtTime(anchor, "MM")
+                          Column {
+                            weight: 1
+                            fill: height
+                            gap: 2
+                            padding: 3
+                            radius: 6 * corners
+                            clip: true
+                            background: k == today ? alpha(accent, 0.2) : alpha(foreground, inMonth ? 0.07 : 0.02)
+                            onTap: { calDay = round((t - todayNoon) / 86400); calView = "day" }
+                            onLongPress: { if google { newEv = {start: parseTime(k) + 9 * 3600, end: parseTime(k) + 10 * 3600, allDay: true, kind: "event", colorId: "", calId: ""}; newTitle = "" } }
+                            Text { font: mc; text: fmtTime(t, "d"); style: small; bold: k == today; color: k == today ? accent : inMonth ? foreground : muted }
+                            for x in take(de, perCell) key x.e.key {
+                              Text { font: mc; text: x.e.title; fontSize: 10; color: white; background: x.e.color; padding: [3, 1]; radius: 3 * corners; maxLines: 1 }
+                            }
+                            if len(de) > perCell {
+                              Text { font: mc; text: "+${len(de) - perCell}"; style: label; color: muted }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                } else {
+                  // ---------- day and week ----------
+                  // the week's dates: tap one for its day
+                  Row {
+                    gap: 0
+                    Box { width: gutter }
+                    for i in range(7) key i {
+                      let t = weekStart + i * 86400
+                      let k = fmtTime(t, "yyyy-MM-dd")
+                      let off = round((t - todayNoon) / 86400)
+                      let n = len(get(byDay, k, []))
+                      Column {
+                        weight: 1
+                        gap: 1
+                        align: center
+                        padding: [0, 5]
+                        radius: 8 * corners
+                        background: calView == "day" && off == calDay ? alpha(accent, 0.22) : transparent
+                        onTap: { calDay = off; calView = "day" }
+                        Text { font: mc; text: fmtTime(t, "EEE"); style: label; color: k == today ? accent : muted; align: center }
+                        Text { font: mc;
+                          text: fmtTime(t, "d")
+                          bold: true
+                          align: center
+                          color: k == today ? background : foreground
+                          background: k == today ? accent : transparent
+                          padding: [7, 2]
+                          radius: 12
+                        }
+                        Text { font: mc; text: n > 0 ? join(range(min(n, 4)).map(x => "•"), "") : " "; fontSize: 9; color: accent; align: center }
+                      }
+                    }
+                  }
+                  // all-day events
+                  if any(viewDays, t => any(get(byDay, fmtTime(t, "yyyy-MM-dd"), []), x => x.e.allDay)) {
+                    Row {
+                      gap: 0
+                      Text { font: mc; text: "all day"; style: label; color: muted; width: gutter }
+                      for t in viewDays key t {
+                        let ad = get(byDay, fmtTime(t, "yyyy-MM-dd"), []).filter(x => x.e.allDay)
+                        Column {
+                          weight: 1
+                          gap: 2
+                          padding: [1, 0]
+                          for x in take(ad, 2) key x.e.key {
+                            Text { font: mc;
+                              text: x.e.title
+                              style: small
+                              color: white
+                              background: x.e.color
+                              padding: [5, 2]
+                              radius: 4 * corners
+                              maxLines: 1
+                              onTap: { if google { url(x.e.link) } else { calendar("open", x.e) } }
+                              onLongPress: { if google && x.e.colorable == true { editing = true; selKey = x.e.key; calStatus = "" } }
+                            }
+                          }
+                          if len(ad) > 2 {
+                            Text { font: mc; text: "+${len(ad) - 2}"; style: label; color: muted }
+                          }
+                        }
+                      }
+                    }
+                  }
+                  // the hours
+                  Column {
+                    weight: 1
+                    scroll: true
+                    Row {
+                      gap: 0
+                      Box {
+                        width: gutter
+                        height: totalH
+                        align: topStart
+                        Column {
+                          gap: 0
+                          for h in range(firstHour, 24) key h {
+                            Text { font: mc; text: pad(h, 2, "0") + ":00"; style: label; color: todayInView && abs(nowY - (h - firstHour) * hourH) < 16 ? transparent : muted; height: hourH; offset: [0, h == firstHour ? 0 : -7] }
+                          }
+                        }
+                        if todayInView && nowY > 0 {
+                          Text { font: mc;
+                            text: fmtTime(now, "HH:mm")
+                            fontSize: 10
+                            bold: true
+                            color: white
+                            background: red
+                            padding: [4, 1]
+                            radius: 6
+                            offset: [0, nowY - 8]
+                          }
+                        }
+                      }
+                      Box {
+                        weight: 1
+                        height: totalH
+                        align: topStart
+                        // hour lines
+                        Column {
+                          gap: 0
+                          fill: width
+                          for h in range(firstHour, 24) key h {
+                            Column {
+                              height: hourH
+                              gap: 0
+                              Box { height: 1; fill: width; background: alpha(foreground, 0.1) }
+                            }
+                          }
+                        }
+                        Row {
+                          gap: 0
+                          for t in viewDays key t {
+                            let k = fmtTime(t, "yyyy-MM-dd")
+                            let d0 = parseTime(k)
+                            let timed = get(byDay, k, []).filter(x => !x.e.allDay)
+                            // side by side where they overlap: each takes the first free lane, and shares
+                            // the width with the most lanes anything overlapping it needs
+                            let laid0 = reduce(timed.map(x => x.e).sortBy(e => e.start), (acc, e) => {ends: indexOf(acc.ends.map(t => t <= e.start), true) < 0 ? flatten([acc.ends, [e.end]]) : set(acc.ends, indexOf(acc.ends.map(t => t <= e.start), true), e.end), out: flatten([acc.out, [merge(e, {lane: indexOf(acc.ends.map(t => t <= e.start), true) < 0 ? len(acc.ends) : indexOf(acc.ends.map(t => t <= e.start), true)})]])}, {ends: [], out: []}).out
+                            let laid1 = laid0.map(e => merge(e, {m1: reduce(laid0.filter(o => o.start < e.end && o.end > e.start), (a, o) => max(a, o.lane + 1), 1)}))
+                            let laid = laid1.map(e => merge(e, {lanes: reduce(laid1.filter(o => o.start < e.end && o.end > e.start), (a, o) => max(a, o.m1), 1)}))
+                            Box {
+                              width: colW
+                              height: totalH
+                              align: topStart
+                              background: k == today && calView == "week" ? alpha(accent, 0.05) : transparent
+                              // long-press empty space: a new event there, from that quarter hour, an hour long
+                              ripple: false
+                              onLongPress: {
+                                if google && !editing {
+                                  let s0 = d0 + firstHour * 3600 + floor(y / hourH * 4) * 900
+                                  newEv = {start: s0, end: s0 + 3600, allDay: false, kind: "event", colorId: "", calId: ""}
+                                  newTitle = ""
+                                  newDY = 0
+                                }
+                              }
+                              for e in laid key e.key {
+                                let c6 = lower(sub(e.color ?? "#888888", 1, 7))
+                                let lum = (0.299 * (indexOf(hexd, sub(c6, 0, 1)) * 16 + indexOf(hexd, sub(c6, 1, 2))) + 0.587 * (indexOf(hexd, sub(c6, 2, 3)) * 16 + indexOf(hexd, sub(c6, 3, 4))) + 0.114 * (indexOf(hexd, sub(c6, 4, 5)) * 16 + indexOf(hexd, sub(c6, 5, 6)))) / 255
+                                let ink = lum > 0.6 ? #1c1c1c : white
+                                let top = clamp(((e.start - d0) / 3600 - firstHour) * hourH, 0, totalH - 18)
+                                let eh = clamp((e.end - e.start) / 3600 * hourH, 18, totalH - top)
+                                let lw = colW / max(1, e.lanes)
+                                let tall = eh >= (calView == "week" && !wide ? 50 : 40)
+                                let me = dragKey == e.key
+                                if editing && e.editable {
+                                  Box {
+                                    offset: [e.lane * lw + 1 + (me ? dragDX : 0), top + 1 + (me && dragMode == "move" ? dragDY : 0)]
+                                    animate offset: spring(0.85, 500)
+                                    width: lw - 3
+                                    height: max(18, eh - 2 + (me && dragMode == "resize" ? dragDY : 0))
+                                    radius: 6 * corners
+                                    clip: true
+                                    background: e.color
+                                    border: selKey == e.key || me ? 2 : 1
+                                    borderColor: selKey == e.key || me ? foreground : alpha(background, 0.7)
+                                    opacity: me ? 0.9 : 1
+                                    onTap: selKey = e.key
+                                    onDrag: { dragKey = e.key; dragMode = "move"; selKey = e.key; dragDX = calView == "week" ? dragDX + dx : 0; dragDY = dragDY + dy }
+                                    onDragEnd: {
+                                      if dragKey == e.key && dragMode == "move" {
+                                        let dMin = round(dragDY / hourH * 4) * 15
+                                        let dDays = calView == "week" ? round(dragDX / colW) : 0
+                                        if dMin != 0 || dDays != 0 {
+                                          let prev = get(moves, e.key)
+                                          moves = set(moves, e.key, {key: e.key, calId: e.calId, id: e.id, title: e.title, color: e.color, oldStart: prev.oldStart ?? e.start, oldEnd: prev.oldEnd ?? e.end, start: e.start + dDays * 86400 + dMin * 60, end: e.end + dDays * 86400 + dMin * 60})
+                                        }
+                                      }
+                                      dragKey = ""
+                                      dragDX = 0
+                                      dragDY = 0
+                                    }
+                                    EventFace { e: e; compact: calView == "week" && !wide; ink: ink; tall: tall }
+                                    // the bottom edge: drag it to change the length
+                                    Column {
+                                      fill: true
+                                      gap: 0
+                                      Spacer { weight: 1 }
+                                      Box {
+                                        height: 16
+                                        fill: width
+                                        align: center
+                                        background: alpha(black, 0.15)
+                                        drag: vertical
+                                        onDrag: { dragKey = e.key; dragMode = "resize"; selKey = e.key; dragDY = dragDY + dy }
+                                        onDragEnd: {
+                                          let dMin = round(dragDY / hourH * 4) * 15
+                                          if dMin != 0 {
+                                            let prev = get(moves, e.key)
+                                            moves = set(moves, e.key, {key: e.key, calId: e.calId, id: e.id, title: e.title, color: e.color, oldStart: prev.oldStart ?? e.start, oldEnd: prev.oldEnd ?? e.end, start: e.start, end: max(e.start + 900, e.end + dMin * 60)})
+                                          }
+                                          dragKey = ""
+                                          dragDY = 0
+                                        }
+                                        Box { width: 22; height: 3; radius: 2; background: alpha(white, 0.85) }
+                                      }
+                                    }
+                                  }
+                                } else {
+                                  Box {
+                                    offset: [e.lane * lw + 1, top + 1]
+                                    width: lw - 3
+                                    height: eh - 3
+                                    radius: 6 * corners
+                                    clip: true
+                                    background: e.color
+                                    border: e.moved || e.pending ? 2 : 1
+                                    borderColor: e.moved ? foreground : e.pending ? alpha(foreground, 0.5) : alpha(background, 0.7)
+                                    opacity: editing ? 0.55 : e.pending ? 0.8 : (e.end <= now ? 0.6 : 1)
+                                    onTap: { if google { url(e.link) } else { calendar("open", e) } }
+                                    onLongPress: { if e.editable || (google && e.colorable == true) { editing = true; selKey = e.key; calStatus = "" } }
+                                    EventFace { e: e; compact: calView == "week" && !wide; ink: ink; tall: tall }
+                                  }
+                                }
+                              }
+                              // the new event, drawn where it will go; drag it to move it by quarter hours
+                              if newEv != null && !newEv.allDay && newEv.kind == "event" && fmtTime(newEv.start, "yyyy-MM-dd") == k {
+                                Box {
+                                  offset: [1, clamp(((newEv.start - d0) / 3600 - firstHour) * hourH, 0, totalH - 18) + 1 + newDY]
+                                  width: colW - 3
+                                  height: max(18, (newEv.end - newEv.start) / 3600 * hourH - 3)
+                                  radius: 6 * corners
+                                  clip: true
+                                  background: newColor
+                                  border: 2
+                                  borderColor: foreground
+                                  drag: vertical
+                                  onDrag: newDY = newDY + dy
+                                  onDragEnd: {
+                                    let shift = round(newDY / hourH * 4) * 900
+                                    newEv = merge(newEv, {start: newEv.start + shift, end: newEv.end + shift})
+                                    newDY = 0
+                                  }
+                                  Column {
+                                    gap: 0
+                                    padding: [6, 3]
+                                    Text { font: mc; text: newTitle != "" ? newTitle : "(No title)"; style: small; bold: true; color: white; maxLines: 2 }
+                                    Text { font: mc; text: fmtTime(newEv.start, "HH:mm") + "–" + fmtTime(newEv.end, "HH:mm"); style: label; color: alpha(white, 0.8); maxLines: 1 }
+                                  }
+                                }
+                              }
+                              // now
+                              if k == today && nowY > 0 {
+                                Box {
+                                  offset: [0, nowY - 1]
+                                  width: colW
+                                  height: 2
+                                  background: red
+                                }
+                                Box {
+                                  offset: [-5, nowY - 5]
+                                  width: 10
+                                  height: 10
+                                  radius: 5
+                                  background: red
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+                // ---------- new event or task: a sheet at the bottom, as Google Calendar's quick create ----------
+                if google && newEv != null {
+                  Column {
+                    gap: 10
+                    padding: 14
+                    radius: 14 * corners
+                    background: alpha(foreground, 0.1)
+                    border: 1
+                    borderColor: alpha(newColor, 0.7)
+                    Row {
+                      gap: 10
+                      align: center
+                      Box { width: 14; height: 14; radius: newEv.kind == "task" ? 3 : 7; background: newColor }
+                      Input { font: mc;
+                        weight: 1
+                        fontSize: 18
+                        placeholder: newEv.kind == "task" ? "Add task" : "Add title"
+                        onChange: newTitle = value
+                        onSubmit: saveReq = saveReq + 1
+                      }
+                      Text { font: mc; text: "×"; style: title; color: muted; padding: [8, 0]; onTap: { newEv = null; newTitle = ""; newSend = null } }
+                    }
+                    Row {
+                      gap: 6
+                      align: center
+                      for kd in ["event", "task"] key kd {
+                        Text { font: mc;
+                          text: kd
+                          style: small
+                          color: newEv.kind == kd ? background : accent
+                          background: newEv.kind == kd ? accent : alpha(accent, 0.16)
+                          padding: [12, 4]
+                          radius: 6 * corners
+                          onTap: newEv = merge(newEv, {kind: kd})
+                        }
+                      }
+                      Spacer { weight: 1 }
+                      if newEv.kind == "event" {
+                        Text { font: mc; text: (newEv.allDay ? "☑" : "☐") + " all-day"; style: small; color: accent; padding: [6, 4]; onTap: newEv = merge(newEv, {allDay: !newEv.allDay}) }
+                      }
+                    }
+                    // the day
+                    Row {
+                      gap: 4
+                      align: center
+                      Text { font: mc; text: "◷"; color: muted; width: 22 }
+                      Text { font: mc; text: "‹"; color: accent; padding: [10, 2]; onTap: newEv = merge(newEv, {start: newEv.start - 86400, end: newEv.end - 86400}) }
+                      Text { font: mc; text: fmtTime(newEv.start, "EEE d MMM yyyy"); bold: true }
+                      Text { font: mc; text: "›"; color: accent; padding: [10, 2]; onTap: newEv = merge(newEv, {start: newEv.start + 86400, end: newEv.end + 86400}) }
+                    }
+                    // the times, by quarter hours
+                    if newEv.kind == "event" && !newEv.allDay {
+                      Row {
+                        gap: 4
+                        align: center
+                        Spacer { width: 22 }
+                        Text { font: mc; text: "−"; color: accent; padding: [8, 2]; onTap: newEv = merge(newEv, {start: newEv.start - 900, end: newEv.end - 900}) }
+                        Text { font: mc; text: fmtTime(newEv.start, "HH:mm"); bold: true }
+                        Text { font: mc; text: "+"; color: accent; padding: [8, 2]; onTap: newEv = merge(newEv, {start: newEv.start + 900, end: newEv.end + 900}) }
+                        Text { font: mc; text: "→"; color: muted; padding: [6, 0] }
+                        Text { font: mc; text: "−"; color: accent; padding: [8, 2]; onTap: newEv = merge(newEv, {end: max(newEv.start + 900, newEv.end - 900)}) }
+                        Text { font: mc; text: fmtTime(newEv.end, "HH:mm"); bold: true }
+                        Text { font: mc; text: "+"; color: accent; padding: [8, 2]; onTap: newEv = merge(newEv, {end: newEv.end + 900}) }
+                        Text { font: mc; text: fmtDuration(newEv.end - newEv.start); style: label; color: muted; padding: [6, 0] }
+                      }
+                    }
+                    if newEv.kind == "task" {
+                      Text { font: mc; text: "Goes to Google Tasks, which keep the day but not a time."; style: label; color: muted }
+                    }
+                    if newEv.kind == "event" {
+                      // color: the calendar's, or one of Google's event colors
+                      Row {
+                        gap: 6
+                        align: center
+                        Box {
+                          width: 24
+                          height: 24
+                          radius: 12
+                          align: center
+                          background: (newCal ?? {color: "#039be5"}).color
+                          border: newEv.colorId == "" ? 2 : 0
+                          borderColor: foreground
+                          onTap: newEv = merge(newEv, {colorId: ""})
+                          Text { font: mc; text: "∅"; fontSize: 10; color: white }
+                        }
+                        for g in gEventColors key g.id {
+                          Box { width: 24; height: 24; radius: 12; background: g.c; border: newEv.colorId == g.id ? 2 : 0; borderColor: foreground; onTap: newEv = merge(newEv, {colorId: g.id}) }
+                        }
+                      }
+                      if len(gcCals) > 1 && newCal != null {
+                        Text { font: mc;
+                          text: "▤ " + newCal.name + "  ›"
+                          style: small
+                          color: accent
+                          maxLines: 1
+                          onTap: {
+                            let i = indexOf(gcCals.map(c => c.id), newCal.id)
+                            newEv = merge(newEv, {calId: gcCals[i + 1 >= len(gcCals) ? 0 : i + 1].id})
+                          }
+                        }
+                      }
+                    }
+                    Row {
+                      gap: 8
+                      align: center
+                      Text { font: mc;
+                        text: "more options ↗"
+                        style: small
+                        color: accent
+                        onTap: url("https://calendar.google.com/calendar/render?action=TEMPLATE&text=${enc(newTitle)}&dates=${enc(newDates)}")
+                      }
+                      Spacer { weight: 1 }
+                      Text { font: mc;
+                        text: newSend != null && newSend.busy ? "saving…" : "save"
+                        bold: true
+                        color: background
+                        background: accent
+                        padding: [16, 6]
+                        radius: 8 * corners
+                        onTap: saveReq = saveReq + 1
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // run on under the gesture bar; only the keyboard (a much taller inset) still gets room
+    if !full && screenInset >= 120 {
+      // less the column's 10 dp gap above it, so the page meets the keyboard with no strip between
+      Spacer { height: max(0, screenInset - 10) }
+    }
+   }
+   // full screen: a thin strip along the top edge, drawn over the page: swipe down on it, or tap ⤡
+   if full {
+     Row {
+       fill: width
+       height: 26
+       align: center
+       padding: [12, 0, 6, 0]
+       drag: vertical
+       onDrag: navDrag = navDrag + dy
+       onDragEnd: {
+         if navDrag > 30 || vy > 600 { full = false }
+         navDrag = 0
+       }
+       Spacer { weight: 1 }
+       Box { width: 36; height: 4; radius: 2; background: alpha(foreground, 0.3) }
+       Spacer { weight: 1 }
+       Text { font: mc; text: "⤡"; color: accent; background: alpha(background, 0.6); padding: [10, 2]; radius: 8 * corners; onTap: full = false }
+     }
+   }
+  }
+}

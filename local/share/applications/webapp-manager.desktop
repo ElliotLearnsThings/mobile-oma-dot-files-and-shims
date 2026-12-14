@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Web Apps
+GenericName=WebApp Creator & Manager
+Comment=Create and manage isolated Chromium/Firefox web apps with Android notifications
+Exec=/opt/omamango/webapps/webapp-manager
+Icon=applications-internet
+StartupWMClass=webapp-manager
+Categories=Network;WebBrowser;Settings;
+Keywords=webapp;pwa;site;browser;app;create;
+Terminal=false

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=YouTube
+Exec=/opt/omamango/webapps/webapp-launch youtube
+StartupWMClass=webapp-youtube
+Categories=Network;WebBrowser;
+Terminal=false
+Icon=/root/.local/share/webapps/youtube/icon.png

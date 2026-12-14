@@ -1,0 +1,19 @@
+#!/bin/sh
+# Wrapper for /opt/omamango/mango-ui that knows the bar modes. Compact: the original, unchanged. Top: the
+# bar stays put when the on-screen keyboard comes and goes, and `bar` hides/shows it.
+d="${OMA_STATE:-$HOME/.cache/omamango/state}"; mkdir -p "$d"
+# the keyboard process may be gone (crash): start it before any toggle
+if [ "$1" = kbd ]; then
+  [ "$2" = --keep-suppress ] || rm -f "$d/kbd-auto-suppressed"
+  /opt/omamango/mango-kbd-ensure
+fi
+if [ "$(/root/.config/mango/bar/barmode status)" = compact ]; then exec /opt/omamango/mango-ui "$@"; fi
+get() { cat "$d/$1" 2>/dev/null || echo hidden; }
+case "$1" in
+  kbd) if p=$(/opt/omamango/mango-kbd-pid) && kill -34 "$p" 2>/dev/null; then
+         [ "$(get kbd)" = shown ] && echo hidden > "$d/kbd" || echo shown > "$d/kbd"
+       fi ;;
+  bar) if p=$(cat "$d/waybar.pid" 2>/dev/null) && kill -USR1 "$p" 2>/dev/null; then
+         [ "$(cat "$d/topvis" 2>/dev/null)" = hidden ] && echo shown > "$d/topvis" || echo hidden > "$d/topvis"
+       fi ;;
+esac

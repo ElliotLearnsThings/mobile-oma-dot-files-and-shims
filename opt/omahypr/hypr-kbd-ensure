@@ -1,0 +1,6 @@
+#!/bin/sh
+# Makes sure the keyboard is running (the bar's ⌨ button calls this through `ui kbd`): starts the supervisor if the keyboard is gone.
+pgrep -x wvkbd-mobintl >/dev/null && exit 0
+setsid /opt/omahypr/hypr-kbd-run </dev/null >/dev/null 2>&1 &
+for i in 1 2 3 4 5 6 7 8 9 10 11 12; do pgrep -x wvkbd-mobintl >/dev/null && { sleep 0.6; exit 0; }; sleep 0.5; done
+exit 0

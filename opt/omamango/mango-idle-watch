@@ -1,0 +1,27 @@
+#!/bin/sh
+# Closes mango once the mango face hasn't been visible for $MANGO_IDLE seconds (default 300),
+# unless ~/.cache/omamango/keep exists. Uses mango-window stop so all session helpers are reaped cleanly.
+pid=$1
+dir="$HOME/.cache/omamango"; mkdir -p "$dir"
+idle=${MANGO_IDLE:-300}
+[ -n "$pid" ] || exit 1
+
+is_same_mango() {
+  [ "$(cat "/proc/$pid/comm" 2>/dev/null)" = mango ]
+}
+
+while is_same_mango; do
+  sleep 10
+  is_same_mango || break
+  # Respect keep chip (~/.cache/omamango/keep) and standalone window mode
+  [ -e "$dir/keep" ] && continue
+  [ "$(cat "$dir/owner" 2>/dev/null)" = window ] && continue
+  beat_ts=$(stat -c %Y "$dir/beat" 2>/dev/null || echo 0)
+  age=$(( $(date +%s) - beat_ts ))
+  if [ "$age" -ge "$idle" ]; then
+    echo "$(date '+%F %T') idle ${age}s: closing mango ($pid)" >> "$dir/log"
+    echo "idle" > "$dir/stop-reason"
+    /opt/omamango/mango-window stop >/dev/null 2>&1
+    break
+  fi
+done

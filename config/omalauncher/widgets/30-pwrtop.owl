@@ -1,0 +1,262 @@
+widget "pwrtop" {
+  meta { owl: 23 }
+  page: 1
+  order: 5
+  size: 6x6
+  minSize: 6x4
+
+  requires { pacman: ["procps-ng", "btop"] }
+
+  // the phone's real battery draw (Android), and Linux processes by CPU over ~1s
+  source pw = android.power every 3s
+  source bat = android.battery every 30s
+  source sys = android.system every 300s
+  source top = cmd("""top -b -n2 -d0.8 -w 200 -e k -o %CPU | awk '/^top -/{n++} n==2 && $1 ~ /^[0-9]+$/ && $12 !~ /^(libproot.so|top|awk|bash|zsh|sh|sleep|head|timeout|owl-check|owl-send)$/ {print $1, $9, $6, $12}' | head -7""") every 4s
+
+  // sessions: mango (default WM face left of page 1), hypr, tmux, zen. One line each: "name up|down flags…"
+  state stTick = 0
+  source sess = cmd("""dm=~/.cache/omamango
+dh=~/.cache/omahypr
+ms=$(/opt/omamango/mango-window status 2>/dev/null)
+case "$ms" in running) m=up;; "running, no window") m=nowin;; hung) m=hung;; *) m=down;; esac
+echo "mango $m $(test -e $dm/keep && echo keep || echo -) $(test -e $dm/closed && echo closed || echo -) $(cat $dm/launch 2>/dev/null || echo new)"
+h=$(pgrep -x Hyprland >/dev/null && echo up || echo down)
+echo "hypr $h $(test -e $dh/keep && echo keep || echo -) $(test -e $dh/closed && echo closed || echo -)"
+echo "tmux $(tmux has-session -t workspace 2>/dev/null && echo up || echo down)"
+echo "zen $(pgrep -f '^/opt/zen/zen( |$)' >/dev/null && echo up || echo down) $(test -e ~/.cache/omazen/keep && echo keep || echo -)"
+# ${stTick}""") every 30s
+  let sl = lines(sess ?? "").map(l => words(l))
+  let ms = sl.find(x => x[0] == "mango") ?? ["mango", "down", "-", "-", "new"]
+  let mUp = ms[1] == "up" || ms[1] == "nowin" || ms[1] == "hung"
+  let mKeep = ms[2] == "keep"
+  let mClosed = ms[3] == "closed"
+  let mResume = ms[4] == "resume"
+  let hs = sl.find(x => x[0] == "hypr") ?? ["hypr", "down", "-", "-"]
+  let hUp = hs[1] == "up"
+  let hKeep = hs[2] == "keep"
+  let hClosed = hs[3] == "closed"
+  let ts = sl.find(x => x[0] == "tmux") ?? ["tmux", "down"]
+  let zs = sl.find(x => x[0] == "zen") ?? ["zen", "down", "-"]
+
+  state armed = null      // pid waiting for a second tap to be killed
+  state msg = ""
+
+  let watts = pw.watts != null ? abs(pw.watts) : null
+  let charging = pw.watts != null && pw.watts > 0
+  let hist = history(watts, 60) persist
+  let procs = lines(top).map(l => { pid: words(l)[0], cpu: num(words(l)[1], 0), mem: num(words(l)[2], 0) * 1024, name: words(l)[3] })
+  let cores = sys.cpu.cores ?? 8
+  let lvl = bat.level ?? 0
+  let cells = round(lvl / 10)
+  let hot = (watts ?? 0) > 4
+  let cpuSum = max(sum(procs, x => x.cpu), 0.01)
+  let cpuTop = max(max(procs.map(x => x.cpu)), 0.01)
+  let dim = mix(foreground, background, 0.5)
+  let batc = lvl < 20 ? red : charging ? green : accent
+  let peak = len(hist) > 0 ? max(max(hist), 0.1) : 1
+  let lv = hist.map(v => clamp(round(v / peak * 16), 1, 16))
+  let blk = " ▁▂▃▄▅▆▇█"
+  let gTop = lv.map(l => {text: l > 8 ? sub(blk, l - 8, l - 7) : " ", color: l > 12 ? red : yellow})
+  let gBot = lv.map(l => {text: l >= 8 ? "█" : sub(blk, l, l + 1), color: l > 12 ? red : l > 8 ? yellow : green})
+  let cellsSpans = range(10).map(k => {text: k < cells ? "█" : "░", color: k < cells ? (lvl < 20 ? red : lvl < 50 ? yellow : green) : dim})
+
+  // a [ label ] button in the table's style; tint is the label's colour, on fills it
+  component Key(label, tint = accent, on = false) {
+    Text { font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: on ? "■ " : "", color: green}, {text: label, color: on ? green : tint}, {text: "]", color: dim}] }
+  }
+
+  Column {
+    gap: 2
+
+    // ---- header: gradient ascii battery + watts ----
+    Row {
+      gap: 12
+      align: center
+      Column {
+        gap: 0
+        Text { text: "╭──────────╮"; font: mono; fontSize: 13; color: dim }
+        Text { font: mono; fontSize: 13; spans: [{text: "│", color: dim}] + cellsSpans + [{text: "│█", color: dim}] }
+        Text { font: mono; fontSize: 13; spans: [{text: "│", color: dim}] + cellsSpans + [{text: "│█", color: dim}] }
+        Text { text: "╰──────────╯"; font: mono; fontSize: 13; color: dim }
+      }
+      Column {
+        weight: 1
+        gap: 0
+        Text {
+          font: mono; fontSize: 11
+          spans: [
+            {text: "▌", color: accent},
+            {text: "pwr", color: foreground, bold: true},
+            {text: "top", color: accent, bold: true},
+            {text: charging ? "  ⚡ charging" : "  ▼ draining", color: charging ? green : dim}
+          ]
+        }
+        Text {
+          text: watts != null ? "${fixed(watts, 2)} W" : "… W"
+          font: mono; style: title
+          color: charging ? green : hot ? red : foreground
+        }
+        Text {
+          font: mono; fontSize: 11
+          spans: [
+            {text: "${lvl}%", color: batc, bold: true},
+            {text: " · ", color: dim},
+            {text: "${pw.current ?? '…'}mA", color: foreground},
+            {text: " · ", color: dim},
+            {text: "${bat.temp ?? '…'}°C", color: (bat.temp ?? 0) > 40 ? red : foreground}
+          ]
+        }
+      }
+    }
+
+    // ---- two-line block graph ----
+    Text { text: "──┤ draw ├" + pad("", -40, "─") + "┤ peak ${fixed(peak, 1)}W ├" + pad("", -60, "─"); font: mono; fontSize: 10; color: dim; maxLines: 1 }
+    Column {
+      gap: 0
+      Text { font: mono; fontSize: 12; maxLines: 1; spans: [{text: pad("", len(hist) < 60 ? len(hist) - 60 : 0, " ")}] + gTop }
+      Text { font: mono; fontSize: 12; maxLines: 1; spans: [{text: pad("", len(hist) < 60 ? len(hist) - 60 : 0, "▁"), color: dim}] + gBot }
+    }
+
+    // ---- htop-style table ----
+    Text { text: "──┤ procs ├──┤ cpu ${fixed(cpuSum, 1)}% total ├" + pad("", -120, "─"); font: mono; fontSize: 10; color: dim; maxLines: 1 }
+    Row {
+      gap: 6
+      background: accent
+      Text { text: "  PID"; font: mono; fontSize: 10; bold: true; color: background; width: 44 }
+      Text { text: "COMMAND"; font: mono; fontSize: 10; bold: true; color: background; weight: 1 }
+      Text { text: "MEM"; font: mono; fontSize: 10; bold: true; color: background; width: 40; align: end }
+      Text { text: "CPU rel%"; font: mono; fontSize: 10; bold: true; color: background; width: 104 }
+      Text { text: "~W"; font: mono; fontSize: 10; bold: true; color: background; width: 34; align: end }
+      Text { text: "  "; font: mono; fontSize: 10; width: 30 }
+    }
+
+    for p in take(procs, 8) key p.pid {
+      let rel = p.cpu * 100 / cpuSum
+      let bars = p.cpu < 0.05 ? 0 : clamp(ceil(p.cpu / cpuTop * 10), 1, 10)
+      let share = watts != null ? watts * p.cpu / (cores * 100) : null
+      let isArmed = armed == p.pid
+      Row {
+        gap: 6
+        align: center
+        height: 22
+        background: isArmed ? alpha(red, 0.25) : transparent
+        Text { text: pad(p.pid, 5, " "); font: mono; fontSize: 11; color: dim; width: 44; maxLines: 1 }
+        Text { text: p.name; font: mono; fontSize: 11; maxLines: 1; weight: 1; bold: bars >= 5; color: bars > 0 ? foreground : dim }
+        Text { text: fmtBytes(p.mem); font: mono; fontSize: 10; color: dim; width: 40; align: end; maxLines: 1 }
+        Text {
+          font: mono; fontSize: 11; width: 104; maxLines: 1
+          spans: [
+            {text: "[", color: dim},
+            {text: pad("", -min(bars, 4), "|"), color: green},
+            {text: pad("", -clamp(bars - 4, 0, 3), "|"), color: yellow},
+            {text: pad("", -clamp(bars - 7, 0, 3), "|"), color: red},
+            {text: pad("", -(10 - bars), "·"), color: alpha(dim, 0.5)},
+            {text: "]", color: dim},
+            {text: pad(round(rel), 3, " "), color: bars >= 8 ? red : bars >= 5 ? yellow : bars > 0 ? foreground : dim}
+          ]
+        }
+        Text { text: share != null ? fixed(share, 2) : "–"; font: mono; fontSize: 11; width: 34; align: end; color: (share ?? 0) > 0.5 ? red : (share ?? 0) >= 0.01 ? foreground : dim }
+        Box {
+          width: 30; height: 22
+          align: center
+          onTap: {
+            if isArmed {
+              run("kill " + sh(p.pid))
+              msg = "killed ${p.name} (${p.pid})"
+              armed = null
+              haptic("strong")
+            } else {
+              armed = p.pid
+              msg = "tap again to kill ${p.name}"
+              haptic()
+            }
+          }
+          Text { text: isArmed ? "[!]" : "[x]"; font: mono; fontSize: 11; bold: true; align: center; color: red }
+        }
+      }
+    }
+
+    // ---- sessions: mango (default), hypr, tmux, zen ----
+    Text { text: "──┤ sessions ├" + pad("", -120, "─"); font: mono; fontSize: 10; color: dim; maxLines: 1 }
+    Row {
+      gap: 8
+      align: center
+      height: 24
+      Text { font: mono; fontSize: 11; width: 64; spans: [{text: mUp ? "● " : "○ ", color: mUp ? green : dim}, {text: "mango", color: foreground, bold: true}] }
+      Text { text: ms[1] == "up" ? "tile+app" : ms[1] == "hung" ? "hung!" : ms[1] == "nowin" ? "no win" : mClosed ? "closed" : "off"; font: mono; fontSize: 10; color: ms[1] == "hung" ? red : dim; width: 72; maxLines: 1 }
+      Spacer { weight: 1 }
+      Text { onTap: { run(mKeep ? "rm -f ~/.cache/omamango/keep" : "mkdir -p ~/.cache/omamango && touch ~/.cache/omamango/keep"); stTick = stTick + 1; haptic() }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: (mKeep) ? "■ " : "", color: green}, {text: "keep", color: (mKeep) ? green : accent}, {text: "]", color: dim}] }
+      if mUp {
+        Text { onTap: { run("rm -f ~/.cache/omamango/closed; /opt/omamango/mango-window restart"); stTick = stTick + 1; haptic() }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: "restart", color: yellow}, {text: "]", color: dim}] }
+        Text { onTap: { run("mkdir -p ~/.cache/omamango && touch ~/.cache/omamango/closed; /opt/omamango/mango-window stop"); stTick = stTick + 1; haptic("strong") }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: "close", color: red}, {text: "]", color: dim}] }
+      }
+      if !mUp && mClosed {
+        Text { onTap: { run("rm -f ~/.cache/omamango/closed"); stTick = stTick + 1; haptic() }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: "allow start", color: green}, {text: "]", color: dim}] }
+      }
+      if !mUp && !mClosed {
+        Text { onTap: { run("/opt/omamango/mango-window start"); stTick = stTick + 1; haptic() }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: "start", color: green}, {text: "]", color: dim}] }
+      }
+    }
+    Row {
+      gap: 8
+      align: center
+      height: 24
+      Text { text: "  on open"; font: mono; fontSize: 10; color: dim; width: 64 }
+      Spacer { weight: 1 }
+      Text { onTap: { run("mkdir -p ~/.cache/omamango && echo new > ~/.cache/omamango/launch"); stTick = stTick + 1; haptic() }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: (!mResume) ? "■ " : "", color: green}, {text: "new session", color: (!mResume) ? green : accent}, {text: "]", color: dim}] }
+      Text { onTap: { run("mkdir -p ~/.cache/omamango && echo resume > ~/.cache/omamango/launch"); stTick = stTick + 1; haptic() }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: (mResume) ? "■ " : "", color: green}, {text: "resume last", color: (mResume) ? green : accent}, {text: "]", color: dim}] }
+    }
+    Row {
+      gap: 8
+      align: center
+      height: 24
+      Text { font: mono; fontSize: 11; width: 64; spans: [{text: hUp ? "● " : "○ ", color: hUp ? green : dim}, {text: "hypr", color: foreground, bold: true}] }
+      Text { text: hUp ? "running" : hClosed ? "closed" : "off"; font: mono; fontSize: 10; color: dim; width: 72; maxLines: 1 }
+      Spacer { weight: 1 }
+      Text { onTap: { run(hKeep ? "rm -f ~/.cache/omahypr/keep" : "mkdir -p ~/.cache/omahypr && touch ~/.cache/omahypr/keep"); stTick = stTick + 1; haptic() }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: (hKeep) ? "■ " : "", color: green}, {text: "keep", color: (hKeep) ? green : accent}, {text: "]", color: dim}] }
+      if hUp {
+        Text { onTap: { run("rm -f ~/.cache/omahypr/closed; pkill -TERM -x Hyprland"); stTick = stTick + 1; haptic() }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: "restart", color: yellow}, {text: "]", color: dim}] }
+        Text { onTap: { run("touch ~/.cache/omahypr/closed; pkill -TERM -x Hyprland"); stTick = stTick + 1; haptic("strong") }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: "close", color: red}, {text: "]", color: dim}] }
+      }
+      if !hUp && hClosed {
+        Text { onTap: { run("rm -f ~/.cache/omahypr/closed"); stTick = stTick + 1; haptic() }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: "allow start", color: green}, {text: "]", color: dim}] }
+      }
+    }
+    Row {
+      gap: 8
+      align: center
+      height: 24
+      Text { font: mono; fontSize: 11; width: 64; spans: [{text: ts[1] == "up" ? "● " : "○ ", color: ts[1] == "up" ? green : dim}, {text: "tmux", color: foreground, bold: true}] }
+      Text { text: ts[1] == "up" ? "workspace" : "off"; font: mono; fontSize: 10; color: dim; width: 72; maxLines: 1 }
+      Spacer { weight: 1 }
+      Text { onTap: terminal("tmux new-session -A -s workspace"); font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: (false) ? "■ " : "", color: green}, {text: "attach", color: (false) ? green : accent}, {text: "]", color: dim}] }
+      if ts[1] == "up" {
+        Text { onTap: { run("tmux kill-session -t workspace"); stTick = stTick + 1; haptic("strong") }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: (false) ? "■ " : "", color: green}, {text: "kill", color: (false) ? green : red}, {text: "]", color: dim}] }
+      }
+    }
+    Row {
+      gap: 8
+      align: center
+      height: 24
+      Text { font: mono; fontSize: 11; width: 64; spans: [{text: zs[1] == "up" ? "● " : "○ ", color: zs[1] == "up" ? green : dim}, {text: "zen", color: foreground, bold: true}] }
+      Text { text: zs[1] == "up" ? "running" : "off"; font: mono; fontSize: 10; color: dim; width: 72; maxLines: 1 }
+      Spacer { weight: 1 }
+      Text { onTap: { run(zs[2] == "keep" ? "rm -f ~/.cache/omazen/keep" : "mkdir -p ~/.cache/omazen && touch ~/.cache/omazen/keep"); stTick = stTick + 1; haptic() }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: (zs[2] == "keep") ? "■ " : "", color: green}, {text: "keep", color: (zs[2] == "keep") ? green : accent}, {text: "]", color: dim}] }
+      if zs[1] == "up" {
+        Text { onTap: { run("pkill -TERM -f '^/opt/zen/zen( |$)'"); stTick = stTick + 1; haptic("strong") }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: (false) ? "■ " : "", color: green}, {text: "close", color: (false) ? green : red}, {text: "]", color: dim}] }
+      }
+    }
+
+    Spacer { weight: 1 }
+    Text { text: pad("", -120, "─"); font: mono; fontSize: 10; color: dim; maxLines: 1 }
+    Row {
+      align: center
+      Text { text: msg != "" ? "> " + msg : "> tap [x] twice to kill █"; font: mono; fontSize: 10; color: msg != "" ? yellow : dim; weight: 1; maxLines: 1 }
+      Box {
+        onTap: { armed = null; msg = "" ; terminal("btop") }
+        Text { text: "[ btop ▸ ]"; font: mono; fontSize: 10; bold: true; color: accent }
+      }
+    }
+  }
+}
+

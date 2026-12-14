@@ -1,0 +1,35 @@
+# Home's pages, left to right: a face, or tiles on a grid of `columns` columns (home.columns in
+# ../style/style.toml sets the grid). Moving things on the phone rewrites this file, and home
+# follows edits to it. A tile is { widget = "file.owl" }, { app = "…" } or { folder = "name", apps = [...] },
+# at x, y (cells from the top left) and w, h wide and tall; without x and y it takes the first free spot.
+# A widget file left out stays where it is, and a new one goes by its own page:, order: and size:;
+# an app left out comes off home. An app is a package, "pkg/activity" (with "@profile" for a work
+# profile's), "linux:<desktop id>" or "owl:<file>".
+# A foldable's cover screen has pages of its own under [cover], as [[cover.page]]; without them it
+# starts from the pages above. With home.unfolded-layout, a Fold's inner screen has its own under
+# [unfolded] (its columns home.unfolded-columns), starting from the pages above side by side.
+# What couldn't be read is in errors.txt next to this file.
+version = 1
+columns = 6
+
+[[page]]
+face = "mango.owl"
+
+[[page]]
+tiles = [
+  { widget = "20-wallet.owl", x = 0, y = 0, w = 5, h = 3 },
+  { widget = "60-owl.owl", x = 0, y = 4, w = 3, h = 2 },
+  { widget = "50-koi.owl", x = 3, y = 4, w = 3, h = 2 },
+  { widget = "market-gregoftheweb-sky.owl", x = 0, y = 6, w = 6, h = 1 },
+]
+
+[[page]]
+face = "inbox.owl"
+
+[[page]]
+face = "inkpad.owl"
+
+[[page]]
+tiles = [
+  { widget = "30-pwrtop.owl", x = 0, y = 0, w = 6, h = 7 },
+]

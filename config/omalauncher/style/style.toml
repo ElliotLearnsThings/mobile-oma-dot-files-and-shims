@@ -1,0 +1,34 @@
+# The launcher's style. The Style menu writes it too; settings left out have
+# their default, and defaults.toml next to this file lists them all.
+# Changes show on the phone within a second; errors.txt says what was ignored.
+
+version = 1
+theme = "kanagawa"
+background = "image-1797109807656.jpg"
+font = "GeistMono Nerd Font"
+
+[home]
+app-tiles = false
+empty-page-left = false
+empty-page-right = false
+
+[screens]
+gaps-out = 14
+border-width = 0
+
+[status-bar]
+border-width = 0
+
+[navigation-bar]
+border-width = 0
+
+[terminal]
+font = "GeistMono Nerd Font"
+
+[window]
+frame-rate = 120
+raw-touch = "omarchy.tile-1,omarchy.tile-2,omarchy.tile-7,aquamarine,mango"
+no-long-press = "omarchy.tile-1,omarchy.tile-2,omarchy.tile-7,aquamarine,mango"
+edge-to-edge = "omarchy.tile-1,omarchy.tile-2,omarchy.tile-7,aquamarine,mango"
+immersive = "omarchy.tile-1,omarchy.tile-2,omarchy.tile-7,aquamarine,mango"
+open-on-tap = "all"

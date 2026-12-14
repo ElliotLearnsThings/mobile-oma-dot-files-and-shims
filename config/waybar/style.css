@@ -1,0 +1,13 @@
+/* gruvbox pills on a see-through bar */
+* { font-family: "Monocraft", "Symbols Nerd Font", monospace; font-size: 13px; min-height: 0; border: none; border-radius: 0; }
+window#waybar { background: transparent; color: #d4be98; }
+#workspaces { background: rgba(30, 30, 30, 0.85); border-radius: 7px; padding: 2px; }
+#workspaces button { padding: 0 11px; margin: 0 1px; color: #a89984; background: transparent; border-radius: 5px; }
+#workspaces button.active { background: #d8a657; color: #1e1e1e; }
+#workspaces button.empty { color: #665c54; }
+#window { color: #a89984; }
+#custom-battery, #cpu, #memory, #clock, #custom-top, #custom-compact, #custom-kbd, #custom-full, #custom-close {
+  background: rgba(30, 30, 30, 0.85); color: #d4be98; border-radius: 7px; padding: 0 12px; margin-left: 4px;
+}
+#custom-battery { background: #d8a657; color: #1e1e1e; }
+#custom-close { color: #ea6962; }

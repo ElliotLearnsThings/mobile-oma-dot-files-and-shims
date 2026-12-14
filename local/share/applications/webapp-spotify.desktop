@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Spotify
+Exec=/opt/omamango/webapps/webapp-launch spotify
+StartupWMClass=webapp-spotify
+Categories=Network;WebBrowser;
+Terminal=false
+Icon=/root/.local/share/webapps/spotify/icon.png

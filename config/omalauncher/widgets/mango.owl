@@ -1,0 +1,147 @@
+face "mango" {
+  // mango as a full-screen home page (left of page 1), edge to edge.
+  // Lifecycle flows handled cleanly:
+  //   - cold start: waits for initial beat before auto-launching (no closed race)
+  //   - fold/unfold or reload while running: re-attaches seamlessly via SIGUSR2 + nudge-frame
+  //   - crash / OOM: drops dead Terminal immediately, unlocks home, shows reason (no crash loop)
+  //   - hung / lost window: drops Terminal, unlocks home, offers one-tap recovery
+  //   - standalone window: never kills it silently; offers Attach Here or Restart Here
+  //   - closed / idle-paused: clean Start card with home unlocked
+  meta { owl: 29 }
+  let mc = "~/.local/share/fonts/Monocraft.ttf"
+  // swipes and long presses are mango's while it runs; the launcher's chip at the top (or Back) lets go
+  lock: mgOn
+  edge: true
+  statusBar: false
+  padding: 0
+
+  state ready = false
+  state mgOn = false
+  state closed = false
+  state mode = "off"
+  state reason = ""
+  state autoTried = false
+  state tileCmd = "/opt/omamango/mango-tile"
+  state t = 0
+  state beatN = 0
+
+  every frame {
+    t = t + dt
+    if t > 5 { t = 0; beatN = beatN + 1 }
+    if ready && !mgOn && !closed && !autoTried && (mode == "off" || mode == "running" || mode == "starting") {
+      autoTried = true
+      tileCmd = "/opt/omamango/mango-tile"
+      mgOn = true
+    }
+  }
+
+  source beat = cmd("/opt/omamango/mango-beat mango ${beatN}")
+  on beat first {
+    let parts = words(trim(value ?? ""))
+    let st = replace(parts[0] ?? "status=off", "status=", "")
+    let cl = (parts[1] ?? "closed=0") == "closed=1"
+    let rs = replace(parts[2] ?? "reason=-", "reason=", "")
+    mode = st
+    closed = cl
+    reason = rs == "-" ? "" : rs
+    ready = true
+    if cl || st == "crashed" || st == "stopped" || st == "window" || st == "nowin" || st == "hung" {
+      mgOn = false
+      autoTried = true
+    }
+  }
+
+  let isErr = mode == "crashed" || mode == "hung" || mode == "nowin"
+  let isWin = mode == "window"
+  let subtitle = isErr
+    ? (mode == "crashed" ? "crashed (${reason != "" ? reason : "unexpected exit"})"
+      : mode == "hung" ? "session unresponsive"
+      : "window lost (background process)")
+    : isWin ? "running as a standalone window"
+    : closed ? "closed from controls"
+    : (mode == "stopped" && reason == "idle") ? "paused after idle timeout"
+    : mode == "stopped" ? "stopped (${reason != "" ? reason : "clean"})"
+    : !ready ? "checking session…"
+    : "ready"
+
+  Box {
+    fill: true
+    background: "#1d2021"
+
+    if mgOn {
+      Terminal {
+        fill: true
+        command: tileCmd
+      }
+    }
+
+    if !mgOn {
+      Column {
+        fill: true
+        align: center
+        gap: 14
+        padding: [24, 24]
+        Text { font: mc; text: "mango"; style: title; color: isErr ? red : accent }
+        Text { font: mc; text: subtitle; style: small; color: isErr ? yellow : muted }
+
+        if isWin {
+          Row {
+            gap: 12
+            align: center
+            Box {
+              onTap: {
+                closed = false
+                mode = "running"
+                reason = "tile"
+                autoTried = true
+                tileCmd = "/opt/omamango/mango-tile attach"
+                mgOn = true
+              }
+              Text { font: mc; text: "⇄ attach here"; color: background; bold: true; padding: [16, 12]; radius: 18 * corners; background: accent }
+            }
+            Box {
+              onTap: {
+                closed = false
+                mode = "starting"
+                reason = ""
+                autoTried = true
+                tileCmd = "/opt/omamango/mango-tile fresh"
+                mgOn = true
+              }
+              Text { font: mc; text: "↻ restart here"; color: foreground; bold: true; padding: [16, 12]; radius: 18 * corners; background: alpha(foreground, 0.14) }
+            }
+          }
+        }
+
+        if !isWin && ready {
+          Box {
+            onTap: {
+              closed = false
+              mode = "starting"
+              reason = ""
+              autoTried = true
+              tileCmd = isErr ? "/opt/omamango/mango-tile fresh" : "/opt/omamango/mango-tile"
+              mgOn = true
+            }
+            Text {
+              font: mc
+              text: isErr ? "▶ recover" : (mode == "stopped" && reason == "idle") ? "▶ resume" : "▶ start"
+              color: background
+              bold: true
+              padding: [18, 12]
+              radius: 18 * corners
+              background: isErr ? yellow : accent
+            }
+          }
+        }
+
+        if isErr {
+          Text { font: mc; text: "log: ~/.cache/omamango/crash.log"; style: small; color: muted }
+        }
+        if !isErr {
+          Text { font: mc; text: "controls: pwrtop widget"; style: small; color: muted }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,724 @@
+#!/usr/bin/env python3
+"""Forward desktop & webapp notifications from the session bus to omalauncher as native apps.
+
+Uses omalauncher's present16+ notify options:
+  --app, --icon, --priority, --id, --progress, --group, --window, --action, --cancel
+
+mako owns org.freedesktop.Notifications. This process never owns that name:
+it monitors Notify / CloseNotification calls via BecomeMonitor, resolves webapps
+(from sender PID cmdline, desktop-entry, or body origin host) into their own
+native app names, channels, groups, and PNG icons, records history in
+notif_store.py, and forwards each notification via `omalauncher notify`.
+"""
+import glob
+import hashlib
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+
+import gi
+
+gi.require_version('Gio', '2.0')
+from gi.repository import GLib, Gio  # noqa: E402
+
+try:
+    gi.require_version('GdkPixbuf', '2.0')
+    from gi.repository import GdkPixbuf  # noqa: E402
+except Exception:
+    GdkPixbuf = None
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import notif_store  # noqa: E402
+
+RULES = [
+    "type='method_call',interface='org.freedesktop.Notifications',member='Notify'",
+    "type='method_call',interface='org.freedesktop.Notifications',member='CloseNotification'",
+]
+SKIP_APPS = ('omalauncher',)
+DEDUPE_SECONDS = 2.0
+CONFIG_PATH = os.environ.get('OMA_NOTIFY_CONFIG') or os.path.expanduser('~/.config/omamango/notify-passthrough.json')
+WEBAPPS_APPS_DIR = os.environ.get('OMA_WEBAPPS_DIR') or '/opt/omamango/webapps/apps'
+_cfg_cache = (None, {})  # (mtime, dict)
+
+
+def load_passthrough_config():
+    """Hot-reload ~/.config/omamango/notify-passthrough.json by mtime (0 overhead)."""
+    global _cfg_cache
+    try:
+        mt = os.path.getmtime(CONFIG_PATH)
+    except OSError:
+        return {}
+    if _cfg_cache[0] == mt:
+        return _cfg_cache[1]
+    try:
+        with open(CONFIG_PATH, encoding='utf-8') as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            data = {}
+    except Exception:
+        data = {}
+    _cfg_cache = (mt, data)
+    return data
+
+
+def mako_dnd_active():
+    try:
+        r = subprocess.run(['makoctl', 'mode'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=0.6, text=True)
+        return r.returncode == 0 and 'do-not-disturb' in r.stdout.split()
+    except Exception:
+        return False
+
+
+def signal_waybar_badge():
+    try:
+        pidf = os.path.expanduser('~/.cache/omamango/state/waybar.pid')
+        p = int(open(pidf).read().strip())
+        os.kill(p, 42)  # SIGRTMIN+8 (34+8=42 on Linux)
+    except Exception:
+        pass
+WEBAPPS_PROFILES = os.path.expanduser('~/.local/share/webapps')
+ICON_CACHE_DIR = os.path.expanduser('~/.cache/omamango/notif-icons')
+MAX_ICON_BYTES = 4 * 1024 * 1024
+ICON_RENDER_PX = 256
+ICON_CACHE_MAX = 120
+
+ICON_SEARCH_DIRS = [
+    os.path.expanduser('~/.local/share/icons/Papirus-Dark/128x128/apps'),
+    os.path.expanduser('~/.local/share/icons/Papirus-Dark/64x64/apps'),
+    os.path.expanduser('~/.local/share/icons/hicolor/128x128/apps'),
+    os.path.expanduser('~/.local/share/icons/hicolor/scalable/apps'),
+    '/usr/share/icons/Papirus-Dark/128x128/apps',
+    '/usr/share/icons/Papirus-Dark/64x64/apps',
+    '/usr/share/icons/Papirus-Dark/48x48/apps',
+    '/usr/share/icons/Papirus-Dark/scalable/apps',
+    '/usr/share/icons/hicolor/256x256/apps',
+    '/usr/share/icons/hicolor/128x128/apps',
+    '/usr/share/icons/hicolor/64x64/apps',
+    '/usr/share/icons/hicolor/48x48/apps',
+    '/usr/share/icons/hicolor/scalable/apps',
+    '/usr/share/pixmaps',
+]
+
+DISPLAY_OVERRIDES = {
+    'gmail': 'Gmail',
+    'ntfy': 'ntfy',
+    'whatsapp': 'WhatsApp',
+    'github': 'GitHub',
+    'gitlab': 'GitLab',
+    'youtube': 'YouTube',
+    'chatgpt': 'ChatGPT',
+    'discord': 'Discord',
+    'telegram': 'Telegram',
+    'slack': 'Slack',
+    'calendar': 'Calendar',
+    'gcal': 'Google Calendar',
+    'spotify': 'Spotify',
+    'notion': 'Notion',
+    'linear': 'Linear',
+}
+
+BROWSER_APPS = {'chromium', 'google-chrome', 'chrome', 'brave', 'firefox', 'zen', 'vivaldi'}
+
+_seen = {}
+_webapps_cache = (None, {})  # (sig, {name: info})
+_icon_index = None           # {lower_stem: path}
+_query_conn = None
+_active_ids = {}             # dbus replaces_id (int) -> android_id (str)
+_tag_re = re.compile(r'<[^>]*>')
+_slug_re = re.compile(r'[^a-z0-9]+')
+_host_line_re = re.compile(r'^[a-z0-9.-]+(?::\d+)?$', re.I)
+
+
+def log(msg):
+    print(f'notify-bridge: {msg}', file=sys.stderr, flush=True)
+
+
+def slugify(text):
+    s = _slug_re.sub('-', (text or '').strip().lower()).strip('-')
+    return s[:48] or 'linux'
+
+
+def nice_display(name):
+    low = (name or '').strip().lower()
+    if low in DISPLAY_OVERRIDES:
+        return DISPLAY_OVERRIDES[low]
+    return ' '.join(w.capitalize() for w in re.split(r'[-_]+', low) if w) or name
+
+
+def is_duplicate(key, window=None):
+    w = DEDUPE_SECONDS if window is None else float(window)
+    now = time.monotonic()
+    for k in [k for k, t in _seen.items() if now - t > max(w, 0.1)]:
+        del _seen[k]
+    if w > 0 and key in _seen:
+        return True
+    _seen[key] = now
+    return False
+
+
+# ---------------------------------------------------------------- webapps registry
+
+def load_webapps():
+    """Load /opt/omamango/webapps/apps/*.env, cached by file mtimes."""
+    global _webapps_cache
+    try:
+        paths = sorted(glob.glob(os.path.join(WEBAPPS_APPS_DIR, '*.env')))
+        sig = tuple((p, os.path.getmtime(p)) for p in paths)
+    except OSError:
+        return {}
+    if _webapps_cache[0] == sig:
+        return _webapps_cache[1]
+    apps = {}
+    for path in paths:
+        vals = {}
+        try:
+            with open(path, encoding='utf-8', errors='replace') as f:
+                for tok in shlex.split(f.read()):
+                    if '=' in tok:
+                        k, _, v = tok.partition('=')
+                        vals[k] = v
+        except Exception as e:
+            log(f'skipping {path}: {e}')
+            continue
+        name = vals.get('NAME')
+        url = vals.get('URL', '')
+        if not name:
+            continue
+        parsed = urllib.parse.urlparse(url)
+        host = (parsed.hostname or '').lower()
+        netloc = (parsed.netloc or '').lower()
+        path_part = parsed.path.lstrip('/').replace('/', '_')
+        browser = vals.get('BROWSER', 'chromium')
+        if browser == 'chromium' and host:
+            # Matches Chromium --app=URL Wayland app_id: chrome-<host>__<path>-webapp-<name>
+            chrome_id = f'chrome-{host}__{path_part}-webapp-{name}'
+        else:
+            chrome_id = f'webapp-{name}'
+        apps[name] = {
+            'name': name,
+            'display': vals.get('DISPLAY_NAME') or nice_display(name),
+            'url': url,
+            'host': host,
+            'netloc': netloc,
+            'browser': browser,
+            'icon': vals.get('ICON', ''),
+            'app_id': chrome_id,
+        }
+    _webapps_cache = (sig, apps)
+    return apps
+
+
+def sender_cmdline(sender):
+    """Look up the sending process's argv via org.freedesktop.DBus.GetConnectionUnixProcessID."""
+    if not sender or _query_conn is None:
+        return ''
+    try:
+        res = _query_conn.call_sync(
+            'org.freedesktop.DBus', '/org/freedesktop/DBus',
+            'org.freedesktop.DBus', 'GetConnectionUnixProcessID',
+            GLib.Variant('(s)', (sender,)),
+            GLib.VariantType('(u)'),
+            Gio.DBusCallFlags.NONE, 400, None,
+        )
+        pid = res.unpack()[0]
+        with open(f'/proc/{pid}/cmdline', 'rb') as f:
+            return f.read().replace(b'\x00', b' ').decode('utf-8', errors='replace')
+    except Exception:
+        return ''
+
+
+def resolve_webapp(app, desktop_entry, body, sender):
+    """Return (resolved_app, resolved_app_id, clean_body, webapp_info_or_None)."""
+    webapps = load_webapps()
+    raw_body = body or ''
+    app_low = (app or '').strip().lower()
+    de_low = (desktop_entry or '').strip().lower()
+
+    matched = None
+
+    # 1. Explicit desktop-entry webapp-<name>
+    if de_low.startswith('webapp-'):
+        matched = webapps.get(de_low[len('webapp-'):])
+
+    # 2. Sender PID cmdline (--profile-directory=webapp-<name> or /webapps/<name>/)
+    if matched is None and (app_low in BROWSER_APPS or not app_low):
+        cmd = sender_cmdline(sender)
+        if cmd:
+            m = re.search(r'--profile-directory=webapp-([a-z0-9-]+)', cmd)
+            if not m:
+                m = re.search(r'/webapps/([a-z0-9-]+)(?:/|\s|$)', cmd)
+            if m:
+                wname = m.group(1)
+                matched = webapps.get(wname) or {
+                    'name': wname,
+                    'display': nice_display(wname),
+                    'host': '',
+                    'netloc': '',
+                    'browser': 'chromium' if 'chromium' in cmd else 'firefox',
+                    'icon': '',
+                    'app_id': f'webapp-{wname}',
+                }
+
+    # 3. Chromium/Firefox web notification origin line at start of body ("mail.google.com\n\n...")
+    lines = raw_body.splitlines()
+    first_line = lines[0].strip().lower() if lines else ''
+    if matched is None and first_line and (app_low in BROWSER_APPS):
+        for w in webapps.values():
+            if first_line in (w['host'], w['netloc']) and first_line:
+                matched = w
+                break
+
+    if matched is not None:
+        clean = raw_body
+        if first_line and first_line in (matched.get('host', ''), matched.get('netloc', '')):
+            rest = '\n'.join(lines[1:]).lstrip('\n')
+            if rest:
+                clean = rest
+        return matched['display'], matched['app_id'], clean, matched
+
+    # Unregistered browser site notification (e.g. Chromium from a regular tab with host line)
+    if app_low in BROWSER_APPS and first_line and '.' in first_line and _host_line_re.match(first_line):
+        rest = '\n'.join(lines[1:]).lstrip('\n')
+        if rest:
+            site = first_line.split(':', 1)[0]
+            if site.startswith('www.'):
+                site = site[4:]
+            return site, desktop_entry or site, rest, None
+
+    return app or desktop_entry or 'Linux', desktop_entry or app or '', raw_body, None
+
+
+# ---------------------------------------------------------------- icon -> PNG cache
+
+def ensure_icon_cache():
+    os.makedirs(ICON_CACHE_DIR, mode=0o700, exist_ok=True)
+    try:
+        entries = [os.path.join(ICON_CACHE_DIR, n) for n in os.listdir(ICON_CACHE_DIR)]
+        if len(entries) > ICON_CACHE_MAX:
+            entries.sort(key=lambda p: os.path.getmtime(p))
+            for old in entries[:len(entries) - ICON_CACHE_MAX // 2]:
+                try:
+                    os.unlink(old)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def render_image_data_png(img_tuple):
+    """Convert D-Bus image-data (w, h, rowstride, has_alpha, bps, channels, bytes) -> cached PNG path."""
+    if GdkPixbuf is None or not isinstance(img_tuple, (tuple, list)) or len(img_tuple) < 7:
+        return ''
+    try:
+        w, h, rowstride, has_alpha, bps, channels, raw = img_tuple[:7]
+        if w <= 0 or h <= 0 or w > 4096 or h > 4096 or bps != 8:
+            return ''
+        data = bytes(raw)
+        if len(data) < rowstride * (h - 1) + w * channels:
+            return ''
+        ensure_icon_cache()
+        digest = hashlib.sha256(f'{w}x{h}x{channels}x{has_alpha}:'.encode() + data).hexdigest()[:20]
+        out = os.path.join(ICON_CACHE_DIR, f'dbus-{digest}.png')
+        if os.path.isfile(out) and os.path.getsize(out) > 0:
+            return out
+        pb = GdkPixbuf.Pixbuf.new_from_bytes(
+            GLib.Bytes.new(data), GdkPixbuf.Colorspace.RGB, bool(has_alpha), int(bps),
+            int(w), int(h), int(rowstride),
+        )
+        if max(w, h) > ICON_RENDER_PX:
+            scale = ICON_RENDER_PX / float(max(w, h))
+            pb = pb.scale_simple(max(1, int(w * scale)), max(1, int(h * scale)), GdkPixbuf.InterpType.BILINEAR)
+        tmp = f'{out}.{os.getpid()}.tmp'
+        pb.savev(tmp, 'png', [], [])
+        os.replace(tmp, out)
+        return out
+    except Exception as e:
+        log(f'image-data encode failed: {e}')
+        return ''
+
+
+def file_to_png(path):
+    """Return a PNG path <= 4 MB for an existing image file (converting SVG/JPG/etc. via GdkPixbuf)."""
+    if not path:
+        return ''
+    if path.startswith('file://'):
+        path = urllib.parse.unquote(urllib.parse.urlparse(path).path)
+    if not os.path.isfile(path):
+        return ''
+    low = path.lower()
+    try:
+        if low.endswith('.png') and os.path.getsize(path) <= MAX_ICON_BYTES:
+            return path
+    except OSError:
+        return ''
+    if GdkPixbuf is None:
+        return ''
+    try:
+        ensure_icon_cache()
+        st = os.stat(path)
+        key = hashlib.sha256(f'{path}:{st.st_mtime_ns}:{st.st_size}'.encode()).hexdigest()[:20]
+        out = os.path.join(ICON_CACHE_DIR, f'file-{key}.png')
+        if os.path.isfile(out) and os.path.getsize(out) > 0:
+            return out
+        pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, ICON_RENDER_PX, ICON_RENDER_PX, True)
+        tmp = f'{out}.{os.getpid()}.tmp'
+        pb.savev(tmp, 'png', [], [])
+        os.replace(tmp, out)
+        return out
+    except Exception as e:
+        log(f'icon convert failed for {path}: {e}')
+        return ''
+
+
+def get_icon_index():
+    """Index theme icons once (lower stem -> best path; higher-res dirs win)."""
+    global _icon_index
+    if _icon_index is not None:
+        return _icon_index
+    idx = {}
+    for d in ICON_SEARCH_DIRS:
+        if not os.path.isdir(d):
+            continue
+        try:
+            for fn in os.listdir(d):
+                stem, ext = os.path.splitext(fn)
+                if ext.lower() not in ('.png', '.svg'):
+                    continue
+                k = stem.lower()
+                if k not in idx:
+                    idx[k] = os.path.join(d, fn)
+        except OSError:
+            continue
+    _icon_index = idx
+    return idx
+
+
+def lookup_theme_icon(candidates):
+    idx = get_icon_index()
+    for raw in candidates:
+        if not raw:
+            continue
+        c = raw.strip().lower()
+        if c in idx:
+            return file_to_png(idx[c])
+    # Prefix/domain match (e.g. "gmail" -> "gmail-mail.google.com")
+    for raw in candidates:
+        if not raw:
+            continue
+        c = raw.strip().lower()
+        if len(c) < 3:
+            continue
+        for k, p in idx.items():
+            if k.startswith(c + '-') or k.endswith('-' + c) or k.endswith('.' + c):
+                return file_to_png(p)
+    return ''
+
+
+def resolve_icon_png(app_icon, hints, resolved_app, desktop_entry, webapp):
+    """Best PNG icon path for Android --icon (or '')."""
+    # 1. Inline D-Bus pixel buffer (Chromium/Firefox send website notification icons here!)
+    for key in ('image-data', 'image_data', 'icon_data'):
+        if key in hints:
+            png = render_image_data_png(hints[key])
+            if png:
+                return png
+
+    # 2. Explicit file paths in image-path / app_icon
+    for candidate in (hints.get('image-path'), hints.get('image_path'), app_icon):
+        if isinstance(candidate, str) and (candidate.startswith('/') or candidate.startswith('file://')):
+            png = file_to_png(candidate)
+            if png:
+                return png
+
+    # 3. Webapp-specific icon in .env or profile dir
+    if webapp:
+        if webapp.get('icon'):
+            png = file_to_png(webapp['icon'])
+            if png:
+                return png
+        pdir = os.path.join(WEBAPPS_PROFILES, webapp['name'])
+        for ext in ('png', 'svg', 'webp', 'ico'):
+            png = file_to_png(os.path.join(pdir, f'icon.{ext}'))
+            if png:
+                return png
+
+    # 4. Icon theme lookup
+    cands = []
+    if isinstance(app_icon, str) and app_icon and '/' not in app_icon:
+        cands.append(app_icon)
+    if webapp:
+        if webapp.get('host'):
+            cands.append(f"{webapp['name']}-{webapp['host']}")
+        cands.append(webapp['name'])
+    if desktop_entry:
+        cands.append(desktop_entry)
+        if desktop_entry.startswith('webapp-'):
+            cands.append(desktop_entry[len('webapp-'):])
+    if resolved_app:
+        cands.append(resolved_app)
+    return lookup_theme_icon(cands)
+
+
+# ---------------------------------------------------------------- window target & forwarding
+
+def mango_is_running():
+    pidf = os.path.expanduser('~/.cache/omamango/pid')
+    try:
+        p = open(pidf).read().strip()
+        return bool(p) and open(f'/proc/{p}/comm').read().strip() == 'mango'
+    except OSError:
+        return False
+
+
+def choose_window_target(webapp, desktop_entry):
+    """Choose the open wayland-0 window app_id to raise on tap."""
+    # If running inside mango (nested compositor), tapping the notification raises mango.
+    if os.environ.get('OMAMANGO_SESSION') or mango_is_running():
+        return 'mango'
+    if webapp and webapp.get('app_id'):
+        return webapp['app_id']
+    if desktop_entry:
+        return desktop_entry
+    return ''
+
+
+def run_cmd_async(argv):
+    def worker():
+        try:
+            res = subprocess.run(argv, timeout=15, stdin=subprocess.DEVNULL, check=False)
+            if res.returncode:
+                log(f'notify exited with {res.returncode}: {argv}')
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            log(f'notify failed: {e}')
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def forward(resolved_app, summary, body, *, icon_png='', priority='default',
+            notif_id='', progress=None, group='', window_id='', actions=None):
+    cmd = shlex.split(os.environ.get('NOTIFY_BRIDGE_CMD') or 'omalauncher')
+    argv = cmd + ['notify']
+    if resolved_app:
+        argv += ['--app', resolved_app]
+    if icon_png:
+        argv += ['--icon', icon_png]
+    if priority in ('min', 'low', 'default', 'high'):
+        argv += ['--priority', priority]
+    if notif_id:
+        argv += ['--id', notif_id]
+    if progress is not None:
+        argv += ['--progress', str(progress)]
+    if group:
+        argv += ['--group', group]
+    if window_id:
+        argv += ['--window', window_id]
+    for label, acmd in (actions or [])[:3]:
+        if label and acmd:
+            argv += ['--action', f'{label}={acmd}']
+
+    title = (summary or resolved_app or 'Notification').strip()
+    argv.append('--')
+    argv.append(title)
+    if body:
+        argv.append(body)
+
+    log(f'forward app={resolved_app!r} title={title!r} prio={priority} icon={bool(icon_png)} win={window_id!r}')
+    run_cmd_async(argv)
+
+
+def cancel_android(notif_id):
+    if not notif_id:
+        return
+    cmd = shlex.split(os.environ.get('NOTIFY_BRIDGE_CMD') or 'omalauncher')
+    argv = cmd + ['notify', '--cancel', notif_id]
+    log(f'cancel id={notif_id!r}')
+    run_cmd_async(argv)
+
+
+# ---------------------------------------------------------------- D-Bus handlers
+
+def unpack_hints(raw_hints):
+    out = {}
+    if not isinstance(raw_hints, dict):
+        return out
+    for k, v in raw_hints.items():
+        if isinstance(v, GLib.Variant):
+            try:
+                out[k] = v.unpack()
+            except Exception:
+                continue
+        else:
+            out[k] = v
+    return out
+
+
+def handle_notify(message):
+    values = message.get_body().unpack()
+    app = values[0] if len(values) > 0 else ''
+    replaces_id = int(values[1]) if len(values) > 1 else 0
+    app_icon = values[2] if len(values) > 2 else ''
+    summary = values[3] if len(values) > 3 else ''
+    body = values[4] if len(values) > 4 else ''
+    hints = unpack_hints(values[6] if len(values) > 6 else {})
+
+    if app in SKIP_APPS:
+        return
+
+    body_plain = _tag_re.sub('', body or '').strip()
+    summary_plain = _tag_re.sub('', summary or '').strip()
+    desktop_entry = str(hints.get('desktop-entry') or '')
+
+    resolved_app, resolved_app_id, clean_body, webapp = resolve_webapp(
+        app, desktop_entry, body_plain, message.get_sender()
+    )
+
+    cfg = load_passthrough_config()
+    dedupe_s = cfg.get('dedupe_seconds', DEDUPE_SECONDS)
+    if is_duplicate((resolved_app, summary_plain, clean_body), dedupe_s):
+        return
+
+    icon_png = resolve_icon_png(app_icon, hints, resolved_app, desktop_entry, webapp)
+
+    # Record in persistent history for notif-drawer (best effort) & update waybar badge immediately
+    try:
+        notif_store.add(resolved_app, resolved_app_id or resolved_app, summary_plain, clean_body, icon_png)
+        signal_waybar_badge()
+    except Exception as e:
+        log(f'history store failed: {e}')
+
+    # Check master passthrough toggle & mako DND
+    if cfg.get('enabled', True) is False:
+        log(f'passthrough disabled (history only): app={resolved_app!r}')
+        return
+    if cfg.get('respect_dnd', True) and mako_dnd_active():
+        log(f'mako DND active (history only): app={resolved_app!r}')
+        return
+
+    # Urgency -> Android priority
+    urg = hints.get('urgency', 1)
+    try:
+        urg = int(urg)
+    except (TypeError, ValueError):
+        urg = 1
+    min_urg = {'low': 0, 'normal': 1, 'critical': 2}.get(str(cfg.get('min_urgency', 'low')).lower(), 0)
+    if urg < min_urg:
+        log(f'filtered by min_urgency ({urg} < {min_urg}): app={resolved_app!r}')
+        return
+
+    # Per-app passthrough rules (matched by slug, resolved_app, or original app name)
+    apps_cfg = cfg.get('apps') if isinstance(cfg.get('apps'), dict) else {}
+    app_rule = None
+    for k in (slugify(resolved_app), resolved_app.lower(), (resolved_app_id or '').lower(), (app or '').lower()):
+        if k and k in apps_cfg and isinstance(apps_cfg[k], dict):
+            app_rule = apps_cfg[k]
+            break
+    if app_rule and app_rule.get('enabled', True) is False:
+        log(f'muted by app rule: app={resolved_app!r}')
+        return
+
+    priority = {0: 'low', 1: 'default', 2: 'high'}.get(urg, 'default')
+    if app_rule and app_rule.get('priority') in ('min', 'low', 'default', 'high'):
+        priority = app_rule['priority']
+
+    # Progress (0-100)
+    progress = None
+    if 'value' in hints:
+        try:
+            pv = int(hints['value'])
+            if 0 <= pv <= 100:
+                progress = pv
+                if pv < 100 and urg < 2:
+                    priority = 'low'
+        except (TypeError, ValueError):
+            pass
+
+    # Replaceable id (synchronous tag or D-Bus replaces_id)
+    sync_tag = hints.get('x-canonical-private-synchronous') or hints.get('synchronous')
+    if isinstance(sync_tag, str) and sync_tag.strip():
+        notif_id = f'sync-{slugify(resolved_app)}-{slugify(sync_tag)}'
+    elif replaces_id > 0:
+        notif_id = _active_ids.get(replaces_id) or f'dbus-{replaces_id}'
+        _active_ids[replaces_id] = notif_id
+    else:
+        notif_id = ''
+
+    group = f'app-{slugify(resolved_app)}'
+    win_mode = str(cfg.get('window_target', 'auto'))
+    window_id = '' if win_mode == 'none' else (win_mode if win_mode not in ('auto', '') else choose_window_target(webapp, desktop_entry))
+
+    forward(
+        resolved_app,
+        summary_plain,
+        clean_body,
+        icon_png=icon_png,
+        priority=priority,
+        notif_id=notif_id,
+        progress=progress,
+        group=group,
+        window_id=window_id,
+    )
+
+
+def handle_close(message):
+    values = message.get_body().unpack()
+    if not values:
+        return
+    nid = int(values[0])
+    android_id = _active_ids.pop(nid, None)
+    if android_id:
+        cancel_android(android_id)
+
+
+def on_message(connection, message, incoming, user_data=None):
+    try:
+        if (message.get_message_type() == Gio.DBusMessageType.METHOD_CALL
+                and message.get_interface() == 'org.freedesktop.Notifications'):
+            member = message.get_member()
+            if member == 'Notify':
+                handle_notify(message)
+            elif member == 'CloseNotification':
+                handle_close(message)
+    except Exception as e:
+        log(f'error handling message: {e}')
+    # A monitor must never reply to method calls; pass replies/signals through for BecomeMonitor.
+    if message.get_message_type() == Gio.DBusMessageType.METHOD_CALL:
+        return None
+    return message
+
+
+def main():
+    global _query_conn
+    address = os.environ.get('DBUS_SESSION_BUS_ADDRESS') or f'unix:path=/run/user/{os.getuid()}/bus'
+    flags = (Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
+             | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION)
+    try:
+        _query_conn = Gio.DBusConnection.new_for_address_sync(address, flags, None, None)
+    except GLib.Error as e:
+        log(f'query bus unavailable (PID lookup disabled): {e.message}')
+        _query_conn = None
+
+    try:
+        connection = Gio.DBusConnection.new_for_address_sync(address, flags, None, None)
+        connection.call_sync(
+            'org.freedesktop.DBus', '/org/freedesktop/DBus',
+            'org.freedesktop.DBus.Monitoring', 'BecomeMonitor',
+            GLib.Variant('(asu)', (RULES, 0)),
+            None, Gio.DBusCallFlags.NONE, -1, None,
+        )
+        connection.add_filter(on_message)
+    except GLib.Error as e:
+        log(f'cannot monitor the session bus: {e.message}')
+        return 1
+    log(f'watching Notify/CloseNotification on {address}; present16 native passthrough active')
+    GLib.MainLoop().run()
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

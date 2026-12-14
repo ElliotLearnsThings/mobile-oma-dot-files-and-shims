@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=ntfy
+Exec=/opt/omamango/webapps/webapp-launch ntfy
+StartupWMClass=webapp-ntfy
+Categories=Network;WebBrowser;
+Terminal=false
+Icon=/root/.local/share/webapps/ntfy/icon.png

@@ -1,0 +1,192 @@
+/* Gruvbox Material Dark — floating glass pill-island bar */
+* {
+  font-family: "GeistMono Nerd Font", "Symbols Nerd Font", monospace;
+  font-size: 12.5px;
+  font-weight: 600;
+  min-height: 0;
+  border: none;
+  border-radius: 0;
+}
+
+window#waybar {
+  background: transparent;
+  color: #e2d3ba;
+}
+
+#workspaces {
+  background: rgba(29, 32, 33, 0.88);
+  border: 1px solid rgba(216, 166, 87, 0.22);
+  border-radius: 12px;
+  padding: 2px 3px;
+}
+
+#workspaces button {
+  padding: 0 10px;
+  margin: 1px 1px;
+  color: #bdae93;
+  background: rgba(216, 166, 87, 0.08);
+  border-radius: 9px;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+#workspaces button.empty {
+  color: #7c6f64;
+  background: transparent;
+}
+
+#workspaces button.active {
+  background: #d8a657;
+  color: #1d2021;
+  font-weight: 700;
+}
+
+#workspaces button.urgent {
+  background: #ea6962;
+  color: #1d2021;
+}
+
+#window {
+  background: rgba(29, 32, 33, 0.78);
+  border: 1px solid rgba(212, 190, 152, 0.12);
+  border-radius: 12px;
+  color: #bdae93;
+  padding: 0 14px;
+  font-weight: 500;
+}
+
+window#waybar.empty #window {
+  background: transparent;
+  border: none;
+  padding: 0;
+}
+
+#custom-launcher {
+  background: rgba(29, 32, 33, 0.92);
+  border: 1px solid rgba(216, 166, 87, 0.55);
+  color: #d8a657;
+  border-radius: 13px;
+  padding: 0 14px;
+  margin-right: 6px;
+  font-size: 14px;
+}
+
+#custom-launcher:hover {
+  background: #d8a657;
+  color: #1d2021;
+}
+
+#custom-battery,
+#cpu,
+#memory,
+#clock,
+#custom-notif,
+#custom-top,
+#custom-compact,
+#custom-kbd,
+#custom-full,
+#custom-close {
+  background: rgba(29, 32, 33, 0.92);
+  border: 1px solid rgba(212, 190, 152, 0.16);
+  color: #e2d3ba;
+  border-radius: 13px;
+  padding: 0 13px;
+  margin-left: 5px;
+}
+
+#custom-battery {
+  color: #a9b665;
+  border-color: rgba(169, 182, 101, 0.28);
+}
+
+#cpu {
+  color: #7daea3;
+}
+
+#memory {
+  color: #d3869b;
+}
+
+#clock {
+  color: #ebdbb2;
+  font-weight: 700;
+}
+
+#custom-notif {
+  color: #d8a657;
+  padding: 0 14px;
+}
+
+#custom-notif.unread {
+  background: #d8a657;
+  color: #1d2021;
+  border-color: #d8a657;
+  font-weight: 700;
+}
+
+#custom-top,
+#custom-compact {
+  color: #a89984;
+  padding: 0 10px;
+}
+
+#custom-kbd {
+  color: #d8a657;
+  border-color: rgba(216, 166, 87, 0.28);
+  padding: 0 11px;
+}
+
+#custom-full {
+  color: #7daea3;
+  padding: 0 11px;
+}
+
+#custom-close {
+  color: #ea6962;
+  border-color: rgba(234, 105, 98, 0.28);
+  padding: 0 11px;
+}
+
+#custom-notif:hover,
+#custom-top:hover,
+#custom-compact:hover,
+#custom-kbd:hover,
+#custom-full:hover {
+  background: rgba(60, 56, 54, 0.95);
+}
+
+#custom-close:hover {
+  background: rgba(234, 105, 98, 0.22);
+}
+
+/* Fold cover-screen hole-punch spacer + compact portrait bar spacing */
+#custom-punch {
+  min-width: 48px;
+  background: transparent;
+  border: none;
+  padding: 0;
+  margin: 0;
+}
+
+window#waybar.portrait #custom-launcher {
+  padding: 0 10px;
+  margin-right: 4px;
+}
+
+window#waybar.portrait #workspaces button {
+  padding: 0 7px;
+}
+
+window#waybar.portrait #clock {
+  padding: 0 9px;
+  margin-left: 4px;
+}
+
+window#waybar.portrait #custom-battery,
+window#waybar.portrait #custom-notif,
+window#waybar.portrait #custom-compact,
+window#waybar.portrait #custom-kbd,
+window#waybar.portrait #custom-full,
+window#waybar.portrait #custom-close {
+  padding: 0 8px;
+  margin-left: 4px;
+}

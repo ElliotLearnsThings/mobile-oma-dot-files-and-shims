@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Calendar
+Exec=/opt/omamango/webapps/webapp-launch calendar
+StartupWMClass=webapp-calendar
+Categories=Network;WebBrowser;
+Terminal=false
+Icon=/root/.local/share/webapps/calendar/icon.png

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Inkpad
+GenericName=Drawing Pad & PDF Reader
+Comment=Lightweight native Wayland drawing pad and PDF reader with smooth ink
+Exec=/opt/omamango/bin/mango-inkpad %f
+Icon=/root/.local/share/icons/mango-inkpad.svg
+Categories=Office;Graphics;Utility;
+Keywords=ink;inkpad;pdf;draw;notes;handwriting;sketch;
+MimeType=application/pdf;
+Terminal=false
+StartupWMClass=dev.omamango.inkpad

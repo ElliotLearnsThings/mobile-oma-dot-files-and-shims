@@ -1,0 +1,27 @@
+// Waybar for the hypr tab: a thin row of gruvbox pills (after theoratkin.com/blog/i3-to-hyprland).
+{
+  "layer": "overlay", "position": "bottom", "height": 30, "spacing": 0,
+  "start_hidden": true, "exclusive": false,
+  "margin-bottom": 6, "margin-left": 84, "margin-right": 6,
+  "modules-left": ["hyprland/workspaces"],
+  "modules-center": ["hyprland/window"],
+  "modules-right": ["custom/battery", "cpu", "memory", "clock#date", "clock", "custom/top", "custom/kbd", "custom/full", "custom/close"],
+  "hyprland/workspaces": {
+    "persistent-workspaces": { "*": 5 },
+    "format": "{icon} {windows}",
+    "format-icons": {"1": "󰅩 dev", "2": "󰖟 web", "3": "3", "4": "4", "5": "5"},
+    "window-rewrite-default": "󰣆 {class}",
+    "window-rewrite": {"class<kitty> title<.*claude.*>": "󰚩 claude", "class<kitty> title<.*nvim.*>": "󰏫 nvim", "class<kitty>": "󰆍 kitty", "class<foot>": "󰆍 foot", "class<firefox>": "󰈹 firefox", "class<org.pwmt.zathura>": "󰈦 zathura", "class<octave-gui>": "󰃬 octave", "class<fuzzel>": "󰍉 launcher"},
+    "window-rewrite-separator": " "
+  },
+  "hyprland/window": { "max-length": 40, "separate-outputs": true },
+  "custom/battery": { "exec": "omalauncher battery | python3 -c 'import json,sys;b=json.load(sys.stdin);print((\"󰂄 \" if b[\"charging\"] else \"󰁹 \")+str(b[\"level\"])+\"%\")'", "interval": 60, "tooltip": false },
+  "cpu":    { "format": " {usage}%", "interval": 5, "tooltip": false },
+  "memory": { "format": "󰍛 {used:0.1f}G", "interval": 10, "tooltip": false },
+  "clock#date": { "timezone": "Europe/Stockholm", "format": " {:%a %b %d}", "tooltip": false },
+  "clock":  { "timezone": "Europe/Stockholm", "format": " {:%H:%M}", "tooltip": false },
+  "custom/top":   { "format": "󰅃", "tooltip": false, "on-click": "/root/.config/hypr/bar/barmode top" },
+  "custom/kbd":   { "format": "󰌌", "tooltip": false, "on-click": "/root/.config/hypr/bar/ui kbd" },
+  "custom/full":  { "format": "󰊓", "tooltip": false, "on-click": "hyprctl dispatch 'hl.dsp.window.fullscreen()'" },
+  "custom/close": { "format": "󰅖", "tooltip": false, "on-click": "hyprctl dispatch 'hl.dsp.window.close()'" }
+}

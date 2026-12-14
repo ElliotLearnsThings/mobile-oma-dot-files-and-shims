@@ -1,0 +1,47 @@
+#!/bin/sh
+# Keeps the on-screen keyboard (mango-kbd: wvkbd | oma-swipe | oma-typeword) alive. If it exits it is started again (hidden;
+# the shown/hidden state file is reset), its stderr goes to the mango state dir's kbd.log. A second copy exits at once.
+# Reads $OMA_STATE/kbd-mode on every launch: translucent (50% glass overlay, no resize), pan / pan-full (zero-resize screen pan),
+# pan-translucent (both), or resize (legacy exclusive-zone window resize). Switch live with: kbd-mode <mode>
+d="${OMA_STATE:-$HOME/.cache/omamango/state}"; mkdir -p "$d"
+exec 9>"$d/kbd-run.lock"; flock -n 9 || exit 0
+trap 'p=$(cat "$d/wvkbd.pid" 2>/dev/null); [ -n "$p" ] && kill -TERM "$p" 2>/dev/null; rm -f "$d/wvkbd.pid"; exit 0' TERM INT
+BASE_STYLE="-R 9 --fn 'GeistMono Nerd Font 15' --bg 1d2021f0 --fg 3c3836 --fg-sp 292726 --press d8a657 --press-sp d8a657 --swipe d8a65740 --swipe-sp d8a65740 --text ebdbb2 --text-sp d8a657 --text-press 1d2021 --text-press-sp 1d2021 --text-swipe ebdbb2 --text-swipe-sp d8a657"
+BASE_ARGS="--hidden --no-popup -l full,sv,special,nav,emoji --landscape-layers split,splitsv,special,nav,emoji -L 460 -H 490 --pad-x 10 --pad-x-landscape 18"
+fast=0
+while :; do
+  mode=$(cat "$d/kbd-mode" 2>/dev/null | tr -d ' \t\r\n')
+  [ -z "$mode" ] && mode="translucent"
+  case "$mode" in
+    translucent)
+      EXTRA="--non-exclusive --alpha 128 --bg-alpha 112"
+      ;;
+    pan|pan-full)
+      EXTRA="--non-exclusive"
+      ;;
+    pan-translucent)
+      EXTRA="--non-exclusive --alpha 128 --bg-alpha 112"
+      ;;
+    resize)
+      EXTRA=""
+      ;;
+    *)
+      EXTRA="--non-exclusive --alpha 128 --bg-alpha 112"
+      ;;
+  esac
+  echo hidden > "$d/kbd"
+  t=$(date +%s)
+  echo "$(date +%T) start mode=$mode" >> "$d/kbd.log"
+  eval "/opt/omamango/mango-kbd $BASE_ARGS $BASE_STYLE $EXTRA" 2>>"$d/kbd.log"
+  rc=$?
+  echo "$(date +%T) exited rc=$rc" >> "$d/kbd.log"
+  [ -f "$d/kbd.log" ] && [ "$(wc -c < "$d/kbd.log")" -gt 100000 ] && tail -c 20000 "$d/kbd.log" > "$d/kbd.log.new" && mv "$d/kbd.log.new" "$d/kbd.log"
+  if [ -f "$d/kbd-mode.reload" ]; then
+    rm -f "$d/kbd-mode.reload"
+    fast=0
+    sleep 0.15
+  else
+    if [ $(( $(date +%s) - t )) -lt 5 ]; then fast=$((fast + 1)); else fast=0; fi
+    [ "$fast" -ge 5 ] && sleep 20 || sleep 1
+  fi
+done

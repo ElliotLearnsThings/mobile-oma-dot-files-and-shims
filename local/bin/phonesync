@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""phonesync - mirror the phone folders granted to omalauncher into ~/android.
+
+  phonesync setup              ~/storage symlinks (Termux style) and ~/android
+  phonesync sync  [Folder...]  two-way: push local changes, pull phone changes
+  phonesync pull  [Folder...]  phone -> ~/android only
+  phonesync push  [Folder...]  ~/android -> phone only
+  phonesync watch [seconds]    sync every N seconds (default 10) until Ctrl-C
+  phonesync status [Folder...] show what would change, without doing it
+
+Folders are the names `omalauncher folders` lists (add more in the launcher's
+settings > permissions). Deletions are never sent to the phone (omalauncher has
+no delete); a file deleted locally stays deleted here unless it changes on the
+phone. If a file changed on both sides, the phone copy is saved next to yours
+as "name (phone).ext" and nothing is overwritten.
+"""
+import json, os, subprocess, sys, time
+
+ROOT = os.path.expanduser("~/android")
+STATE = os.path.join(ROOT, ".phone-state.json")
+SKIP = {".phone-state.json", ".phone-state.json.tmp"}
+# local-only folders, never pushed to the phone
+SKIP_DIRS = {".phone-part", ".git", "node_modules", "__pycache__", ".venv"}
+
+
+def om(*args):
+    r = subprocess.run(["omalauncher", *args], capture_output=True, text=True)
+    out = r.stdout.strip()
+    if not out.startswith(("[", "{")):
+        raise RuntimeError(f"omalauncher {' '.join(args)}: {r.stderr.strip() or out}")
+    return json.loads(out)
+
+
+def remote_tree(path):
+    files, dirs, stack = {}, set(), [path]
+    while stack:
+        p = stack.pop()
+        for e in om("ls", p) or []:
+            q = f"{p}/{e['name']}"
+            if e["dir"]:
+                dirs.add(q); stack.append(q)
+            else:
+                files[q] = (int(e["modified"]), int(e["size"]))
+    return files, dirs
+
+
+def local_tree(folder):
+    files, dirs = {}, set()
+    base = os.path.join(ROOT, folder)
+    for d, ds, fs in os.walk(base):
+        ds[:] = [x for x in ds if x not in SKIP_DIRS]
+        rel = os.path.relpath(d, ROOT)
+        if d != base:
+            dirs.add(rel)
+        for f in fs:
+            if f in SKIP:
+                continue
+            st = os.stat(os.path.join(d, f))
+            files[f"{rel}/{f}"] = (int(st.st_mtime), st.st_size)
+    return files, dirs
+
+
+def conflict_name(rel):
+    stem, ext = os.path.splitext(rel)
+    return f"{stem} (phone){ext}"
+
+
+def sync(folders, do_pull, do_push, dry=False):
+    state = json.load(open(STATE)) if os.path.exists(STATE) else {}
+    acted = 0
+
+    def say(tag, rel):
+        nonlocal acted
+        acted += 1
+        print(f"{tag:9} {rel}")
+
+    for folder in folders:
+        if not dry:
+            os.makedirs(os.path.join(ROOT, folder), exist_ok=True)
+        rfiles, rdirs = remote_tree(folder)
+        lfiles, ldirs = local_tree(folder)
+        if do_pull and not dry:
+            for d in rdirs - ldirs:
+                os.makedirs(os.path.join(ROOT, d), exist_ok=True)
+
+        touched = set()
+        keys = set(rfiles) | set(lfiles) | {k for k in state if k.startswith(folder + "/")}
+        for rel in sorted(keys):
+            r, l, s = rfiles.get(rel), lfiles.get(rel), state.get(rel)
+            r_changed = r is not None and (s is None or tuple(s.get("r") or ()) != r)
+            l_changed = l is not None and (s is None or s.get("l") != l[0])
+            lpath = os.path.join(ROOT, rel)
+            parent = os.path.dirname(rel)
+
+            if r is None and l is None:
+                if not dry: state.pop(rel, None)
+                continue
+            if l is None and s is not None and not r_changed:
+                # deleted here, unchanged on the phone: remember, don't re-download
+                if not dry: state[rel] = {"r": list(r) if r else None, "deleted": True}
+                continue
+
+            if r_changed and l_changed:
+                if r[1] == l[1] and abs(r[0] - l[0]) <= 2:
+                    if not dry: state[rel] = {"r": list(r), "l": l[0]}
+                    continue
+                if do_pull:
+                    say("conflict", f"{rel}  (phone copy -> {os.path.basename(conflict_name(rel))})")
+                    if not dry:
+                        tmp = os.path.join(ROOT, parent, ".phone-part")
+                        os.makedirs(tmp, exist_ok=True)
+                        om("get", rel, tmp)
+                        os.replace(os.path.join(tmp, os.path.basename(rel)), os.path.join(ROOT, conflict_name(rel)))
+                        os.rmdir(tmp)
+                        state[rel] = {"r": list(r), "l": l[0]}
+                continue
+
+            if r_changed and do_pull:
+                say("pull", rel)
+                if not dry:
+                    os.makedirs(os.path.dirname(lpath), exist_ok=True)
+                    om("get", rel, os.path.dirname(lpath))
+                    state[rel] = {"r": list(r), "l": int(os.stat(lpath).st_mtime)}
+            elif l_changed and do_push:
+                say("push", rel)
+                if not dry:
+                    if parent == folder or parent in rdirs:
+                        om("put", lpath, parent)
+                    else:
+                        # phone lacks this folder: push the topmost new folder whole
+                        top = parent
+                        while os.path.dirname(top) != folder and os.path.dirname(top) not in rdirs:
+                            top = os.path.dirname(top)
+                        if top not in touched:
+                            om("put", os.path.join(ROOT, top), os.path.dirname(top))
+                            touched.add(top)
+                    touched.add(parent)
+                    state[rel] = {"l": l[0], "r": None}
+
+        if touched and not dry:
+            rfiles, _ = remote_tree(folder)
+            for rel, s in state.items():
+                if rel.startswith(folder + "/") and s.get("r") is None and rel in rfiles:
+                    s["r"] = list(rfiles[rel])
+
+    if not dry:
+        os.makedirs(ROOT, exist_ok=True)
+        with open(STATE + ".tmp", "w") as f:
+            json.dump(state, f)
+        os.replace(STATE + ".tmp", STATE)
+    return acted
+
+
+def granted():
+    return [f["name"] for f in om("folders") or []]
+
+
+def setup():
+    st = os.path.expanduser("~/storage")
+    os.makedirs(st, exist_ok=True)
+    os.makedirs(ROOT, exist_ok=True)
+    links = {
+        "shared": "/sdcard", "downloads": "/sdcard/Download",
+        "documents": "/sdcard/Documents", "pictures": "/sdcard/Pictures",
+        "dcim": "/sdcard/DCIM", "music": "/sdcard/Music", "movies": "/sdcard/Movies",
+        "android": ROOT, "shared-in": os.path.expanduser("~/Downloads"),
+    }
+    for name, target in links.items():
+        p = os.path.join(st, name)
+        if os.path.islink(p):
+            os.remove(p)
+        elif os.path.exists(p):
+            print(f"~/storage/{name} exists and is not a link, left alone"); continue
+        os.symlink(target, p)
+        print(f"~/storage/{name} -> {target}")
+
+
+def main():
+    a = sys.argv[1:]
+    cmd = a[0] if a else "help"
+    if cmd == "setup":
+        return setup()
+    if cmd in ("sync", "pull", "push", "status"):
+        folders = [f.strip("/") for f in a[1:]] or granted()
+        n = sync(folders, cmd != "push", cmd != "pull", dry=cmd == "status")
+        if not n: print("up to date")
+        return
+    if cmd == "watch":
+        secs = float(a[1]) if len(a) > 1 else 10
+        print(f"syncing ~/android every {secs:g}s, Ctrl-C to stop")
+        try:
+            while True:
+                try: sync(granted(), True, True)
+                except Exception as e: print("error:", e, file=sys.stderr)
+                time.sleep(secs)
+        except KeyboardInterrupt:
+            print()
+        return
+    print(__doc__.strip())
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except RuntimeError as e:
+        sys.exit(str(e))

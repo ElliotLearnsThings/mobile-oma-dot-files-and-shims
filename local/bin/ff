@@ -1,0 +1,108 @@
+#!/bin/sh
+# Firefox (or Zen, as `zen`) as a window on omalauncher, from proot.
+#
+# Runs directly on omalauncher's compositor, at native resolution (buffer scale 2).
+# Firefox sizes its page subsurfaces with wp_viewporter alone, which omalauncher lacks,
+# so on its own the page draws at 2x (cut off, touches at half position);
+# ~/.local/lib/omazen/fxscale-shim.so gives those subsurfaces the output scale instead.
+# It also gives the main window $OMA_APP_ID when set (zen-tile: an owl Terminal tile).
+#
+# FF_SOFTWARE=1 skips the GPU. FF_CAGE=1 runs it inside cage instead (the old way: works without the shim, but
+# renders at half resolution through a second software compositor, so slower).
+#
+# MOZ_SHM_NO_SEALS: proot can't seal memfds; without it every content process dies
+# with "Shared memory PlatformHandle is not safe to map". The sandbox switches:
+# no kernel sandbox under proot, and with it on, content processes can't load fonts.
+BIN="${FF_BIN:-firefox}"
+SHIMS="$HOME/.local/lib/omazen"
+IN_NESTED=0
+if [ -n "$HYPRLAND_INSTANCE_SIGNATURE" ] || [ -n "$MANGO_INSTANCE_SIGNATURE" ] || [ "$XDG_CURRENT_DESKTOP" = mango ]; then
+  IN_NESTED=1
+  # Avoid double-exec through /opt/omamango/bin/firefox or /opt/omahypr/bin/firefox
+  [ "$BIN" = firefox ] && [ -x /usr/lib/firefox/firefox ] && BIN=/usr/lib/firefox/firefox
+  export FF_GPU_BUFFERS="${FF_GPU_BUFFERS:-1}"
+fi
+if [ -n "$FF_CAGE" ] && [ -z "$FF_IN_CAGE" ] && command -v cage >/dev/null; then
+  # appid-shim keeps cage off the launcher's wayland-0 socket name (it would delete it)
+  FF_IN_CAGE=1 FF_BIN="$BIN" WLR_BACKENDS=wayland WLR_RENDERER=pixman WLR_NO_HARDWARE_CURSORS=1 \
+    LD_PRELOAD="$SHIMS/appid-shim.so${LD_PRELOAD:+:$LD_PRELOAD}" \
+    exec cage -d -- "$0" "$@"
+fi
+if [ -n "$FF_IN_CAGE" ]; then
+  unset LD_PRELOAD OMA_APP_ID
+elif [ "$IN_NESTED" = 1 ]; then
+  # inside mango or Hyprland (both have wp_viewporter and scale natively): never load fxscale-shim
+  unset OMA_APP_ID
+  # Strip fxscale-shim if inherited, keep libfastpath.so for low proot syscall overhead
+  case ":$LD_PRELOAD:" in
+    *fxscale-shim.so*) unset LD_PRELOAD ;;
+  esac
+  if [ -z "$LD_PRELOAD" ] && [ -f /usr/local/lib/libfastpath.so ]; then
+    export LD_PRELOAD=/usr/local/lib/libfastpath.so
+  fi
+else
+  export LD_PRELOAD="$SHIMS/fxscale-shim.so${LD_PRELOAD:+:$LD_PRELOAD}"
+fi
+# GPU: once the launcher's GPU switch has installed Turnip, render on it through Zink,
+# whatever environment this was started from (a terminal opened before the switch keeps
+# LIBGL_ALWAYS_SOFTWARE). Measured scrolling a page: a quarter of software WebRender's CPU.
+# Frames go to the launcher as dmabufs where the launcher hands that to apps (window.gpu-buffers, with the patched
+# Turnip 27 it installs: its environment names Turnip and no MESA_VK_WSI_DEBUG), else copied into shared memory
+# (MESA_VK_WSI_DEBUG=sw), as older Turnip crashes on dmabufs. FF_GPU_BUFFERS=1 or 0 forces either; FF_ICD picks
+# another Turnip (its ICD json).
+ICD="${FF_ICD:-/usr/local/share/vulkan/icd.d/freedreno_icd.aarch64.json}"
+if [ -z "$FF_GPU_BUFFERS" ]; then
+  FF_GPU_BUFFERS=0
+  [ "$VK_ICD_FILENAMES" = "$ICD" ] && [ -z "${MESA_VK_WSI_DEBUG+set}" ] && FF_GPU_BUFFERS=1
+fi
+if [ -z "$FF_SOFTWARE" ] && [ -f "$ICD" ] && [ -f /usr/local/omalauncher-mesa/lib/libEGL_mesa.so ]; then
+  unset LIBGL_ALWAYS_SOFTWARE
+  if [ "$FF_GPU_BUFFERS" = 1 ]; then unset MESA_VK_WSI_DEBUG; else export MESA_VK_WSI_DEBUG=sw; fi
+  export VK_ICD_FILENAMES="$ICD" VK_DRIVER_FILES="$ICD" \
+    MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink \
+    LIBGL_DRIVERS_PATH=/usr/local/omalauncher-mesa/lib/dri \
+    __EGL_VENDOR_LIBRARY_FILENAMES=/usr/local/share/glvnd/egl_vendor.d/50_mesa.json
+fi
+# Firefox's own graphics prefs follow the same decision: a managed block in each profile's user.js (user.js beats
+# prefs.js on every start). GPU: hardware WebRender through the zink/Turnip environment above (on the launcher the
+# system-wide VK_LAYER_OMA_wsi layer then gives it zero-copy buffers; elsewhere the driver's own Wayland WSI).
+# FF_SOFTWARE=1: software WebRender. The block lives between the two marker lines; nothing else in user.js is touched.
+oma_gfx_prefs() {
+  mode=$1; ini="$HOME/.config/mozilla/firefox/profiles.ini"; [ -f "$ini" ] || return 0
+  sed -n 's/^Path=//p' "$ini" | while read -r rel; do
+    uj="$HOME/.config/mozilla/firefox/$rel/user.js"; [ -d "$(dirname "$uj")" ] || continue
+    [ -f "$uj" ] && sed -i '/^\/\/ >>> oma gfx/,/^\/\/ <<< oma gfx/d' "$uj"
+    { echo '// >>> oma gfx (managed by ~/.local/bin/ff)'
+      if [ "$mode" = gpu ]; then
+        echo 'user_pref("gfx.webrender.all", true);'; echo 'user_pref("gfx.webrender.software", false);'
+        echo 'user_pref("layers.acceleration.force-enabled", true);'; echo 'user_pref("gfx.canvas.accelerated", true);'
+      else echo 'user_pref("gfx.webrender.software", true);'; fi
+      echo '// <<< oma gfx'; } >> "$uj"
+  done
+}
+# Under proot there is no kernel sandbox (the switches above turn it off), and Firefox then shows "The security sandbox is
+# disabled" in every window. It has no pref to silence it, so hide just that notification in each profile's userChrome.css
+# (managed block between the marker lines; the rest of the file and user.js are left alone).
+oma_hide_sandbox_banner() {
+  ini="$HOME/.config/mozilla/firefox/profiles.ini"; [ -f "$ini" ] || return 0
+  sed -n 's/^Path=//p' "$ini" | while read -r rel; do
+    d="$HOME/.config/mozilla/firefox/$rel"; [ -d "$d" ] || continue
+    mkdir -p "$d/chrome"; css="$d/chrome/userChrome.css"
+    [ -f "$css" ] && sed -i '/^\/\* >>> oma sandbox banner/,/^\/\* <<< oma sandbox banner/d' "$css"
+    printf '%s\n' '/* >>> oma sandbox banner (managed by ~/.local/bin/ff) */' \
+      'notification-message[value="sandbox-content-disabled"] { display: none !important; }' \
+      '/* <<< oma sandbox banner */' >> "$css"
+    uj="$d/user.js"; [ -f "$uj" ] && sed -i '/^\/\/ >>> oma chrome/,/^\/\/ <<< oma chrome/d' "$uj"
+    printf '%s\n' '// >>> oma chrome (managed by ~/.local/bin/ff)' \
+      'user_pref("toolkit.legacyUserProfileCustomizations.stylesheets", true);' '// <<< oma chrome' >> "$uj"
+  done
+}
+oma_hide_sandbox_banner
+# GPU prefs on the launcher (the system-wide layer makes that path zero-copy) and inside Hyprland (the driver's own Wayland
+# WSI into Hyprland's dmabuf import; the freezes seen in the home tile came from its failed direct path, not from this).
+# FF_SOFTWARE=1 forces software WebRender.
+if [ -z "$FF_SOFTWARE" ] && [ -f "$ICD" ] && [ -f /usr/local/omalauncher-mesa/lib/libEGL_mesa.so ]; then oma_gfx_prefs gpu; else oma_gfx_prefs software; fi
+export MOZ_SHM_NO_SEALS=1 MOZ_FAKE_NO_SANDBOX=1 MOZ_DISABLE_CONTENT_SANDBOX=1 \
+  MOZ_DISABLE_RDD_SANDBOX=1 MOZ_DISABLE_GMP_SANDBOX=1 MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1 \
+  MOZ_DISABLE_UTILITY_SANDBOX=1 MOZ_ENABLE_WAYLAND=1 GDK_BACKEND=wayland
+exec "$BIN" "$@"

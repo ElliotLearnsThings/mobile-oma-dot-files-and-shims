@@ -1,0 +1,19 @@
+libomagbm.so = launcher-allocator shim (omagbm6, zero-copy). To roll back: cp /opt/omahypr/libomagbm.so.v5 /opt/omahypr/libomagbm.so and restart Hyprland.
+Disable only the launcher-buffer path: OMAGBM_OMA=0 in hypr-session's environment.
+A/B test: hypr-session has OMAGBM_OMA=0 default. Restore with: cp /opt/omahypr/hypr-session.bak-oma /opt/omahypr/hypr-session
+Standalone window: /opt/omahypr/hypr-window (touches ~/.cache/omahypr/closed + keep). Back to the tile: rm ~/.cache/omahypr/closed and open the hypr page.
+libomagbm.so now also asks xdg_toplevel.set_fullscreen once (OMAGBM_FULLSCREEN=0 disables; previous build: libomagbm.so.v6-nofs).
+Keyboard: new wvkbd build (modifier row + Swedish toggle) is /opt/omahypr/bin/wvkbd-mobintl; old one: wvkbd-mobintl.orig-split; config backup ~/.config/hypr/hyprland.lua.pre-kbd. Source: scratchpad wvkbd-src (layout.mobintl.h/keymap.mobintl.h patched), keep a copy in ~/src/wvkbd-oma.
+- aquamarine wl_touch: /opt/omahypr/lib/libaquamarine.so.15 (src scratchpad aq2, AQ_NO_TOUCH=1 disables); rollback: restore hypr-session.bak-touch
+hypr-session: AQ_NO_TOUCH defaults to 1 (touch support off) because with it on, apps without wl_touch (kitty) got no finger input. Turn on: remove the AQ_NO_TOUCH= assignment from hypr-session (the library only checks that the variable exists, so =0 still disables).
+aquamarine touch emulation v2 (1 finger pointer, 2 finger scroll, scaled): lib /opt/omahypr/lib/libaquamarine.so.15 (old: .touch-v1); hypr-session.bak-touch2 restores AQ_NO_TOUCH=1. Only windows in style.toml raw-touch get wl_touch; remove the id there for an instant rollback.
+aquamarine touch: v2 (pointer interpolation, AQ_TOUCH_STEP) installed; previous: /opt/omahypr/lib/libaquamarine.so.15.touch-v2 (cp over libaquamarine.so.15), v1: .touch-v1; kill-switch: AQ_NO_TOUCH=1 in hypr-session env
+aquamarine touch v3 = + three-finger swipe/pinch gestures; previous v2 build: libaquamarine.so.15.touch-v2b; hyprland.lua backup: hyprland.lua.pre-gestures (remove the three hl.gesture lines at the end)
+aquamarine touch v4 = + real multi-touch for fingers inside keyboard rect (oma-touch-regions helper started from hyprland.lua; file $XDG_RUNTIME_DIR/oma-touch-regions). Previous: libaquamarine.so.15.touch-v3; config backup hyprland.lua.pre-regions; swipe decoder: /opt/omahypr/oma-swipe (hypr-kbd.pre-oma-swipe = swipeGuess version)
+wvkbd: space-bar scrub build installed; previous binary wvkbd-mobintl.pre-scrub
+oma-touch-regions also hides the bar while fullscreen and shrinks fullscreen above the keyboard; waybar portrait top margin 34 (backup config-top-portrait.jsonc.bak)
+wvkbd samsung-shape layout (no symbol row, !#1 key, KBD_KEY_BORDER 4, -R 12): previous binary wvkbd-mobintl.pre-samsung, layout.mobintl.h.pre-samsung
+wvkbd: hide key removed, wide layouts Samsung-order bottom row; previous: wvkbd-mobintl.pre-nohide
+aquamarine v5 = + three-finger double tap runs AQ_TAP3_CMD (hypr-session sets it to drawer-toggle; hypr-session.bak-tap3); previous lib: libaquamarine.so.15.touch-v4. App grid: drawer-toggle (sized, most-used pins via oma-app-usage; hyprland.lua.pre-drawer)
+wvkbd Samsung One UI styling + GeistMono Nerd Font (Gruvbox Material palette; pure visual styling, zero layout/input changes): previous binary /opt/omahypr/bin/wvkbd-mobintl.pre-style, runner backups /opt/omamango/mango-kbd-run.pre-style & /opt/omahypr/hypr-kbd-run.pre-style, source backups in ~/src/wvkbd-build/wvkbd/*.pre-style
+mango zero-resize screen pan + kbd-mode switcher: patched /usr/bin/mango (backup /usr/bin/mango.stock, src ~/src/mango-src/mango-0.19.15); mode switcher /opt/omamango/kbd-mode (symlink /usr/local/bin/kbd-mode): translucent | pan | pan-full | pan-translucent | resize | cycle | status

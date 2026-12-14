@@ -1,0 +1,35 @@
+#!/bin/sh
+# Mango port of /root/.local/bin/hypr-firefox: Firefox for mango, never leaves a hung process (and a locked profile) behind.
+#  * before starting, a Firefox with no real window (hung, or only its "Close Firefox" dialog) is killed
+#  * a background watcher ends Firefox (TERM, then KILL) once its last window has closed
+# Windows are counted from mmsg get all-clients (by appid).
+[ -n "$MANGO_INSTANCE_SIGNATURE" ] || export MANGO_INSTANCE_SIGNATURE=$(ls -t "${XDG_RUNTIME_DIR:-/run/user/0}"/mango-*.sock 2>/dev/null | head -1)
+prof=$HOME/.config/mozilla/firefox/xueysqkm.default-release
+wins() {  # real Firefox windows (not the "Close Firefox" / already-running dialog)
+  mmsg get all-clients 2>/dev/null | python3 -I -c '
+import json,sys
+try: c=json.load(sys.stdin)["clients"]
+except Exception: print(-1); sys.exit()
+print(sum(1 for w in c if (w.get("appid") or "").lower()=="firefox" and w.get("title")!="Close Firefox"))'
+}
+reap() {
+  pkill -TERM -x firefox; i=0
+  while pgrep -x firefox >/dev/null && [ $i -lt 8 ]; do sleep 0.5; i=$((i+1)); done
+  pkill -KILL -x firefox
+  rm -f "$prof/.parentlock" "$prof/lock"
+}
+if [ "$1" = "--watch" ]; then
+  seen=0; gone=0
+  while pgrep -x firefox >/dev/null; do
+    n=$(wins)
+    if [ "$n" -gt 0 ] 2>/dev/null; then seen=1; gone=0
+    elif [ "$n" = 0 ]; then gone=$((gone+1)); fi
+    # closed: ~6 s with no window after one was seen; never showed one: give startup ~60 s
+    if { [ $seen = 1 ] && [ $gone -ge 3 ]; } || [ $gone -ge 30 ]; then reap; exit; fi
+    sleep 2
+  done
+  exit
+fi
+if pgrep -x firefox >/dev/null && [ "$(wins)" = 0 ]; then reap; fi   # stale one: clear it first
+pgrep -f "mango-firefox --watch" >/dev/null || setsid "$0" --watch </dev/null >/dev/null 2>&1 &
+exec firefox "$@"

@@ -1,0 +1,109 @@
+// Mango port of /root/.config/waybar/config-top.jsonc: the Hyprland workspace/window modules are mango/workspaces and
+// mango/window (waybar's dwl/tags and dwl/window need the dwl protocol, which mangowm does not advertise);
+// the on-click commands are mmsg / the mango bar scripts. Generated from the Hyprland file.
+{
+  "layer": "top",
+  "position": "top",
+  "height": 36,
+  "spacing": 0,
+  "exclusive": true,
+  "margin-top": 5,
+  "margin-left": 16,
+  "margin-right": 16,
+  "modules-left": [
+    "custom/launcher",
+    "mango/workspaces"
+  ],
+  "modules-center": [
+    "mango/window"
+  ],
+  "modules-right": [
+    "custom/battery",
+    "cpu",
+    "memory",
+    "clock#date",
+    "clock",
+    "custom/notif",
+    "custom/compact",
+    "custom/kbd",
+    "custom/full",
+    "custom/close"
+  ],
+  "custom/battery": {
+    "exec": "omalauncher battery | python3 -c 'import json,sys;b=json.load(sys.stdin);print((\"󰂄 \" if b[\"charging\"] else \"󰁹 \")+str(b[\"level\"])+\"%\")'",
+    "interval": 60,
+    "tooltip": false
+  },
+  "cpu": {
+    "format": " {usage}%",
+    "interval": 5,
+    "tooltip": false
+  },
+  "memory": {
+    "format": "󰍛 {used:0.1f}G",
+    "interval": 10,
+    "tooltip": false
+  },
+  "clock#date": {
+    "timezone": "Europe/Stockholm",
+    "format": " {:%a %b %d}",
+    "tooltip": false
+  },
+  "clock": {
+    "timezone": "Europe/Stockholm",
+    "format": " {:%H:%M}",
+    "tooltip": false
+  },
+  "custom/launcher": {
+    "format": "󰀻",
+    "tooltip": false,
+    "on-click": "/opt/omamango/ui/mango-launcher toggle",
+    "on-click-right": "/opt/omamango/ui/mango-launcher search"
+  },
+  "custom/notif": {
+    "exec": "/opt/omamango/ui/notif-badge",
+    "return-type": "json",
+    "interval": 10,
+    "signal": 8,
+    "tooltip": false,
+    "on-click": "/opt/omamango/ui/notif-drawer toggle"
+  },
+  "custom/compact": {
+    "format": "󰅀",
+    "tooltip": false,
+    "on-click": "/root/.config/mango/bar/barmode compact"
+  },
+  "custom/kbd": {
+    "format": "󰌌",
+    "tooltip": false,
+    "on-click": "/root/.config/mango/bar/ui kbd",
+    "on-click-right": "/opt/omamango/kbd-mode cycle"
+  },
+  "custom/full": {
+    "format": "󰊓",
+    "tooltip": false,
+    "on-click": "mmsg dispatch togglefullscreen"
+  },
+  "custom/close": {
+    "format": "󰅖",
+    "tooltip": false,
+    "on-click": "mmsg dispatch killclient"
+  },
+  "mango/workspaces": {
+    "on-click": "activate",
+    "on-click-right": "toggle",
+    "num-tags": 5,
+    "tag-labels": [
+      "󰅩 dev",
+      "󰖟 web",
+      "3",
+      "4",
+      "5"
+    ],
+    "hide-vacant": false
+  },
+  "mango/window": {
+    "max-length": 40,
+    "separate-outputs": true
+  }
+}

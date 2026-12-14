@@ -1,0 +1,14 @@
+*.o
+*.so
+*.so.*
+*.a
+*.pyc
+__pycache__/
+*.log
+*.bak
+*.bak-*
+*.pre-*
+*.tmp
+*secret*
+*token*
+*credential*

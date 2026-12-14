@@ -1,0 +1,14 @@
+#!/bin/sh
+# Wrapper for /opt/omahypr/hypr-ui that knows the bar modes. Compact: the original, unchanged. Top: the
+# bar stays put when the on-screen keyboard comes and goes, and `bar` hides/shows it.
+d=$HOME/.cache/omahypr; mkdir -p "$d"
+# the keyboard process may be gone (crash): start it before any toggle
+[ "$1" = kbd ] && /opt/omahypr/hypr-kbd-ensure
+if [ "$(/root/.config/hypr/bar/barmode status)" = compact ]; then exec /opt/omahypr/hypr-ui "$@"; fi
+get() { cat "$d/$1" 2>/dev/null || echo hidden; }
+case "$1" in
+  kbd) pkill -34 -x wvkbd-mobintl
+       [ "$(get kbd)" = shown ] && echo hidden > "$d/kbd" || echo shown > "$d/kbd" ;;
+  bar) p=$(cat "$d/waybar.pid" 2>/dev/null) && kill -USR1 "$p" 2>/dev/null
+       [ "$(cat "$d/topvis" 2>/dev/null)" = hidden ] && echo shown > "$d/topvis" || echo hidden > "$d/topvis" ;;
+esac

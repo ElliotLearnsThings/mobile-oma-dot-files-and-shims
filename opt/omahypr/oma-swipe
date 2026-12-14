@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+# oma-swipe WORDLIST: swipe decoder for wvkbd -O. stdin: one line per touch = the keys the finger crossed, in order
+# (a tap is a single letter). stdout: one line per touch = the best word, or an empty line.
+# A word is a candidate when its letters occur in the path in order, starting at the first and ending at the last key.
+# Every crossed key the word does not use costs its distance from the straight line between the neighbouring letters the
+# word does use (keys on the way are free; detours are expensive), so "worlds" beats "words" and "hypothetically" beats
+# "holy". Word frequency (the list is sorted most common first) only breaks near-ties. OMA_SWIPE_LOG=file logs decisions.
+import sys, math, os
+from collections import defaultdict
+
+ROWS = [("qwertyuiopå", 0.0, 0), ("asdfghjklöä'", 0.5, 1), ("zxcvbnm", 1.5, 2)]
+POS = {}
+for letters, x0, y in ROWS:
+    for i, ch in enumerate(letters):
+        POS[ch] = (x0 + i, float(y))
+POS["å"], POS["ö"], POS["ä"] = (10.0, 0.0), (9.5, 1.0), (10.5, 1.0)
+CAP = 2.5          # a skipped key never costs more than this
+ALPHA = 0.35       # weight of log-rank (frequency prior) against geometry
+
+def seg_dist(p, a, b):
+    ax, ay = a; bx, by = b; px, py = p
+    dx, dy = bx - ax, by - ay
+    l2 = dx * dx + dy * dy
+    t = 0.0 if l2 == 0 else max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / l2))
+    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+def collapse(s):
+    out = []
+    for ch in s:
+        if not out or out[-1] != ch:
+            out.append(ch)
+    return out
+
+words = []
+with open(sys.argv[1], encoding="utf8") as f:
+    for rank, line in enumerate(f):
+        w = line.strip().lower()
+        if len(w) >= 2:
+            words.append((rank, w, collapse(w)))
+by_ends = defaultdict(list)
+for rank, w, c in words:
+    by_ends[(c[0], c[-1])].append((rank, w, c))
+
+log = os.environ.get("OMA_SWIPE_LOG")
+
+def decode(path):
+    S = collapse([c for c in path.lower() if c in POS])
+    if len(S) < 2:
+        return "", []
+    cache = {}
+    def skip(p, j):  # cost of the keys between S[p] and S[j] not used by the word
+        k = (p, j)
+        if k not in cache:
+            a, b = POS[S[p]], POS[S[j]]
+            cache[k] = sum(min(CAP, seg_dist(POS[S[m]], a, b)) for m in range(p + 1, j))
+        return cache[k]
+    where = defaultdict(list)
+    for i, ch in enumerate(S):
+        where[ch].append(i)
+    best = []
+    for rank, w, c in by_ends.get((S[0], S[-1]), ()):
+        if len(c) > len(S):
+            continue
+        # dp over the word's letters: state = index in S of the matched letter
+        cur = {0: 0.0}
+        ok = True
+        for ch in c[1:]:
+            nxt = {}
+            for j in where.get(ch, ()):
+                bc = None
+                for p, pc in cur.items():
+                    if p < j:
+                        v = pc + skip(p, j)
+                        if bc is None or v < bc:
+                            bc = v
+                if bc is not None:
+                    nxt[j] = bc
+            if not nxt:
+                ok = False
+                break
+            cur = nxt
+        if not ok or (len(S) - 1) not in cur:
+            continue
+        cost = cur[len(S) - 1]
+        best.append((cost + ALPHA * math.log(rank + 10), w, cost))
+    best.sort()
+    return (best[0][1] if best else ""), best[:3]
+
+for line in sys.stdin:
+    path = line.rstrip("\n")
+    try:
+        w, top = decode(path)
+    except Exception as e:   # never let a bad swipe take the keyboard down with it (a dead filter kills wvkbd with SIGPIPE)
+        w, top = "", []
+        if log:
+            open(log, "a", encoding="utf8").write("ERROR %r on %r\n" % (e, path))
+    if log and (top or len(path) > 1):
+        with open(log, "a", encoding="utf8") as lf:
+            lf.write("%s -> %s | %s\n" % (path, w, " ".join("%s(%.2f)" % (t[1], t[2]) for t in top)))
+    try:
+        sys.stdout.write(w + "\n")
+        sys.stdout.flush()
+    except BrokenPipeError:
+        break

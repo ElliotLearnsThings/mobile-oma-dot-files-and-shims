@@ -1,0 +1,206 @@
+#!/bin/sh
+# mango inside an owl Terminal tile (face "mango"): `Terminal { command: "/opt/omamango/mango-tile" }`.
+# Handles every tile lifecycle flow cleanly:
+#   - Cold start: serialized with tile.lock, resets stale helper state, supervises mango-session
+#   - Re-attach (fold/unfold, widget reload, or launch=resume/attach): re-tags live healthy mango via SIGUSR2 + nudge-frame
+#   - Zombie / windowless / hung mango: never hangs on "resuming..."; reaps and restarts cleanly
+#   - Crash / OOM / clean exit: wakes immediately on exit, reaps session helpers, records exit reason, pushes owl-send refresh
+#   - Tile SIGHUP (omalauncher recreating Terminal on fold/unfold): detaches without killing mango so new tile re-attaches!
+
+dir="$HOME/.cache/omamango"; mkdir -p "$dir"
+sd="${OMA_STATE:-$dir/state}"; mkdir -p "$sd"
+rt="${XDG_RUNTIME_DIR:-/run/user/0}"
+
+# Discover the owl Terminal tile's --app-id from parent foot process
+id=$(tr '\0' '\n' < /proc/$PPID/cmdline 2>/dev/null | sed -n 's/^--app-id=//p' | head -1)
+[ -z "$id" ] && id=$(tr '\0' '\n' < "/proc/$(ps -o ppid= -p $PPID 2>/dev/null | tr -d ' ')/cmdline" 2>/dev/null | sed -n 's/^--app-id=//p' | head -1)
+[ -z "$id" ] && echo "mango-tile: not in a Terminal tile; mango opens as its own window"
+[ -n "$id" ] && echo "$id" > "$dir/appid"
+
+alive_pid() { [ -n "$1" ] && [ "$(cat "/proc/$1/comm" 2>/dev/null)" = mango ]; }
+
+sig_name() {
+  case "$1" in
+    1) echo SIGHUP ;; 2) echo SIGINT ;; 3) echo SIGQUIT ;; 4) echo SIGILL ;;
+    6) echo SIGABRT ;; 7) echo SIGBUS ;; 8) echo SIGFPE ;; 9) echo SIGKILL/OOM ;;
+    11) echo SIGSEGV ;; 13) echo SIGPIPE ;; 14) echo SIGALRM ;; 15) echo SIGTERM ;;
+    *) echo "SIG$1" ;;
+  esac
+}
+
+reap_session_helpers() {
+  spid=$1
+  [ -n "$spid" ] || return 0
+  for e in /proc/[0-9]*/environ; do
+    q=${e#/proc/}; q=${q%/environ}; [ "$q" = $$ ] && continue
+    tr '\0' '\n' 2>/dev/null < "$e" | grep -qx "OMAMANGO_SESSION=$spid" || continue
+    kill -TERM "$q" 2>/dev/null
+  done
+  sleep 0.25
+  for e in /proc/[0-9]*/environ; do
+    q=${e#/proc/}; q=${q%/environ}; [ "$q" = $$ ] && continue
+    tr '\0' '\n' 2>/dev/null < "$e" | grep -qx "OMAMANGO_SESSION=$spid" || continue
+    kill -KILL "$q" 2>/dev/null
+  done
+  rm -f "$rt/mango-$spid.sock"
+}
+
+notify_widgets() {
+  command -v owl-send >/dev/null 2>&1 || return 0
+  owl-send mango.owl refresh >/dev/null 2>&1 &
+  owl-send 30-pwrtop.owl refresh >/dev/null 2>&1 &
+}
+
+nudge_mango_frame() {
+  sock="$rt/mango-$1.sock"
+  [ -S "$sock" ] && MANGO_INSTANCE_SIGNATURE="$sock" timeout 1 mmsg nudge-frame >/dev/null 2>&1 || true
+}
+
+# Serialize startup so rapid double-taps / fold-unfold reloads never race to spawn 2 compositors
+exec 7>"$dir/tile.lock"
+flock -w 10 7 || { echo "mango-tile: another startup in progress"; sleep 1; exit 0; }
+
+mp=$(cat "$dir/pid" 2>/dev/null)
+owner=$(cat "$dir/owner" 2>/dev/null)
+launch=$(cat "$dir/launch" 2>/dev/null)
+action="${1:-auto}"
+force_attach=0
+force_fresh=0
+case "$action" in
+  attach) force_attach=1 ;;
+  fresh) force_fresh=1 ;;
+esac
+if [ -f "$dir/attach-once" ]; then
+  force_attach=1
+  rm -f "$dir/attach-once"
+fi
+rm -f "$dir/closed"
+
+if alive_pid "$mp"; then
+  # Only attempt resume/re-attach if mango actually has a healthy active window (and caller didn't request fresh)!
+  if [ "$force_fresh" = 0 ] && [ -n "$id" ] && { [ "$force_attach" = 1 ] || [ "$launch" = resume ] || [ "$owner" = tile ]; } && /opt/omamango/mango-window has-window >/dev/null 2>&1; then
+    echo "$id" > "$rt/omamango-appid"
+    echo tile > "$dir/owner"
+    echo running > "$dir/state"
+    rm -f "$dir/last-exit"
+    touch "$dir/beat"
+    kill -USR2 "$mp" 2>/dev/null
+    nudge_mango_frame "$mp"
+    printf '\033]0;mango\007re-attaching mango…\n'
+    flock -u 7
+    # Watch attached mango; if tile gets SIGHUP (e.g. fold/unfold), detach cleanly without killing mango
+    trap 'exit 0' HUP
+    while alive_pid "$mp"; do
+      # If another tile took over with a different appid, exit cleanly
+      [ -n "$id" ] && [ "$(cat "$dir/appid" 2>/dev/null)" != "$id" ] && exit 0
+      sleep 1
+    done
+    # Attached mango ended: if no newer mango replaced it, notify face immediately
+    if [ "$(cat "$dir/pid" 2>/dev/null)" = "$mp" ] || ! alive_pid "$(cat "$dir/pid" 2>/dev/null)"; then
+      reason=$(cat "$dir/stop-reason" 2>/dev/null)
+      rm -f "$dir/stop-reason"
+      if [ -n "$reason" ]; then
+        echo stopped > "$dir/state"
+        echo "stopped:$reason" > "$dir/last-exit"
+      elif [ "$(cat "$dir/state" 2>/dev/null)" != crashed ]; then
+        echo stopped > "$dir/state"
+        echo "stopped:ended" > "$dir/last-exit"
+      fi
+      reap_session_helpers "$mp"
+      notify_widgets
+    fi
+    exit 0
+  fi
+
+  # Otherwise (launch=new on standalone window, OR zombie/windowless/hung mango): stop cleanly first
+  echo "replaced" > "$dir/stop-reason"
+  /opt/omamango/mango-window stop >/dev/null 2>&1
+  for i in $(seq 25); do alive_pid "$mp" || break; sleep 0.2; done
+  if alive_pid "$mp"; then
+    kill -KILL "$mp" 2>/dev/null
+    reap_session_helpers "$mp"
+    sleep 0.2
+  fi
+fi
+
+# Clean slate for fresh tile session
+for f in kbd bar barvis topvis; do echo hidden > "$sd/$f"; done
+rm -f "$sd/kbd-auto-suppressed" "$dir/stop-reason" "$dir/last-exit"
+touch "$dir/beat"
+echo tile > "$dir/owner"
+echo starting > "$dir/state"
+date +%s > "$dir/started-at"
+printf '\033]0;mango\007opening mango…\n'
+
+export OMA_APP_ID="$id" OMA_APP_ID_FILE="$rt/omamango-appid"
+
+# Ignore SIGHUP across child spawn so mango survives transient Terminal recreation (fold/unfold)
+trap '' HUP
+/opt/omamango/mango-session </dev/null &
+mp=$!
+# Release startup lock once child has started & written its pid
+sleep 0.15
+flock -u 7
+
+setsid /opt/omamango/mango-idle-watch "$mp" </dev/null >/dev/null 2>&1 &
+
+# Wait for mango to create its IPC socket (briefly) then mark running
+(
+  for i in $(seq 40); do
+    alive_pid "$mp" || exit 0
+    if [ -S "$rt/mango-$mp.sock" ]; then
+      echo running > "$dir/state"
+      notify_widgets
+      exit 0
+    fi
+    sleep 0.15
+  done
+) &
+
+# Now if this Terminal gets SIGHUP (fold/unfold or widget reload), detach cleanly without killing mango!
+trap 'exit 0' HUP
+trap 'echo "tile-stop" > "$dir/stop-reason"; kill -TERM "$mp" 2>/dev/null' TERM INT
+
+wait "$mp"
+rc=$?
+
+# Mango exited! If a newer mango already took over, do not overwrite its state.
+cur_pid=$(cat "$dir/pid" 2>/dev/null)
+if [ -n "$cur_pid" ] && [ "$cur_pid" != "$mp" ] && alive_pid "$cur_pid"; then
+  reap_session_helpers "$mp"
+  exit 0
+fi
+
+reap_session_helpers "$mp"
+rm -f "$dir/pid" "$dir/owner" "$sd/wvkbd.pid" "$sd/waybar.pid"
+
+reason=$(cat "$dir/stop-reason" 2>/dev/null)
+rm -f "$dir/stop-reason"
+
+if [ -n "$reason" ]; then
+  echo stopped > "$dir/state"
+  echo "stopped:$reason" > "$dir/last-exit"
+elif [ "$rc" -eq 0 ]; then
+  echo stopped > "$dir/state"
+  echo "stopped:clean" > "$dir/last-exit"
+else
+  if [ "$rc" -gt 128 ]; then
+    sig=$((rc - 128))
+    sname=$(sig_name "$sig")
+    if [ "$sig" -eq 15 ] && [ -f "$dir/closed" ]; then
+      echo stopped > "$dir/state"
+      echo "stopped:closed" > "$dir/last-exit"
+    else
+      echo crashed > "$dir/state"
+      echo "crashed:$sname" > "$dir/last-exit"
+    fi
+  else
+    echo crashed > "$dir/state"
+    echo "crashed:exit$rc" > "$dir/last-exit"
+  fi
+  mem=$(grep -E 'MemAvailable|SwapFree' /proc/meminfo 2>/dev/null | tr -s ' ' | tr '\n' ' ')
+  echo "$(date '+%F %T') mango $mp exited rc=$rc ($(cat "$dir/last-exit")) $mem" >> "$dir/log"
+fi
+
+notify_widgets
+exit 0

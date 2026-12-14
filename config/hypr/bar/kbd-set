@@ -1,0 +1,8 @@
+#!/bin/sh
+# kbd-set show|hide: the on-screen keyboard to a given state (ui kbd only toggles); used by the three-finger swipes
+cur=$(cat "$HOME/.cache/omahypr/kbd" 2>/dev/null || echo hidden)
+case "$1" in
+  show) [ "$cur" = shown ] || exec /root/.config/hypr/bar/ui kbd ;;
+  hide) [ "$cur" = shown ] && exec /root/.config/hypr/bar/ui kbd ;;
+esac
+exit 0

@@ -1,0 +1,12 @@
+#!/bin/sh
+# Inside Hyprland: `hypr-run <command…>` runs the command as root, with this environment (display, GPU,
+# Hyprland's signature), through hypr-rootd. Without it (or already root), it just runs the command.
+f=$XDG_RUNTIME_DIR/hypr-run
+if [ "$(id -u)" = 0 ] || [ ! -p "$f" ]; then exec "$@"; fi
+s=$(mktemp "$XDG_RUNTIME_DIR/hypr-run.XXXXXX") || exec "$@"
+{ echo 'unset LIBGL_ALWAYS_SOFTWARE MESA_VK_WSI_DEBUG GALLIUM_DRIVER MESA_LOADER_DRIVER_OVERRIDE VK_ICD_FILENAMES VK_DRIVER_FILES  # the tile terminal'"'"'s software-GL env (present5) leaks in through hypr-rootd; the session'"'"'s own values follow'
+  export -p | grep -vE '^export (USER|LOGNAME|OLDPWD|PWD)='
+  echo 'export USER=root LOGNAME=root'; printf 'cd %s 2>/dev/null || cd\n' "$(printf %s "$PWD" | sed "s/'/'\\\\''/g; s/.*/'&'/")"
+  echo "rm -f '$s'"; printf 'exec'; for a in "$@"; do printf " '%s'" "$(printf %s "$a" | sed "s/'/'\\\\''/g")"; done; echo
+} > "$s"
+echo "$s" > "$f"

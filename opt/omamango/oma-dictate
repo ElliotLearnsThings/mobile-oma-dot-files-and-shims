@@ -1,0 +1,596 @@
+#!/usr/bin/env python3
+"""Input-aware local Whisper dictation for wvkbd + mango.
+
+Records 16 kHz mono s16le PCM from Android's InputBridge (/run/user/0/mic.addr),
+collects live input context (wvkbd text-input-v3 surrounding text + content purpose,
+active mango window, and tmux pane tokens), transcribes via local whisper-cli with
+dynamic --audio-ctx and --prompt, post-processes for the active field, and types
+the result via wtype.
+"""
+
+from __future__ import annotations
+
+import glob
+import json
+import math
+import os
+import re
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import wave
+from pathlib import Path
+
+STATE_DIR = Path(os.environ.get("OMA_STATE") or (Path.home() / ".cache/omamango/state"))
+STATE_DIR.mkdir(parents=True, exist_ok=True)
+
+DICTATE_STATE = STATE_DIR / "dictate.state"
+DICTATE_PID = STATE_DIR / "dictate.pid"
+WVKBD_PID = STATE_DIR / "wvkbd.pid"
+INPUT_CTX = STATE_DIR / "input-ctx.json"
+LOG_FILE = STATE_DIR / "dictate.log"
+
+RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or "/run/user/0")
+MIC_ADDR_FILE = RUNTIME_DIR / "mic.addr"
+HAPTIC_PORT_FILE = RUNTIME_DIR / "haptic.port"
+
+MODEL_DIR = Path.home() / ".local/share/whisper"
+DEFAULT_MODEL = MODEL_DIR / "ggml-small-q5_1.bin"
+SAMPLE_RATE = 16000
+MAX_RECORD_S = 30.0
+SILENCE_STOP_S = 2.0
+MIN_SPEECH_S = 0.25
+SPEECH_RMS_THRESH = 380.0  # s16le RMS threshold for speech detection
+
+# Wayland zwp_text_input_v3 content_purpose values
+PURPOSE_NAMES = {
+    0: "normal",
+    1: "alpha",
+    2: "digits",
+    3: "number",
+    4: "phone",
+    5: "url",
+    6: "email",
+    7: "name",
+    8: "password",
+    9: "pin",
+    10: "date",
+    11: "time",
+    12: "datetime",
+    13: "terminal",
+}
+
+HALLUCINATION_RE = re.compile(
+    r"^\s*(?:\[[^\]]*\]|\([^\)]*\)|♪+|Thank you\.?|Thanks for watching\.?|Bye\.?)\s*$",
+    re.IGNORECASE,
+)
+
+
+def log(msg: str) -> None:
+    try:
+        with LOG_FILE.open("a") as f:
+            f.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
+    except OSError:
+        pass
+
+
+def haptic(code: str = "2") -> None:
+    """Send 1-byte UDP pulse to Android InputBridge ('1' tick, '2' click, '3' heavy, '4' double)."""
+    try:
+        port = int(HAPTIC_PORT_FILE.read_text().strip())
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.sendto(code.encode("ascii")[:1], ("127.0.0.1", port))
+    except Exception:
+        pass
+
+
+def notify(title: str, body: str = "") -> None:
+    try:
+        subprocess.Popen(
+            ["omalauncher", "notify", "--id", "oma-dictate", title, body],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+
+
+def signal_wvkbd() -> None:
+    try:
+        pid = int(WVKBD_PID.read_text().strip())
+        os.kill(pid, signal.SIGRTMIN + 1)
+    except Exception:
+        pass
+
+
+def set_state(state: str) -> None:
+    tmp = DICTATE_STATE.with_suffix(".tmp")
+    tmp.write_text(state + "\n")
+    tmp.replace(DICTATE_STATE)
+    signal_wvkbd()
+
+
+def get_state() -> str:
+    try:
+        return DICTATE_STATE.read_text().strip() or "idle"
+    except OSError:
+        return "idle"
+
+
+def get_running_pid() -> int | None:
+    try:
+        pid = int(DICTATE_PID.read_text().strip())
+        os.kill(pid, 0)
+        return pid
+    except Exception:
+        return None
+
+
+def resolve_model() -> Path:
+    env = os.environ.get("OMA_WHISPER_MODEL", "").strip()
+    if env:
+        p = Path(env)
+        if p.is_file():
+            return p
+        cand = MODEL_DIR / f"ggml-{env}-q5_1.bin"
+        if cand.is_file():
+            return cand
+        cand2 = MODEL_DIR / env
+        if cand2.is_file():
+            return cand2
+    if DEFAULT_MODEL.is_file():
+        return DEFAULT_MODEL
+    for name in ("ggml-base-q5_1.bin", "ggml-tiny-q5_1.bin"):
+        p = MODEL_DIR / name
+        if p.is_file():
+            return p
+    return DEFAULT_MODEL
+
+
+def query_focused_window() -> dict:
+    socks = sorted(glob.glob(str(RUNTIME_DIR / "mango-*.sock")))
+    if not socks:
+        return {}
+    env = os.environ.copy()
+    env["MANGO_INSTANCE_SIGNATURE"] = socks[0]
+    try:
+        out = subprocess.check_output(
+            ["mmsg", "get", "focusing-client"],
+            env=env,
+            stderr=subprocess.DEVNULL,
+            timeout=1.0,
+            text=True,
+        )
+        return json.loads(out) if out.strip() else {}
+    except Exception:
+        return {}
+
+
+def query_tmux_context() -> dict:
+    try:
+        info = subprocess.check_output(
+            ["tmux", "display-message", "-p", "#{pane_current_command}\t#{pane_current_path}\t#{window_name}"],
+            stderr=subprocess.DEVNULL,
+            timeout=0.8,
+            text=True,
+        ).strip()
+        parts = info.split("\t")
+        cmd = parts[0] if len(parts) > 0 else ""
+        cwd = parts[1] if len(parts) > 1 else ""
+        win = parts[2] if len(parts) > 2 else ""
+        pane = subprocess.check_output(
+            ["tmux", "capture-pane", "-p", "-S", "-20"],
+            stderr=subprocess.DEVNULL,
+            timeout=0.8,
+            text=True,
+        )
+        # Extract non-trivial technical tokens (filenames, flags, identifiers) from recent pane lines
+        tokens: list[str] = []
+        seen: set[str] = set()
+        for raw_tok in re.findall(r"[A-Za-z_][A-Za-z0-9_./-]{2,32}", pane):
+            tok = raw_tok.strip(".,:;-/")
+            if len(tok) < 3:
+                continue
+            low = tok.lower()
+            if low in seen or low in {"the", "and", "for", "with", "that", "this", "from", "root", "e.g", "i.e"}:
+                continue
+            if any(c in tok for c in (".", "_", "/", "-")) or any(c.isupper() for c in tok[1:]):
+                seen.add(low)
+                tokens.append(tok)
+        last_lines = [ln.strip() for ln in pane.splitlines() if ln.strip()][-3:]
+        return {
+            "command": cmd,
+            "cwd": cwd,
+            "window": win,
+            "tokens": tokens[-16:],
+            "tail": " ".join(last_lines)[-160:],
+        }
+    except Exception:
+        return {}
+
+
+def collect_input_context() -> dict:
+    ctx: dict = {
+        "surrounding_text": "",
+        "cursor": 0,
+        "before_cursor": "",
+        "purpose": "normal",
+        "purpose_id": 0,
+        "hint": 0,
+        "layout": "full",
+        "appid": "",
+        "title": "",
+        "tmux": {},
+    }
+    try:
+        if INPUT_CTX.is_file():
+            raw = json.loads(INPUT_CTX.read_text())
+            st = str(raw.get("surrounding_text") or "")
+            cur = int(raw.get("cursor") or 0)
+            b = st.encode("utf-8", "ignore")
+            cur = max(0, min(cur, len(b)))
+            ctx["surrounding_text"] = st
+            ctx["cursor"] = cur
+            ctx["before_cursor"] = b[:cur].decode("utf-8", "ignore")
+            pid = int(raw.get("purpose") or 0)
+            ctx["purpose_id"] = pid
+            ctx["purpose"] = PURPOSE_NAMES.get(pid, "normal")
+            ctx["hint"] = int(raw.get("hint") or 0)
+            ctx["layout"] = str(raw.get("layout") or "full")
+    except Exception:
+        pass
+
+    win = query_focused_window()
+    appid = str(win.get("appid") or "")
+    title = str(win.get("title") or "")
+    ctx["appid"] = appid
+    ctx["title"] = title
+
+    is_term = any(t in appid.lower() for t in ("kitty", "foot", "alacritty", "wezterm", "term"))
+    if is_term:
+        if ctx["purpose"] == "normal":
+            ctx["purpose"] = "terminal"
+        ctx["tmux"] = query_tmux_context()
+
+    return ctx
+
+
+def build_whisper_prompt(ctx: dict) -> tuple[str, str]:
+    """Return (lang, initial_prompt) tailored to the active input field & app."""
+    env_lang = os.environ.get("OMA_WHISPER_LANG", "").strip()
+    if env_lang:
+        lang = env_lang
+    else:
+        layout = ctx.get("layout", "").lower()
+        lang = "sv" if "sv" in layout else "en"
+
+    parts: list[str] = []
+    tmux = ctx.get("tmux") or {}
+    if tmux.get("tokens"):
+        parts.append(" ".join(tmux["tokens"][-12:]))
+    elif ctx.get("title"):
+        parts.append(ctx["title"][:60])
+
+    before = ctx.get("before_cursor", "")
+    if before:
+        # Whisper treats the end of --prompt as the text immediately preceding speech.
+        snippet = before[-120:].replace("\n", " ").strip()
+        if snippet:
+            parts.append(snippet)
+
+    prompt = " ".join(parts).strip()
+    if len(prompt) > 200:
+        prompt = prompt[-200:]
+    return lang, prompt
+
+
+def format_for_input(text: str, ctx: dict) -> str:
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text or HALLUCINATION_RE.match(text):
+        return ""
+
+    purpose = ctx.get("purpose", "normal")
+    before = ctx.get("before_cursor", "")
+
+    if purpose == "url":
+        t = text.lower()
+        t = re.sub(r"\bdot\b", ".", t)
+        t = re.sub(r"\bslash\b", "/", t)
+        t = re.sub(r"\bcolon\b", ":", t)
+        t = re.sub(r"\s+", "", t).rstrip(".")
+        return t
+
+    if purpose == "email":
+        t = text.lower()
+        t = re.sub(r"\bat\b", "@", t)
+        t = re.sub(r"\bdot\b", ".", t)
+        t = re.sub(r"\s+", "", t).rstrip(".")
+        return t
+
+    if purpose in ("digits", "number", "phone"):
+        cleaned = re.sub(r"[^0-9+\-.,:/ ()]", "", text).strip()
+        if cleaned:
+            return cleaned
+
+    # Smart continuation capitalization & spacing based on surrounding text before cursor
+    before_r = before.rstrip(" \t")
+    if before_r:
+        last_ch = before_r[-1]
+        continuing_sentence = last_ch not in ".!?:;\n([{\"'`"
+        if continuing_sentence and len(text) >= 2 and text[0].isupper() and text[1].islower():
+            # Preserve English pronoun "I" / "I'm" / "I'll"
+            if not (text[0] == "I" and (text[1] in " '\"")):
+                text = text[0].lower() + text[1:]
+
+    # In a shell prompt (zsh/bash) or single-word command, drop a trailing period Whisper adds
+    tmux_cmd = (ctx.get("tmux") or {}).get("command", "")
+    if purpose == "terminal" and tmux_cmd in ("zsh", "bash", "sh", "fish"):
+        if text.endswith(".") and not text.endswith(".."):
+            text = text[:-1]
+
+    # Leading space if text immediately precedes cursor without whitespace/open-bracket
+    if before and before[-1] not in " \t\n([{\"'`/":
+        text = " " + text
+
+    return text
+
+
+def pcm_rms(chunk: bytes) -> float:
+    n = len(chunk) // 2
+    if n == 0:
+        return 0.0
+    samples = struct.unpack(f"<{n}h", chunk[: n * 2])
+    mean_sq = sum(s * s for s in samples) / n
+    return math.sqrt(mean_sq)
+
+
+def record_audio(wav_path: Path) -> tuple[bool, str, float]:
+    """Stream 16 kHz mono s16le PCM from Android InputBridge until stop signal, silence, or timeout."""
+    if not MIC_ADDR_FILE.is_file():
+        return False, "Mic bridge not running (install rebuilt omalauncher APK)", 0.0
+
+    try:
+        parts = MIC_ADDR_FILE.read_text().strip().split()
+        port, token = int(parts[0]), parts[1]
+    except Exception as e:
+        return False, f"Invalid mic.addr: {e}", 0.0
+
+    stop_flag = [False]
+    cancel_flag = [False]
+
+    def on_stop(_sig, _frame):
+        stop_flag[0] = True
+
+    def on_cancel(_sig, _frame):
+        cancel_flag[0] = True
+        stop_flag[0] = True
+
+    signal.signal(signal.SIGUSR1, on_stop)
+    signal.signal(signal.SIGTERM, on_stop)
+    signal.signal(signal.SIGINT, on_cancel)
+
+    pcm_chunks: list[bytes] = []
+    total_bytes = 0
+    speech_bytes = 0
+    silent_s = 0.0
+    heard_speech = False
+    start_t = time.monotonic()
+
+    try:
+        sock = socket.create_connection(("127.0.0.1", port), timeout=3.0)
+    except Exception as e:
+        return False, f"Cannot reach Android mic bridge: {e}", 0.0
+
+    with sock:
+        sock.sendall((token + "\n").encode("ascii"))
+        # Read status line ("OK\n" or "ERR:...\n") byte-by-byte so we don't over-read PCM
+        hdr = bytearray()
+        while len(hdr) < 128:
+            b = sock.recv(1)
+            if not b or b == b"\n":
+                break
+            hdr.extend(b)
+        status = hdr.decode("utf-8", "ignore").strip()
+        if status != "OK":
+            return False, f"Mic bridge error: {status or 'closed'}", 0.0
+
+        sock.settimeout(0.2)
+        while not stop_flag[0]:
+            if time.monotonic() - start_t >= MAX_RECORD_S:
+                break
+            try:
+                data = sock.recv(1280)  # ~40 ms chunks
+            except socket.timeout:
+                continue
+            except InterruptedError:
+                continue
+            if not data:
+                break
+            pcm_chunks.append(data)
+            total_bytes += len(data)
+            chunk_s = len(data) / (SAMPLE_RATE * 2)
+            rms = pcm_rms(data)
+            if rms >= SPEECH_RMS_THRESH:
+                speech_bytes += len(data)
+                if speech_bytes / (SAMPLE_RATE * 2) >= MIN_SPEECH_S:
+                    heard_speech = True
+                silent_s = 0.0
+            else:
+                if heard_speech:
+                    silent_s += chunk_s
+                    if silent_s >= SILENCE_STOP_S:
+                        break
+
+    if cancel_flag[0]:
+        return False, "cancelled", 0.0
+
+    pcm = b"".join(pcm_chunks)
+    dur = len(pcm) / (SAMPLE_RATE * 2)
+    if dur < 0.2:
+        return False, "recording too short", dur
+
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(SAMPLE_RATE)
+        wf.writeframes(pcm)
+    return True, "ok", dur
+
+
+def wav_duration(wav_path: Path) -> float:
+    with wave.open(str(wav_path), "rb") as wf:
+        return wf.getnframes() / float(wf.getframerate() or SAMPLE_RATE)
+
+
+def transcribe_wav(wav_path: Path, ctx: dict) -> str:
+    model = resolve_model()
+    if not model.is_file():
+        raise RuntimeError(f"Whisper model missing: {model}")
+
+    dur = wav_duration(wav_path)
+    # Shrink encoder audio context proportionally to clip length (+1s pad, multiple of 64) for ~5-15x speedup
+    audio_ctx = min(1500, max(192, int(math.ceil((dur + 1.0) * 50.0 / 64.0) * 64)))
+    lang, prompt = build_whisper_prompt(ctx)
+
+    cmd = [
+        "whisper-cli",
+        "-m", str(model),
+        "-t", str(min(8, os.cpu_count() or 4)),
+        "-bs", "1",
+        "-bo", "1",
+        "-fa",
+        "-ac", str(audio_ctx),
+        "-l", lang,
+        "--no-timestamps",
+        "-f", str(wav_path),
+    ]
+    if prompt:
+        cmd.extend(["--prompt", prompt])
+
+    t0 = time.monotonic()
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    dt = (time.monotonic() - t0) * 1000.0
+    if res.returncode != 0:
+        raise RuntimeError(f"whisper-cli failed ({res.returncode}): {res.stderr[-200:]}")
+
+    raw = " ".join(ln.strip() for ln in res.stdout.splitlines() if ln.strip())
+    log(f"transcribed {dur:.2f}s (ac={audio_ctx}, lang={lang}, {dt:.0f}ms): {raw!r}")
+    return raw
+
+
+def inject_text(text: str) -> None:
+    if not text:
+        return
+    env = os.environ.copy()
+    if not env.get("WAYLAND_DISPLAY"):
+        # Inside mango session, find the nested compositor socket
+        for sock in sorted(glob.glob(str(RUNTIME_DIR / "wayland-*"))):
+            if not sock.endswith(".lock"):
+                env["WAYLAND_DISPLAY"] = Path(sock).name
+    subprocess.run(["wtype", "--", text], env=env, check=False)
+
+
+def run_dictation_session() -> int:
+    DICTATE_PID.write_text(str(os.getpid()) + "\n")
+    wav_path = Path(tempfile.gettempdir()) / f"oma-dictate-{os.getpid()}.wav"
+    try:
+        ctx = collect_input_context()
+        set_state("recording")
+        haptic("2")
+        log(f"start recording app={ctx['appid']} purpose={ctx['purpose']} layout={ctx['layout']}")
+
+        ok, msg, dur = record_audio(wav_path)
+        if not ok:
+            log(f"record stopped: {msg}")
+            if msg != "cancelled" and msg != "recording too short":
+                haptic("4")
+                notify("Dictation", msg)
+            else:
+                haptic("1")
+            return 1
+
+        set_state("transcribing")
+        haptic("3")
+        raw = transcribe_wav(wav_path, ctx)
+        final = format_for_input(raw, ctx)
+        log(f"injecting: {final!r}")
+        if final:
+            inject_text(final)
+            haptic("1")
+        return 0
+    except Exception as e:
+        log(f"error: {e}")
+        haptic("4")
+        notify("Dictation error", str(e)[:120])
+        return 1
+    finally:
+        try:
+            wav_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        try:
+            if DICTATE_PID.is_file() and DICTATE_PID.read_text().strip() == str(os.getpid()):
+                DICTATE_PID.unlink(missing_ok=True)
+        except OSError:
+            pass
+        set_state("idle")
+
+
+def main() -> int:
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "toggle"
+
+    if cmd == "status":
+        print(get_state())
+        return 0
+
+    if cmd == "context":
+        ctx = collect_input_context()
+        lang, prompt = build_whisper_prompt(ctx)
+        print(json.dumps({"context": ctx, "lang": lang, "prompt": prompt}, indent=2, ensure_ascii=False))
+        return 0
+
+    if cmd == "transcribe" and len(sys.argv) >= 3:
+        wav_path = Path(sys.argv[2])
+        ctx = collect_input_context()
+        raw = transcribe_wav(wav_path, ctx)
+        final = format_for_input(raw, ctx)
+        print(final)
+        return 0
+
+    if cmd == "stop":
+        pid = get_running_pid()
+        if pid:
+            os.kill(pid, signal.SIGUSR1)
+        return 0
+
+    if cmd == "cancel":
+        pid = get_running_pid()
+        if pid:
+            os.kill(pid, signal.SIGINT)
+        return 0
+
+    if cmd == "toggle":
+        pid = get_running_pid()
+        if pid:
+            # Already recording -> stop now and transcribe
+            try:
+                os.kill(pid, signal.SIGUSR1)
+            except ProcessLookupError:
+                pass
+            return 0
+        # Fork a detached worker so mango/wvkbd returns immediately
+        if os.fork() > 0:
+            return 0
+        os.setsid()
+        return run_dictation_session()
+
+    print("usage: oma-dictate [toggle|stop|cancel|status|context|transcribe <wav>]", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

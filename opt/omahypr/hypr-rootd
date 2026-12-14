@@ -1,0 +1,15 @@
+#!/bin/sh
+# Root side of hypr-run: started (as root) by hypr-tile just before it becomes Hyprland as the user hypr,
+# so the apps inside Hyprland (kitty, shells, Claude, pacman) can run as root, as in the old shell tab.
+# Hyprland itself can't: it refuses to start as root. `hypr-rootd <hyprland pid>`: reads script paths
+# from the fifo $XDG_RUNTIME_DIR/hypr-run (hypr-run writes them), runs each with sh as root, and ends
+# with Hyprland. (In proot "root" is the fake root of this Linux, and hypr can already write /root.)
+hp=$1; rt=/run/user/1002; f=$rt/hypr-run
+rm -f "$f"; mkfifo -m 600 "$f"; chown hypr:hypr "$f"
+exec 3<>"$f"   # held open both ways, so reads block instead of hitting EOF between writers
+while kill -0 "$hp" 2>/dev/null; do
+  if read -r s <&3; then
+    case "$s" in "$rt"/hypr-run.*) [ -f "$s" ] && setsid sh "$s" </dev/null >/dev/null 2>&1 & ;; esac
+  fi
+done
+rm -f "$f"

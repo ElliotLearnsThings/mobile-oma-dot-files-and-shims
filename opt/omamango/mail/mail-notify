@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""mail-notify: freedesktop notifications for new unread mail in the omalauncher inbox cache.
+Modes: once | watch (default: polls inbox mtime every 5 s). --dry-run prints JSON lines only.
+--baseline marks current ids as seen without notifying. Bodies are printed only by --dry-run."""
+import argparse, email.utils, json, math, os, subprocess, sys, tempfile, time
+from datetime import datetime, timezone
+
+H = os.path.expanduser("~")
+INBOX = os.environ.get("MAIL_NOTIFY_INBOX") or os.path.join(H, ".cache", "mail-tui", "inbox.json")
+STATE = os.environ.get("MAIL_NOTIFY_STATE") or os.path.join(H, ".local", "state", "mail-notify", "seen.json")
+MAX_SEEN, WINDOW, SNIP, SUMMARY_MIN, POLL = 2000, 24 * 3600, 120, 5, 5
+MAIL_OPEN_BIN = os.environ.get("MAIL_OPEN_BIN") or "/opt/omamango/mail/mail-open"
+PHONE_OPEN_BIN = "/opt/omamango/mail/mail-open"  # path written into the phone's action (fixed)
+GMAIL_ICON_PATH = os.path.join(H, ".local", "share", "webapps", "gmail", "icon.png")
+MAIL_ICON = GMAIL_ICON_PATH if os.path.isfile(GMAIL_ICON_PATH) else "gmail"
+# Waits for the notification; runs mail-open for the default (tap) or open action. ID is in env.
+OPEN_SH = ('k=$(notify-send -w "$@") || exit 0\n'
+           'case "$k" in default|open) exec "$MAIL_OPEN_BIN" "$ID" ;; esac')
+PHONE_DRY = False
+
+
+def log(msg):
+    print("mail-notify: " + msg, file=sys.stderr)
+
+
+def load_json(path):
+    """Parsed JSON, or None if missing or unreadable (only the error type is logged)."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        log("cannot read %s (%s)" % (os.path.basename(path), type(e).__name__))
+        return None
+
+
+def load_inbox():
+    data = load_json(INBOX)
+    if not isinstance(data, dict) or data.get("ok") is not True:
+        return None
+    msgs = data.get("messages") if isinstance(data.get("messages"), list) else []
+    return [m for m in msgs if isinstance(m, dict) and m.get("id") is not None]
+
+
+def load_state():
+    """(status, ids); status is 'ok', 'missing' or 'corrupt'."""
+    if not os.path.exists(STATE):
+        return "missing", []
+    data = load_json(STATE)
+    data = data.get("seen") if isinstance(data, dict) else data
+    if not isinstance(data, list):
+        return "corrupt", []
+    return "ok", [str(x) for x in data if x is not None][-MAX_SEEN:]
+
+
+def save_state(ids):
+    d = os.path.dirname(os.path.abspath(STATE))
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    os.chmod(d, 0o700)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".seen-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(ids[-MAX_SEEN:], f)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, STATE)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def parse_time(value):
+    """Epoch seconds from a number, ISO 8601 or RFC 2822 text; None if unknown."""
+    if isinstance(value, str):
+        try:
+            value = float(value)
+        except ValueError:
+            s = value.strip()
+            try:
+                dt = datetime.fromisoformat(s[:-1] + "+00:00" if s.endswith("Z") else s)
+            except ValueError:
+                try:
+                    dt = email.utils.parsedate_to_datetime(s)
+                except (TypeError, ValueError, IndexError):
+                    return None
+            return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp()
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return value / 1000.0 if value > 1e11 else float(value)
+
+
+def esc(s):
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def txt(v):
+    return "" if v is None else str(v)
+
+
+def sender_of(m):
+    return " ".join(txt(m.get("fromName")).split()) or txt(m.get("from")).strip() or "Unknown sender"
+
+
+def snippet_of(m):
+    s = " ".join(txt(m.get("snippet")).split())
+    return s if len(s) <= SNIP else s[:SNIP - 1] + "…"
+
+
+def select_new(msgs, seen, now):
+    picked, local = [], set()
+    for m in msgs:
+        mid = str(m["id"])
+        if mid in seen or mid in local or m.get("unread") is not True or m.get("handled") is True:
+            continue
+        t = parse_time(m.get("time"))
+        if t is not None and t >= now - WINDOW:
+            local.add(mid)
+            picked.append(m)
+    return picked
+
+
+def send(title, body, sync_id, action, dry_run):
+    """Start one notification without waiting. Title and body arrive already escaped."""
+    cmd = os.environ.get("MAIL_NOTIFY_CMD")
+    if cmd:
+        argv = [cmd, title, body, sync_id]
+    else:
+        argv = ["notify-send", "-a", "Gmail", "-c", "email.arrived", "-i", MAIL_ICON, "-t", "0",
+                "-h", "string:desktop-entry:webapp-gmail",
+                "-h", "string:x-canonical-private-synchronous:mail-" + sync_id, "-u", "normal"]
+        argv += ["-A", "default=Open", "-A", "open=Open"] if action else []
+        argv += ["--", title, body]
+    if dry_run:
+        print(json.dumps({"id": sync_id, "argv": argv}))
+        return True
+    if action and not cmd:
+        # Detached wrapper: waits for the click, then runs mail-open for this message id.
+        run = ["sh", "-c", OPEN_SH, "sh"] + argv[1:]
+        env = dict(os.environ, ID=sync_id, MAIL_OPEN_BIN=MAIL_OPEN_BIN)
+    else:
+        run, env = argv, None
+    try:
+        subprocess.Popen(run, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+        return True
+    except OSError as e:
+        log("cannot run notifier (%s)" % type(e).__name__)
+        return False
+
+
+def run_pass(dry_run, force_baseline):
+    """Mails notified (or that would be); None when the inbox is missing, corrupt or not ok."""
+    msgs = load_inbox()
+    if msgs is None:
+        return None
+    status, ids = load_state()
+    current = list(dict.fromkeys(str(m["id"]) for m in msgs))
+    if force_baseline or status != "ok":
+        if dry_run:
+            print(json.dumps({"event": "baseline", "marked_seen": len(current)}))
+        else:
+            cur = set(current)
+            save_state([i for i in ids if i not in cur] + current)
+            log("baseline: %d current messages marked seen" % len(current))
+        return 0
+    new = select_new(msgs, set(ids), time.time())
+    sent, count = [], 0
+    if PHONE_DRY:
+        # Plain text argv for the future `omalauncher notify` call; nothing is sent or saved.
+        if len(new) > SUMMARY_MIN:
+            names = ", ".join(sender_of(m) for m in new[:3])
+            print(json.dumps(["omalauncher", "notify", "%d new mails" % len(new), names,
+                              "--app", "mail", "--icon", "mail-unread", "--group", "mail",
+                              "--window", "webapp-gmail"]))
+            return len(new)
+        for m in new:
+            mid = str(m["id"])
+            text = txt(m.get("subject")).strip() or "(no subject)"
+            text += "\n" + snippet_of(m)
+            print(json.dumps(["omalauncher", "notify", sender_of(m), text,
+                              "--app", "mail", "--icon", "mail-unread", "--id", "mail-" + mid,
+                              "--group", "mail", "--window", "webapp-gmail",
+                              "--action", "Open=" + PHONE_OPEN_BIN + " " + mid]))
+            count += 1
+        return count
+    if len(new) > SUMMARY_MIN:
+        names = ", ".join(sender_of(m) for m in new[:3])
+        if send("%d new mails" % len(new), esc(names), "summary", False, dry_run):
+            sent, count = [str(m["id"]) for m in new], len(new)
+    else:
+        for m in new:
+            title = sender_of(m)
+            body = esc(txt(m.get("subject")).strip() or "(no subject)") + "\n" + esc(snippet_of(m))
+            if send(title, body, str(m["id"]), True, dry_run):
+                sent.append(str(m["id"]))
+                count += 1
+    if dry_run:
+        print(json.dumps({"dry_run": True, "would_notify": count}))
+    elif sent:
+        save_state(ids + sent)
+    return count
+
+
+def maybe_sync(sync_every):
+    """Run mail.py sync if inbox.json is older than sync_every seconds."""
+    if sync_every <= 0:
+        return
+    mail_py = os.path.join(H, ".config", "mail-tui", "mail.py")
+    if not os.path.isfile(mail_py):
+        return
+    try:
+        age = time.time() - os.stat(INBOX).st_mtime
+        if age < sync_every:
+            return
+    except OSError:
+        pass
+    lock = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/run/user/0", "omamango-mail-sync.lock")
+    try:
+        subprocess.run(
+            ["flock", "-n", lock, "timeout", "45", "python3", mail_py, "sync"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=50, check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        log("sync failed (%s)" % type(e).__name__)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Desktop notifications for new unread mail.")
+    ap.add_argument("mode", nargs="?", choices=["once", "watch"], default="watch")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--baseline", action="store_true")
+    ap.add_argument("--sync-every", type=int,
+                    default=int(os.environ.get("MAIL_NOTIFY_SYNC_EVERY") or "0"),
+                    help="if > 0, run mail.py sync whenever inbox.json is older than N seconds")
+    ap.add_argument("--phone-dry", action="store_true",
+                    help="print the omalauncher notify argv per notification; send nothing")
+    args = ap.parse_args()
+    global PHONE_DRY
+    PHONE_DRY = args.phone_dry
+    if args.phone_dry:
+        args.dry_run = True
+    if args.dry_run or args.mode == "once":
+        try:
+            n = run_pass(args.dry_run, args.baseline)
+        except Exception as e:
+            log("pass failed (%s)" % type(e).__name__)
+            return 1
+        if args.mode == "once" and not args.dry_run:
+            print(n or 0)
+        return 0
+    force, last = args.baseline, None
+    try:
+        while True:
+            maybe_sync(args.sync_every)
+            try:
+                mtime = os.stat(INBOX).st_mtime_ns
+            except OSError:
+                mtime = None
+            if mtime is not None and (mtime != last or force):
+                last = mtime
+                try:
+                    if run_pass(False, force) is not None:
+                        force = False
+                except Exception as e:
+                    log("pass failed (%s)" % type(e).__name__)
+            time.sleep(POLL)
+    except KeyboardInterrupt:
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

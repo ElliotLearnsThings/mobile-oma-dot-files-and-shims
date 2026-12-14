@@ -1,0 +1,79 @@
+# Gruvbox Material Dark — touch-friendly floating notification banners
+font=JetBrains Mono 11.5
+layer=overlay
+anchor=top-center
+width=480
+height=150
+outer-margin=58,12,0,12
+margin=8
+padding=14,18,14,18
+
+background-color=#1d2021f5
+text-color=#ebdbb2
+border-color=#504945
+border-size=2
+border-radius=20
+progress-color=over #3c3836
+
+icons=1
+max-icon-size=44
+icon-border-radius=12
+icon-location=left
+markup=1
+actions=1
+max-visible=3
+group-by=app-name
+default-timeout=6000
+ignore-timeout=1
+
+on-touch=dismiss
+on-button-left=dismiss
+on-button-middle=invoke-default-action
+on-button-right=dismiss
+
+format=<span foreground="#d8a657" weight="bold" size="small">%a</span>\n<b>%s</b>\n<span foreground="#bdae93">%b</span>
+
+[urgency=low]
+border-color=#504945
+default-timeout=3000
+
+[urgency=normal]
+border-color=#d8a657cc
+
+[urgency=critical]
+border-color=#ea6962
+default-timeout=15000
+
+[category=email]
+border-color=#7daea3
+default-timeout=0
+format=<span foreground="#7daea3" weight="bold" size="small">󰇮 %a</span>\n<b>%s</b>\n<span foreground="#bdae93">%b</span>
+
+[category=email.arrived]
+border-color=#ea6962
+default-timeout=0
+format=<span foreground="#ea6962" weight="bold" size="small">󰇮 %a</span>\n<b>%s</b>\n<span foreground="#bdae93">%b</span>
+
+[category=im.received]
+border-color=#a9b665
+format=<span foreground="#a9b665" weight="bold" size="small">󰍡 %a</span>\n<b>%s</b>\n<span foreground="#bdae93">%b</span>
+
+[category=transfer.complete]
+border-color=#89b482
+default-timeout=7000
+
+[category=device.error]
+border-color=#ea6962
+default-timeout=15000
+
+[category=presence.online]
+default-timeout=2000
+
+[app-name=Firefox]
+border-color=#d3869b
+
+[app-name=progress]
+progress-color=over #a9b665
+
+[mode=do-not-disturb]
+invisible=1

@@ -1,0 +1,10 @@
+#!/bin/sh
+# needyou <install|inspect|question> <text...> [--apk <file>]
+# Pings the user's phone. With --apk (needs the notifyapk launcher build or later) a tap opens the installer.
+kind=${1:-question}; shift
+case $kind in
+  install) title="Install needed" ;;
+  inspect) title="Please look at this" ;;
+  *) title="Claude needs you" ;;
+esac
+exec omalauncher notify "$title" "$@"

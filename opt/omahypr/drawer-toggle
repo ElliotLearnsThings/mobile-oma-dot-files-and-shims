@@ -1,0 +1,18 @@
+#!/bin/sh
+# drawer-toggle: opens the app grid (nwg-drawer) sized for this screen, with the most used apps pinned at the top; closes it
+# if it is already open. Called from the desk's long press / double tap, Super+A and the three-finger double tap.
+# started by libaquamarine (three-finger double tap) the environment has no HYPRLAND_INSTANCE_SIGNATURE: take the newest instance
+if [ -z "$HYPRLAND_INSTANCE_SIGNATURE" ]; then
+  export HYPRLAND_INSTANCE_SIGNATURE=$(ls -t "${XDG_RUNTIME_DIR:-/run/user/1002}/hypr" 2>/dev/null | head -1)
+fi
+if pgrep -x nwg-drawer >/dev/null; then pkill -x nwg-drawer; exit 0; fi
+w=$(hyprctl monitors -j 2>/dev/null | python3 -I -c "
+import json,sys
+try:
+    m=json.load(sys.stdin)[0]; print(int(m['width']/m['scale']))
+except Exception: print(800)")
+cols=$((w / 150)); [ "$w" -lt 700 ] && cols=$((w / 190)); [ "$cols" -lt 3 ] && cols=3; [ "$cols" -gt 8 ] && cols=8
+is=56; sp=20; extra=""
+if [ "$w" -lt 700 ]; then is=48; sp=12; extra="-nocats"; fi    # phone portrait: the category bar does not fit
+/opt/omahypr/oma-app-usage --pins $((cols * 2))
+exec /opt/omahypr/hypr-run nwg-drawer -nofs -term kitty -c "$cols" -is "$is" -spacing "$sp" -ovl -closebtn left $extra

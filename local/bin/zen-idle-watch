@@ -1,0 +1,29 @@
+#!/bin/sh
+# Closes the web tab's Zen once it has gone unused: when the workspace face hasn't shown the web tab
+# for $ZEN_IDLE seconds (default 300). The face touches ~/.cache/omazen/beat every 30 s while the web
+# tab shows (~/.local/bin/zen-beat); its sources stop while the page is off screen or the screen is
+# off, so the beat goes stale then too. Started by zen-tile with Zen's pid. Zen saves its session, so
+# the tabs come back when the web tab starts it again.
+pid=$1
+dir="$HOME/.cache/omazen"
+idle=${ZEN_IDLE:-300}
+[ -n "$pid" ] || exit 1
+while kill -0 "$pid" 2>/dev/null; do
+  sleep 30
+  kill -0 "$pid" 2>/dev/null || break
+  # the face's keep chip (~/.cache/omazen/keep): stay open, however long the web tab goes unused
+  [ -e "$dir/keep" ] && continue
+  age=$(( $(date +%s) - $(stat -c %Y "$dir/beat" 2>/dev/null || echo 0) ))
+  if [ "$age" -ge "$idle" ]; then
+    echo "$(date '+%F %T') idle ${age}s: closing Zen ($pid)" >> "$dir/log"
+    kill -TERM "$pid" 2>/dev/null
+    i=0
+    while kill -0 "$pid" 2>/dev/null && [ $i -lt 20 ]; do sleep 1; i=$((i + 1)); done
+    kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null
+    break
+  fi
+done
+# content processes Zen left behind
+pkill -KILL -f "^/opt/zen/zen -contentproc.*-parentPid $pid( |\$)|^/usr/lib/firefox/firefox.*-contentproc.*-parentPid $pid( |\$)" 2>/dev/null
+# only the browser that is current reports stopped (a switch to the other one has already started)
+[ "$(cat "$dir/pid" 2>/dev/null)" = "$pid" ] && echo stopped > "$dir/state"

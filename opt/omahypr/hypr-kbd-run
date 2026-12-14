@@ -1,0 +1,20 @@
+#!/bin/sh
+# Keeps the on-screen keyboard (hypr-kbd: wvkbd | oma-swipe | oma-typeword) alive. If it exits it is started again (hidden;
+# the shown/hidden state file is reset), its stderr goes to ~/.cache/omahypr/kbd.log. A second copy exits at once.
+d=$HOME/.cache/omahypr; mkdir -p "$d"
+exec 9>"$d/kbd-run.lock"; flock -n 9 || exit 0
+# look: Gruvbox Material colours, GeistMono Nerd Font, Samsung One UI key styling
+STYLE="-R 9 --fn 'GeistMono Nerd Font 15' --bg 1d2021f0 --fg 3c3836 --fg-sp 292726 --press d8a657 --press-sp d8a657 --swipe d8a65740 --swipe-sp d8a65740 --text ebdbb2 --text-sp d8a657 --text-press 1d2021 --text-press-sp 1d2021 --text-swipe ebdbb2 --text-swipe-sp d8a657"
+ARGS="--hidden --no-popup -l full,sv,special,nav,emoji --landscape-layers split,splitsv,special,nav,emoji -L 460 -H 490 $STYLE"
+fast=0
+while :; do
+  echo hidden > "$d/kbd"
+  t=$(date +%s)
+  echo "$(date +%T) start" >> "$d/kbd.log"
+  eval "/opt/omahypr/hypr-kbd $ARGS" 2>>"$d/kbd.log"
+  rc=$?
+  echo "$(date +%T) exited rc=$rc" >> "$d/kbd.log"
+  [ -f "$d/kbd.log" ] && [ "$(wc -c < "$d/kbd.log")" -gt 100000 ] && tail -c 20000 "$d/kbd.log" > "$d/kbd.log.new" && mv "$d/kbd.log.new" "$d/kbd.log"
+  if [ $(( $(date +%s) - t )) -lt 5 ]; then fast=$((fast + 1)); else fast=0; fi
+  [ "$fast" -ge 5 ] && sleep 20 || sleep 1
+done

@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+# oma-app-usage: counts how often each app is opened and keeps the app grid's "pinned" strip (the top of nwg-drawer)
+# filled with the most used ones.
+#   oma-app-usage            daemon: listens to Hyprland's openwindow events (started from hyprland.lua)
+#   oma-app-usage --pins [N] writes ~/.cache/nwg-pin-cache from the counts (the drawer-toggle script calls this)
+import json, os, re, socket, sys, glob, time
+home = os.path.expanduser("~")
+usage_f = os.path.join(home, ".cache/omahypr/app-usage.json")
+pin_f = os.path.join(home, ".cache/nwg-pin-cache")
+
+def load():
+    try:
+        return json.load(open(usage_f))
+    except Exception:
+        return {}
+
+def desktop_index():
+    idx = {}
+    for p in glob.glob("/usr/share/applications/*.desktop") + glob.glob("/usr/local/share/applications/*.desktop") + glob.glob(home + "/.local/share/applications/*.desktop"):
+        did = os.path.basename(p)
+        try:
+            t = open(p, encoding="utf8", errors="replace").read()
+        except OSError:
+            continue
+        if re.search(r"^(NoDisplay|Hidden)=true", t, re.M):
+            continue
+        keys = {did[:-8].lower()}
+        m = re.search(r"^StartupWMClass=(.+)$", t, re.M)
+        if m: keys.add(m.group(1).strip().lower())
+        m = re.search(r"^Exec=(\S+)", t, re.M)
+        if m: keys.add(os.path.basename(m.group(1)).lower())
+        for k in keys:
+            idx.setdefault(k, did)
+    return idx
+
+def pins(n):
+    u = load()
+    top = [d for d, c in sorted(u.items(), key=lambda kv: -kv[1]) if c > 0][:n]
+    os.makedirs(os.path.dirname(pin_f), exist_ok=True)
+    open(pin_f, "w").write("\n".join(top) + ("\n" if top else ""))
+
+if len(sys.argv) > 1 and sys.argv[1] == "--pins":
+    pins(int(sys.argv[2]) if len(sys.argv) > 2 else 8)
+    sys.exit(0)
+
+IGNORE = {"nwg-drawer", "hypr-desk", "waybar", "wvkbd", "swaybg", "mako", "burger"}
+rt = os.environ.get("XDG_RUNTIME_DIR", "/run/user/1002")
+sock = os.path.join(rt, "hypr", os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", ""), ".socket2.sock")
+idx = desktop_index(); idx_t = time.time()
+while True:
+    try:
+        s = socket.socket(socket.AF_UNIX); s.connect(sock)
+    except OSError:
+        time.sleep(2); continue
+    buf = b""
+    while True:
+        d = s.recv(4096)
+        if not d: break
+        buf += d
+        lines = buf.split(b"\n"); buf = lines.pop()
+        for l in lines:
+            if not l.startswith(b"openwindow>>"): continue
+            parts = l.decode("utf8", "replace")[len("openwindow>>"):].split(",", 3)
+            if len(parts) < 3: continue
+            cls = parts[2].strip().lower()
+            if not cls or cls in IGNORE: continue
+            if time.time() - idx_t > 600: idx = desktop_index(); idx_t = time.time()
+            did = idx.get(cls) or idx.get(cls.replace("org.", "").split(".")[-1])
+            if not did: continue
+            u = load(); u[did] = u.get(did, 0) + 1
+            os.makedirs(os.path.dirname(usage_f), exist_ok=True)
+            json.dump(u, open(usage_f + ".tmp", "w")); os.replace(usage_f + ".tmp", usage_f)
+    s.close()

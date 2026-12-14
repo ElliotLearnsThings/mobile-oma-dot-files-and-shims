@@ -1,0 +1,7 @@
+addpath(fullfile(getenv('HOME'),'.local/share/octave/shim'));
+% `octave script.m` (just a script, no other options): keep its plot windows open until closed
+__a = argv();
+if numel(__a) == 1 && numel(__a{1}) > 2 && strcmp(__a{1}(end-1:end), '.m') && exist(__a{1}, 'file')
+  run_script_keep_figures(__a{1});
+end
+clear __a

@@ -1,0 +1,7 @@
+/* kanagawa dock, sized for fingers */
+window { background: rgba(30, 30, 30, 0.85); border-radius: 12px; border: 1px solid rgba(216, 166, 87, 0.35); }
+#box { padding: 6px 10px; }
+button, image { background: none; border: none; box-shadow: none; color: #d4be98; }
+button { padding: 6px; margin: 0 4px; border-radius: 10px; }
+button:hover { background: rgba(216, 166, 87, 0.15); }
+#active { border-bottom: 2px solid #d8a657; }

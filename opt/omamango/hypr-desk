@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""Mango port of /opt/omahypr/hypr-desk (mmsg dispatch instead of hyprctl).
+Touch gestures on the desktop: a see-through layer just above the wallpaper (below every
+window), so it only gets touches that land on empty desktop.
+  long press or double tap -> the app grid (argv[1], e.g. nwg-drawer …)
+  swipe left/right (a press-drag, or the launcher's drag-as-scroll) -> next/previous workspace
+The launcher hands Hyprland touches as pointer events, so this reads mouse press/motion/release."""
+import glob, subprocess, sys, gi
+gi.require_version("Gtk", "3.0"); gi.require_version("GtkLayerShell", "0.1")
+from gi.repository import Gtk, Gdk, GLib, GtkLayerShell
+
+DRAWER = sys.argv[1] if len(sys.argv) > 1 else "nwg-drawer"
+LONG_MS, SLOP, SWIPE = 400, 32, 90       # long-press time; finger wobble allowed; swipe distance (px)
+
+import os, time
+LOG = os.environ.get("HYPR_DESK_LOG")
+def log(*a):
+    if LOG:
+        with open(LOG, "a") as f: f.write("%.3f %s\n" % (time.monotonic(), " ".join(map(str, a))))
+
+def dispatch(fn):
+    # mango port: mmsg dispatch (viewtoleft/viewtoright = the previous/next tag, as the mango config binds them)
+    if os.environ.get("MANGO_INSTANCE_SIGNATURE") is None:
+        sig = sorted(glob.glob(os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/run/user/0"), "mango-*.sock")), key=os.path.getmtime)
+        if sig: os.environ["MANGO_INSTANCE_SIGNATURE"] = sig[-1]
+    subprocess.Popen(["mmsg", "dispatch", fn + ",0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+class Desk(Gtk.Window):
+    def __init__(self):
+        super().__init__()
+        GtkLayerShell.init_for_window(self)
+        GtkLayerShell.set_layer(self, GtkLayerShell.Layer.BOTTOM)
+        GtkLayerShell.set_namespace(self, "hypr-desk")
+        for e in (GtkLayerShell.Edge.TOP, GtkLayerShell.Edge.BOTTOM, GtkLayerShell.Edge.LEFT, GtkLayerShell.Edge.RIGHT):
+            GtkLayerShell.set_anchor(self, e, True)
+        GtkLayerShell.set_exclusive_zone(self, -1)          # under the bar too, reserves nothing
+        GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.NONE)
+        self.set_app_paintable(True)
+        vis = self.get_screen().get_rgba_visual()
+        if vis: self.set_visual(vis)
+        self.connect("draw", lambda w, cr: (cr.set_source_rgba(0, 0, 0, 0), cr.set_operator(1), cr.paint()) and False)
+        self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK | Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.SCROLL_MASK | Gdk.EventMask.SMOOTH_SCROLL_MASK)
+        self.connect("button-press-event", self.press)
+        self.connect("motion-notify-event", self.motion)
+        self.connect("button-release-event", self.release)
+        self.connect("scroll-event", self.scroll)
+        self.last_tap = 0; self.sx = 0.0; self.scroll_t = 0
+        self.start = None; self.timer = None; self.fired = False
+
+    def press(self, w, ev):
+        log("press", ev.button, int(ev.x), int(ev.y))
+        if ev.button == 3:                    # the launcher may turn a long press into a right click
+            self.start = None; self.long_press(); return True
+        if ev.button != 1: return False
+        self.start = (ev.x, ev.y); self.fired = False
+        self.timer = GLib.timeout_add(LONG_MS, self.long_press)
+        return True
+
+    def motion(self, w, ev):
+        log("motion", int(ev.x), int(ev.y))
+        if self.start and self.timer and (abs(ev.x - self.start[0]) > SLOP or abs(ev.y - self.start[1]) > SLOP):
+            GLib.source_remove(self.timer); self.timer = None     # moving: a swipe, not a long press
+        return True
+
+    def long_press(self):
+        self.timer = None; self.fired = True
+        subprocess.Popen(DRAWER, shell=True)
+        return False
+
+    def release(self, w, ev):
+        log("release", ev.button, int(ev.x), int(ev.y))
+        if self.timer: GLib.source_remove(self.timer); self.timer = None
+        # the launcher clicks on lift (press and release together), so also: double tap -> app grid
+        if self.start and not self.fired and ev.time - self.last_tap < 400:
+            self.last_tap = 0; self.start = None; self.long_press(); return True
+        self.last_tap = ev.time
+        if self.start and not self.fired:
+            dx, dy = ev.x - self.start[0], ev.y - self.start[1]
+            if abs(dx) > SWIPE and abs(dx) > abs(dy) * 1.5:
+                dispatch("viewtoright" if dx < 0 else "viewtoleft")
+        self.start = None
+        return True
+
+def _scroll(self, w, ev):
+    # the launcher turns a finger drag into scrolling: a sideways drag on the desktop changes workspace
+    ok, dx, dy = ev.get_scroll_deltas()
+    log("scroll", ev.direction, round(dx, 2), round(dy, 2))
+    if not ok:
+        dx = {Gdk.ScrollDirection.LEFT: -1, Gdk.ScrollDirection.RIGHT: 1}.get(ev.direction, 0); dy = 0
+    if ev.time - self.scroll_t > 400: self.sx = 0.0        # a new drag
+    self.scroll_t = ev.time; self.sx += dx
+    if abs(self.sx) > 6 and abs(dx) >= abs(dy):
+        dispatch("viewtoright" if self.sx > 0 else "viewtoleft")
+        self.sx = -1000 if self.sx > 0 else 1000          # one switch per drag
+    return True
+Desk.scroll = _scroll
+
+w = Desk(); w.connect("destroy", Gtk.main_quit); w.show_all(); Gtk.main()

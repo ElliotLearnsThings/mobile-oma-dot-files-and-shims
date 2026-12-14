@@ -1,0 +1,179 @@
+#!/bin/sh
+# mango-window [start|stop|restart|status|reap|has-window]: manage mango lifecycle cleanly.
+# status prints: running | running, no window | hung | stopped
+# Every process of a session inherits OMAMANGO_SESSION=<mango pid>; stop and reap find helpers by that marker.
+dir="$HOME/.cache/omamango"; mkdir -p "$dir"
+exec 8>"$dir/window.lock"
+case "${1:-start}" in
+  start|stop|restart|reap) flock -w 12 8 || { echo "busy"; exit 1; } ;;
+esac
+
+mpid() {
+  p=$(cat "$dir/pid" 2>/dev/null)
+  [ -n "$p" ] && [ "$(cat "/proc/$p/comm" 2>/dev/null)" = mango ] && echo "$p"
+}
+
+all_mango_pids() {
+  for c in /proc/[0-9]*/comm; do
+    [ "$(cat "$c" 2>/dev/null)" = mango ] || continue
+    q=${c#/proc/}; echo "${q%/comm}"
+  done
+}
+
+mango_sock_for() {
+  rt=$(tr '\0' '\n' 2>/dev/null < "/proc/$1/environ" | sed -n 's/^XDG_RUNTIME_DIR=//p' | head -1)
+  rt=${rt:-${XDG_RUNTIME_DIR:-/run/user/0}}
+  echo "$rt/mango-$1.sock"
+}
+
+# Ask mango over its IPC socket whether it has an active output (returns: 0=window, 1=no-window, 2=hung/timeout)
+check_window() {
+  sock=$(mango_sock_for "$1")
+  [ -S "$sock" ] || return 1
+  out=$(MANGO_INSTANCE_SIGNATURE="$sock" timeout 2 mmsg get all-monitors 2>/dev/null)
+  rc=$?
+  [ "$rc" -eq 124 ] && return 2
+  printf '%s' "$out" | grep -q '"active":true' && return 0
+  return 1
+}
+
+has_window() {
+  check_window "$1"
+  [ $? -eq 0 ]
+}
+
+clean_stale_socks() {
+  rt="${XDG_RUNTIME_DIR:-/run/user/0}"
+  for s in "$rt"/mango-*.sock; do
+    [ -S "$s" ] || continue
+    sp=${s##*/mango-}; sp=${sp%.sock}
+    case "$sp" in
+      ''|*[!0-9]*) continue ;;
+    esac
+    [ "$(cat "/proc/$sp/comm" 2>/dev/null)" = mango ] || rm -f "$s"
+  done
+}
+
+session_pids() {
+  for e in /proc/[0-9]*/environ; do
+    q=${e#/proc/}; q=${q%/environ}
+    [ "$q" = $$ ] && continue
+    tr '\0' '\n' 2>/dev/null < "$e" | grep -qx "OMAMANGO_SESSION=$1" && echo "$q"
+  done
+}
+
+orphan_sessions() {
+  for e in /proc/[0-9]*/environ; do
+    tr '\0' '\n' 2>/dev/null < "$e" | grep '^OMAMANGO_SESSION=[0-9][0-9]*$'
+  done | sed 's/^OMAMANGO_SESSION=//' | sort -u | while read -r n; do
+    [ "$(cat "/proc/$n/comm" 2>/dev/null)" = mango ] || echo "$n"
+  done
+}
+
+kill_session() {
+  n=$1
+  [ "$(cat "/proc/$n/comm" 2>/dev/null)" = mango ] && kill -TERM "$n" 2>/dev/null
+  for h in $(session_pids "$n"); do kill -TERM "$h" 2>/dev/null; done
+}
+
+notify_widgets() {
+  command -v owl-send >/dev/null 2>&1 || return 0
+  owl-send mango.owl refresh >/dev/null 2>&1 &
+  owl-send 30-pwrtop.owl refresh >/dev/null 2>&1 &
+}
+
+reap_orphans() {
+  keep=$(mpid)
+  for m in $(all_mango_pids); do
+    if [ "$m" != "$keep" ]; then
+      kill_session "$m"
+      echo "reaped extra mango session $m"
+    fi
+  done
+  for n in $(orphan_sessions); do
+    for h in $(session_pids "$n"); do kill -TERM "$h" 2>/dev/null && echo "reaped $h (session $n)"; done
+  done
+  clean_stale_socks
+}
+
+stop_mango() {
+  # Mark intentional stop unless caller already wrote a specific reason (e.g. idle, restart, replaced)
+  [ -f "$dir/stop-reason" ] || echo "stopped" > "$dir/stop-reason"
+  killed=
+  helpers=
+  for m in $(all_mango_pids); do
+    kill -TERM "$m" 2>/dev/null
+    killed="$killed $m"
+  done
+  [ -n "$killed" ] && sleep 0.5
+  for e in /proc/[0-9]*/environ; do
+    q=${e#/proc/}; q=${q%/environ}; [ "$q" = $$ ] && continue
+    tr '\0' '\n' 2>/dev/null < "$e" | grep -q '^OMAMANGO_SESSION=[0-9][0-9]*$' || continue
+    kill -TERM "$q" 2>/dev/null && helpers="$helpers $q"
+  done
+  # Wait briefly for mango processes to exit; force-kill hung stragglers so locks don't stay held
+  i=0
+  while [ -n "$(all_mango_pids)" ] && [ "$i" -lt 8 ]; do sleep 0.25; i=$((i + 1)); done
+  for m in $(all_mango_pids); do kill -KILL "$m" 2>/dev/null; done
+  for e in /proc/[0-9]*/environ; do
+    q=${e#/proc/}; q=${q%/environ}; [ "$q" = $$ ] && continue
+    tr '\0' '\n' 2>/dev/null < "$e" | grep -q '^OMAMANGO_SESSION=[0-9][0-9]*$' || continue
+    kill -KILL "$q" 2>/dev/null
+  done
+  rm -f "$dir/pid" "$dir/owner" "$dir/state/wvkbd.pid" "$dir/state/waybar.pid"
+  echo stopped > "$dir/state"
+  clean_stale_socks
+  notify_widgets
+  echo "stopped mango:$killed, helpers:$helpers"
+}
+
+start_mango() {
+  reap_orphans
+  p=$(mpid)
+  if [ -n "$p" ]; then
+    if has_window "$p"; then echo running; return 0; fi
+    if [ "$1" = guarded ]; then echo "running without a window"; return 0; fi
+    echo "running without a window: restarting"
+    echo "recover" > "$dir/stop-reason"
+    restart_mango guarded
+    return 0
+  fi
+  rm -f "$dir/pid" "$dir/stop-reason" "$dir/last-exit"
+  echo window > "$dir/owner"
+  echo starting > "$dir/state"
+  date +%s > "$dir/started-at"
+  OMA_APP_ID="${OMA_APP_ID:-mango}" setsid nohup /opt/omamango/mango-session </dev/null >"$dir/window.log" 2>&1 8>&- &
+  sleep 0.2
+  notify_widgets
+  echo started
+}
+
+restart_mango() {
+  [ -f "$dir/stop-reason" ] || echo "restart" > "$dir/stop-reason"
+  stop_mango
+  i=0
+  while mpid >/dev/null && [ "$i" -lt 10 ]; do sleep 0.25; i=$((i + 1)); done
+  start_mango "$1"
+}
+
+case "${1:-start}" in
+  status)
+    p=$(mpid)
+    if [ -z "$p" ]; then
+      echo stopped
+    else
+      check_window "$p"
+      rc=$?
+      if [ "$rc" -eq 0 ]; then echo running
+      elif [ "$rc" -eq 2 ]; then echo hung
+      else echo "running, no window"
+      fi
+    fi ;;
+  has-window)
+    p=$(mpid)
+    [ -n "$p" ] && has_window "$p" ;;
+  stop) stop_mango ;;
+  start) start_mango ;;
+  restart) restart_mango ;;
+  reap) reap_orphans ;;
+esac

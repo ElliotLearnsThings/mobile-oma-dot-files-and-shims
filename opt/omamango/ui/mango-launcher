@@ -1,0 +1,1020 @@
+#!/usr/bin/env python3
+"""mango-launcher: modern touch-native drun & app launcher for Mango (wlr-layer-shell).
+
+Reimagines fuzzel + nwg-drawer for touchscreens and keyboards alike:
+  - Fast cached .desktop drun index with usage-ranked Frequent apps
+  - Adaptive Grid view (browse) -> Fuzzy List view (search) + '> cmd' shell runner
+  - Category filter pills (All, Frequent, Web, Dev, Media, System)
+  - Inline keyboard toggle button; stays cleanly above wvkbd when typing
+  - Zero glycin orphan leaks (uses PNG/icon cache + reaps any spawned child loaders)
+
+Usage:
+  mango-launcher [toggle|show|search|hide|status] [--no-fork]
+"""
+import argparse
+import glob
+import json
+import os
+import re
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GtkLayerShell", "0.1")
+from gi.repository import Gtk, Gdk, GLib, GdkPixbuf, GtkLayerShell, Pango  # noqa: E402
+
+sys.path.insert(0, "/opt/omamango/notify")
+try:
+    from app_icons import lookup as app_glyph_lookup
+except Exception:
+    app_glyph_lookup = None
+
+NAME = "mango-launcher"
+SELF = os.path.abspath(__file__)
+HOME = os.path.expanduser("~")
+RT = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+SD = os.environ.get("OMA_STATE") or os.path.join(HOME, ".cache/omamango/state")
+CACHE_FILE = os.path.join(HOME, ".cache/omamango/drun-cache.json")
+USAGE_FILE = os.path.join(HOME, ".cache/omahypr/app-usage.json")
+APP_DIRS = [
+    os.path.join(HOME, ".local/share/applications"),
+    "/usr/local/share/applications",
+    "/usr/share/applications",
+]
+
+CATEGORIES = [
+    ("all", "All"),
+    ("frequent", "Frequent"),
+    ("web", "Web"),
+    ("dev", "Dev"),
+    ("media", "Media"),
+    ("system", "System"),
+]
+
+CAT_MAP = {
+    "web": {"network", "webbrowser", "email", "chat", "instantmessaging", "news", "feed", "remoteaccess"},
+    "dev": {"development", "ide", "texteditor", "terminalemulator", "building", "debugger", "revisioncontrol"},
+    "media": {"audiovideo", "audio", "video", "graphics", "photography", "player", "music", "viewer", "game"},
+    "system": {"system", "settings", "utility", "filemanager", "monitor", "packageManager", "packagemanager", "security", "hardware"},
+}
+
+CSS = """
+window { background-color: transparent; }
+.backdrop { background-color: rgba(12, 13, 14, 0.52); }
+.panel {
+  background-color: rgba(29, 32, 33, 0.96);
+  color: #ebdbb2;
+  font-family: 'GeistMono Nerd Font', 'Symbols Nerd Font', monospace;
+  font-size: 13pt;
+  border-radius: 24px;
+  border: 1.5px solid rgba(216, 166, 87, 0.38);
+  padding: 16px 16px 12px 16px;
+}
+.search-bar {
+  background-color: #282828;
+  border: 1.5px solid rgba(216, 166, 87, 0.28);
+  border-radius: 16px;
+  padding: 4px 8px;
+}
+.search-bar:focus-within {
+  border-color: #d8a657;
+}
+.search-icon {
+  font-family: 'GeistMono Nerd Font Mono', 'Symbols Nerd Font Mono', monospace;
+  font-size: 16pt;
+  color: #d8a657;
+  padding: 0 8px 0 6px;
+}
+entry.search-input {
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  box-shadow: none;
+  color: #ebdbb2;
+  font-size: 14pt;
+  min-height: 44px;
+  padding: 0 6px;
+  caret-color: #d8a657;
+}
+entry.search-input placeholder {
+  color: #928374;
+}
+button.icon-btn {
+  min-width: 46px;
+  min-height: 46px;
+  border-radius: 13px;
+  background-image: none;
+  background-color: #32302f;
+  color: #d4be98;
+  border: 1px solid rgba(212, 190, 152, 0.14);
+  font-size: 15pt;
+  box-shadow: none;
+  padding: 0 10px;
+}
+button.icon-btn:hover, button.icon-btn:active {
+  background-color: #3c3836;
+  color: #ebdbb2;
+}
+button.icon-btn.close-btn {
+  color: #ea6962;
+  border-color: rgba(234, 105, 98, 0.25);
+}
+button.cat-pill {
+  min-height: 38px;
+  padding: 0 15px;
+  border-radius: 19px;
+  background-image: none;
+  background-color: #282828;
+  color: #a89984;
+  border: 1px solid rgba(212, 190, 152, 0.12);
+  font-size: 11.5pt;
+  font-weight: bold;
+  box-shadow: none;
+}
+button.cat-pill.active {
+  background-color: #d8a657;
+  color: #1d2021;
+  border-color: #d8a657;
+}
+.grid-card {
+  background-color: rgba(44, 42, 40, 0.85);
+  border: 1px solid rgba(212, 190, 152, 0.10);
+  border-radius: 18px;
+  padding: 12px 8px 10px 8px;
+}
+.grid-card.selected, .grid-card:hover {
+  background-color: rgba(60, 56, 54, 0.96);
+  border-color: #d8a657;
+}
+.grid-name {
+  color: #ebdbb2;
+  font-size: 11pt;
+  font-weight: bold;
+}
+.list-row {
+  background-color: rgba(40, 40, 40, 0.85);
+  border: 1px solid rgba(212, 190, 152, 0.10);
+  border-radius: 15px;
+  padding: 10px 14px;
+  min-height: 58px;
+}
+.list-row.selected, .list-row:hover {
+  background-color: #363331;
+  border-color: #d8a657;
+}
+.list-title {
+  color: #ebdbb2;
+  font-size: 13pt;
+  font-weight: bold;
+}
+.list-sub {
+  color: #a89984;
+  font-size: 10.5pt;
+}
+.list-enter {
+  color: #d8a657;
+  font-size: 13pt;
+  font-weight: bold;
+}
+.glyph-badge {
+  font-family: 'GeistMono Nerd Font Mono', 'Symbols Nerd Font Mono', monospace;
+  font-size: 24pt;
+  color: #d8a657;
+  background-color: rgba(216, 166, 87, 0.14);
+  border-radius: 14px;
+  min-width: 48px;
+  min-height: 48px;
+}
+.glyph-badge-sm {
+  font-family: 'GeistMono Nerd Font Mono', 'Symbols Nerd Font Mono', monospace;
+  font-size: 19pt;
+  color: #d8a657;
+  background-color: rgba(216, 166, 87, 0.14);
+  border-radius: 12px;
+  min-width: 42px;
+  min-height: 42px;
+}
+.count-lbl {
+  color: #928374;
+  font-size: 10.5pt;
+}
+.empty-lbl {
+  color: #928374;
+  font-size: 14pt;
+}
+scrollbar { opacity: 0; min-width: 0; min-height: 0; }
+"""
+
+
+def pidfile_path():
+    return os.path.join(RT, NAME + ".pid")
+
+
+def read_pid():
+    try:
+        pid = int(open(pidfile_path()).read().strip())
+        os.kill(pid, 0)
+        cmd = open(f"/proc/{pid}/cmdline", "rb").read()
+        if b"mango-launcher" in cmd:
+            return pid
+    except Exception:
+        pass
+    return None
+
+
+def write_pid(pid):
+    p = pidfile_path()
+    tmp = f"{p}.{os.getpid()}.tmp"
+    try:
+        with open(tmp, "w") as f:
+            f.write(f"{pid}\n")
+        os.replace(tmp, p)
+    except OSError:
+        pass
+
+
+def release_pid():
+    try:
+        if int(open(pidfile_path()).read().strip()) == os.getpid():
+            os.unlink(pidfile_path())
+    except Exception:
+        pass
+
+
+def mango_ipc(cmd):
+    sp = os.environ.get("MANGO_INSTANCE_SIGNATURE")
+    if not sp or not os.path.exists(sp):
+        socks = sorted(glob.glob(os.path.join(RT, "mango-*.sock")), key=os.path.getmtime)
+        sp = socks[-1] if socks else None
+    if not sp:
+        return {}
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(1.0)
+    try:
+        s.connect(sp)
+        s.sendall((cmd + "\n").encode("utf-8"))
+        s.shutdown(socket.SHUT_WR)
+        chunks = []
+        while True:
+            b = s.recv(65536)
+            if not b:
+                break
+            chunks.append(b)
+        return json.loads(b"".join(chunks).decode("utf-8", errors="replace"))
+    except Exception:
+        return {}
+    finally:
+        s.close()
+
+
+def active_monitor_size():
+    mons = mango_ipc("get all-monitors").get("monitors", [])
+    for m in mons:
+        if m.get("active"):
+            return int(m["width"]), int(m["height"])
+    return 1224, 924
+
+
+def kbd_is_shown():
+    layers = mango_ipc("get all-layers").get("layers", [])
+    return any(l.get("name") == "wvkbd" for l in layers)
+
+
+def load_usage():
+    try:
+        return json.load(open(USAGE_FILE))
+    except Exception:
+        return {}
+
+
+def bump_usage(desktop_id):
+    u = load_usage()
+    u[desktop_id] = int(u.get(desktop_id, 0)) + 1
+    try:
+        os.makedirs(os.path.dirname(USAGE_FILE), exist_ok=True)
+        tmp = USAGE_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(u, f)
+        os.replace(tmp, USAGE_FILE)
+    except OSError:
+        pass
+
+
+def dir_sig():
+    sig = []
+    for d in APP_DIRS:
+        try:
+            st = os.stat(d)
+            sig.append([d, int(st.st_mtime), len(os.listdir(d))])
+        except OSError:
+            sig.append([d, 0, 0])
+    return sig
+
+
+def clean_exec(cmd):
+    return re.sub(r"\s+%[fFuUdDnNickvm]", "", cmd).strip()
+
+
+def parse_desktop(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    in_entry = False
+    kv = {}
+    for line in lines:
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("["):
+            if in_entry:
+                break
+            in_entry = (s == "[Desktop Entry]")
+            continue
+        if in_entry and "=" in s:
+            k, v = s.split("=", 1)
+            k = k.strip()
+            if "[" not in k:
+                kv[k] = v.strip()
+    if kv.get("Type") != "Application":
+        return None
+    if kv.get("NoDisplay", "").lower() == "true" or kv.get("Hidden", "").lower() == "true":
+        return None
+    name = kv.get("Name", "").strip()
+    ex = clean_exec(kv.get("Exec", ""))
+    if not name or not ex:
+        return None
+    cats = [c.strip().lower() for c in kv.get("Categories", "").split(";") if c.strip()]
+    buckets = []
+    for b, members in CAT_MAP.items():
+        if any(c in members for c in cats):
+            buckets.append(b)
+    return {
+        "id": os.path.basename(path),
+        "name": name,
+        "generic": kv.get("GenericName", "") or kv.get("Comment", ""),
+        "exec": ex,
+        "terminal": kv.get("Terminal", "").lower() == "true",
+        "icon": kv.get("Icon", ""),
+        "keywords": kv.get("Keywords", ""),
+        "buckets": buckets,
+        "search": " ".join([name, kv.get("GenericName", ""), kv.get("Comment", ""), kv.get("Keywords", ""), os.path.basename(path)[:-8]]).lower(),
+    }
+
+
+def load_apps():
+    sig = dir_sig()
+    try:
+        cached = json.load(open(CACHE_FILE))
+        if cached.get("sig") == sig and isinstance(cached.get("apps"), list):
+            return cached["apps"]
+    except Exception:
+        pass
+    seen = set()
+    apps = []
+    for d in APP_DIRS:
+        if not os.path.isdir(d):
+            continue
+        for fname in sorted(os.listdir(d)):
+            if not fname.endswith(".desktop") or fname in seen:
+                continue
+            seen.add(fname)
+            ent = parse_desktop(os.path.join(d, fname))
+            if ent:
+                apps.append(ent)
+    try:
+        os.makedirs(os.path.dirname(CACHE_FILE), exist_ok=True)
+        tmp = CACHE_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"sig": sig, "apps": apps}, f)
+        os.replace(tmp, CACHE_FILE)
+    except OSError:
+        pass
+    return apps
+
+
+def fuzzy_score(app, q, usage):
+    ql = q.lower().strip()
+    if not ql:
+        return usage.get(app["id"], 0) * 100
+    name = app["name"].lower()
+    if name == ql:
+        return 10000 + usage.get(app["id"], 0)
+    if name.startswith(ql):
+        return 8000 - len(name) + usage.get(app["id"], 0) * 10
+    if ql in name:
+        return 6000 - name.index(ql) * 10 + usage.get(app["id"], 0) * 10
+    if ql in app["search"]:
+        return 4000 + usage.get(app["id"], 0) * 5
+    # Subsequence match on name
+    it = iter(name)
+    if all(ch in it for ch in ql):
+        return 2000 + usage.get(app["id"], 0)
+    return -1
+
+
+def reap_child_glycin():
+    """Reap any glycin loader children spawned by this launcher process so none leak as orphans."""
+    my_pid = str(os.getpid())
+    try:
+        for p in os.listdir("/proc"):
+            if not p.isdigit():
+                continue
+            try:
+                st = open(f"/proc/{p}/stat").read()
+                i = st.rfind(")")
+                comm = st[st.find("(") + 1:i]
+                ppid = st[i + 2:].split()[1]
+                if ppid == my_pid and "glycin" in comm:
+                    os.kill(int(p), signal.SIGTERM)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+class IconCache:
+    def __init__(self):
+        self.theme = Gtk.IconTheme.get_default()
+        self.cache = {}
+
+    def get_widget(self, app, size=44):
+        key = (app["icon"], size)
+        pb = self.cache.get(key)
+        if key not in self.cache:
+            pb = self._load_pixbuf(app["icon"], size)
+            self.cache[key] = pb
+        if pb is not None:
+            return Gtk.Image.new_from_pixbuf(pb)
+        glyph = ""
+        if app_glyph_lookup is not None:
+            try:
+                glyph = app_glyph_lookup(app["name"], app["id"][:-8]) or ""
+            except Exception:
+                glyph = ""
+        if not glyph or glyph in ("\U000f009a", "󰂚", "🔔"):
+            glyph = (app["name"][:1] or "󰀻").upper()
+        lbl = Gtk.Label(label=glyph)
+        lbl.get_style_context().add_class("glyph-badge" if size >= 44 else "glyph-badge-sm")
+        return lbl
+
+    def _load_pixbuf(self, icon_name, size):
+        if not icon_name:
+            return None
+        try:
+            # Prefer raster PNGs via Cairo in-process so zero glycin subprocesses spawn!
+            import cairo
+            fn = None
+            if os.path.isabs(icon_name) and os.path.isfile(icon_name):
+                fn = icon_name
+            else:
+                info = self.theme.lookup_icon(icon_name, size, Gtk.IconLookupFlags.FORCE_SIZE)
+                if info:
+                    fn = info.get_filename()
+            if fn and fn.lower().endswith(".png"):
+                surf = cairo.ImageSurface.create_from_png(fn)
+                w, h = surf.get_width(), surf.get_height()
+                if w > 0 and h > 0:
+                    if w != size or h != size:
+                        dst = cairo.ImageSurface(cairo.FORMAT_ARGB32, size, size)
+                        cr = cairo.Context(dst)
+                        cr.scale(size / float(w), size / float(h))
+                        cr.set_source_surface(surf, 0, 0)
+                        cr.paint()
+                        surf = dst
+                    return Gdk.pixbuf_get_from_surface(surf, 0, 0, surf.get_width(), surf.get_height())
+        except Exception:
+            pass
+        return None
+
+
+class Launcher:
+    def __init__(self, start_search=False):
+        self.apps = load_apps()
+        self.usage = load_usage()
+        self.icons = IconCache()
+        self.category = "all"
+        self.visible_apps = []
+        self.selected_idx = 0
+        self.cards = []
+        self.closing = False
+        self.start_search = start_search
+
+        self.mon_w, self.mon_h = active_monitor_size()
+        self.portrait = self.mon_w < self.mon_h
+        self._last_kbd = None
+        self._kbd_timer = 0
+
+        screen = Gdk.Screen.get_default()
+        css = Gtk.CssProvider()
+        css.load_from_data(CSS.encode("utf-8"))
+        Gtk.StyleContext.add_provider_for_screen(
+            screen, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        self.backdrop = self._build_backdrop()
+        self.win = self._build_window()
+        screen.connect("size-changed", lambda *_: GLib.idle_add(self._on_screen_resize))
+        screen.connect("monitors-changed", lambda *_: GLib.idle_add(self._on_screen_resize))
+        self.rebuild()
+
+    def _layer_win(self, ns):
+        w = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+        GtkLayerShell.init_for_window(w)
+        GtkLayerShell.set_layer(w, GtkLayerShell.Layer.OVERLAY)
+        GtkLayerShell.set_namespace(w, ns)
+        GtkLayerShell.set_exclusive_zone(w, -1)
+        w.set_decorated(False)
+        w.set_app_paintable(True)
+        vis = w.get_screen().get_rgba_visual()
+        if vis:
+            w.set_visual(vis)
+        return w
+
+    def _build_backdrop(self):
+        bd = self._layer_win(NAME + "-backdrop")
+        for edge in (GtkLayerShell.Edge.TOP, GtkLayerShell.Edge.BOTTOM,
+                     GtkLayerShell.Edge.LEFT, GtkLayerShell.Edge.RIGHT):
+            GtkLayerShell.set_anchor(bd, edge, True)
+        GtkLayerShell.set_keyboard_mode(bd, GtkLayerShell.KeyboardMode.NONE)
+        ev = Gtk.EventBox()
+        ev.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.TOUCH_MASK)
+        box = Gtk.Box()
+        box.get_style_context().add_class("backdrop")
+        ev.add(box)
+        ev.connect("button-press-event", lambda *_: (self.close(), True)[1])
+        ev.connect("touch-event", self._on_backdrop_touch)
+        bd.add(ev)
+        return bd
+
+    def _on_backdrop_touch(self, _w, ev):
+        if ev.type == Gdk.EventType.TOUCH_BEGIN:
+            self.close()
+            return True
+        return False
+
+    def _grid_cols(self):
+        if self.mon_w < 760:
+            return 3
+        return 4 if self.mon_w < 1050 else 5
+
+    def _calc_size(self):
+        kbd = kbd_is_shown()
+        bar_top = 74 if self.mon_w < 760 else 48
+        panel_w = min(820, max(300, self.mon_w - 28))
+        side_m = max(14, (self.mon_w - panel_w) // 2)
+        kb_h = (490 if self.mon_w < self.mon_h else 460) if kbd else 0
+        if kbd:
+            avail_h = max(240, self.mon_h - kb_h - bar_top - 16)
+            panel_h = min(640, avail_h)
+            top_m = max(bar_top + 6, bar_top + (avail_h - panel_h) // 2)
+        else:
+            max_h = max(280, self.mon_h - bar_top - 40)
+            panel_h = min(700 if self.portrait else 620, max_h)
+            top_m = max(bar_top + 10, (self.mon_h - panel_h) // 2)
+        return panel_w, panel_h, top_m, side_m, kb_h
+
+    def _apply_geometry(self):
+        pw, ph, top_m, side_m, kb_h = self._calc_size()
+        if getattr(self, "backdrop", None) is not None:
+            GtkLayerShell.set_margin(self.backdrop, GtkLayerShell.Edge.BOTTOM, kb_h)
+            self.backdrop.queue_resize()
+        GtkLayerShell.set_margin(self.win, GtkLayerShell.Edge.TOP, top_m)
+        GtkLayerShell.set_margin(self.win, GtkLayerShell.Edge.LEFT, side_m)
+        GtkLayerShell.set_margin(self.win, GtkLayerShell.Edge.RIGHT, side_m)
+        self.win.set_default_size(pw, ph)
+        self.win.set_size_request(-1, ph)
+        self.win.resize(pw, ph)
+
+    def _on_screen_resize(self):
+        if self.closing:
+            return False
+        nw, nh = active_monitor_size()
+        old_cols = self._grid_cols()
+        self.mon_w, self.mon_h = nw, nh
+        self.portrait = nw < nh
+        self._apply_geometry()
+        if self._grid_cols() != old_cols and not self.entry.get_text().strip():
+            self.rebuild()
+        return False
+
+    def _build_window(self):
+        win = self._layer_win(NAME)
+        for edge in (GtkLayerShell.Edge.TOP, GtkLayerShell.Edge.LEFT, GtkLayerShell.Edge.RIGHT):
+            GtkLayerShell.set_anchor(win, edge, True)
+        GtkLayerShell.set_keyboard_mode(win, GtkLayerShell.KeyboardMode.EXCLUSIVE)
+        pw, ph, top_m, side_m, kb_h = self._calc_size()
+        if getattr(self, "backdrop", None) is not None:
+            GtkLayerShell.set_margin(self.backdrop, GtkLayerShell.Edge.BOTTOM, kb_h)
+        GtkLayerShell.set_margin(win, GtkLayerShell.Edge.TOP, top_m)
+        GtkLayerShell.set_margin(win, GtkLayerShell.Edge.LEFT, side_m)
+        GtkLayerShell.set_margin(win, GtkLayerShell.Edge.RIGHT, side_m)
+        win.set_default_size(pw, ph)
+        win.set_size_request(-1, ph)
+        win.connect("key-press-event", self._on_key)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        root.get_style_context().add_class("panel")
+
+        # Top Search Bar
+        sbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        sbar.get_style_context().add_class("search-bar")
+        sico = Gtk.Label(label="󰍉")
+        sico.get_style_context().add_class("search-icon")
+        sbar.pack_start(sico, False, False, 0)
+
+        self.entry = Gtk.Entry()
+        self.entry.set_placeholder_text("Search apps or > command...")
+        self.entry.get_style_context().add_class("search-input")
+        self.entry.set_hexpand(True)
+        self.entry.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.TOUCH_MASK)
+        self.entry.connect("changed", self._on_query_changed)
+        self.entry.connect("activate", lambda *_: self.launch_selected())
+        self.entry.connect("button-press-event", self._on_entry_tap)
+        self.entry.connect("touch-event", self._on_entry_touch)
+        sbar.pack_start(self.entry, True, True, 0)
+
+        self.clear_btn = Gtk.Button(label="󰅖")
+        self.clear_btn.get_style_context().add_class("icon-btn")
+        self.clear_btn.connect("clicked", lambda *_: (self.entry.set_text(""), self.entry.grab_focus()))
+        self.clear_btn.set_no_show_all(True)
+        sbar.pack_start(self.clear_btn, False, False, 0)
+
+        kbd_btn = Gtk.Button(label="󰌌")
+        kbd_btn.get_style_context().add_class("icon-btn")
+        kbd_btn.connect("clicked", self._on_kbd_toggle)
+        sbar.pack_start(kbd_btn, False, False, 0)
+
+        close_btn = Gtk.Button(label="✕")
+        close_btn.get_style_context().add_class("icon-btn")
+        close_btn.get_style_context().add_class("close-btn")
+        close_btn.connect("clicked", lambda *_: self.close())
+        sbar.pack_start(close_btn, False, False, 0)
+
+        root.pack_start(sbar, False, False, 0)
+
+        # Category pills bar
+        cat_scroll = Gtk.ScrolledWindow()
+        cat_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
+        cat_scroll.set_kinetic_scrolling(True)
+        cat_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.cat_btns = {}
+        for cid, label in CATEGORIES:
+            b = Gtk.Button(label=label)
+            b.get_style_context().add_class("cat-pill")
+            if cid == self.category:
+                b.get_style_context().add_class("active")
+            b.connect("clicked", self._on_cat_clicked, cid)
+            self.cat_btns[cid] = b
+            cat_row.pack_start(b, False, False, 0)
+        self.count_lbl = Gtk.Label(label="")
+        self.count_lbl.get_style_context().add_class("count-lbl")
+        cat_row.pack_end(self.count_lbl, False, False, 6)
+        cat_scroll.add(cat_row)
+        root.pack_start(cat_scroll, False, False, 0)
+
+        # Main scrollable results area
+        self.scroll = Gtk.ScrolledWindow()
+        self.scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.scroll.set_overlay_scrolling(True)
+        self.scroll.set_kinetic_scrolling(True)
+        self.scroll.set_vexpand(True)
+        self.content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.scroll.add(self.content)
+        root.pack_start(self.scroll, True, True, 0)
+
+        win.add(root)
+        return win
+
+    def _resize_for_kbd(self):
+        self._apply_geometry()
+        return False
+
+    def _on_entry_tap(self, _w, _ev):
+        subprocess.Popen(["/root/.config/mango/bar/kbd-set", "show"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        GLib.timeout_add(160, self._resize_for_kbd)
+        return False
+
+    def _on_entry_touch(self, _w, ev):
+        if ev.type == Gdk.EventType.TOUCH_BEGIN:
+            self._on_entry_tap(_w, ev)
+        return False
+
+    def _on_kbd_toggle(self, _btn):
+        want_show = not kbd_is_shown()
+        subprocess.Popen(["/root/.config/mango/bar/kbd-set", "show" if want_show else "hide"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        GLib.timeout_add(180, self._resize_for_kbd)
+
+    def _on_cat_clicked(self, _btn, cid):
+        if self.category == cid:
+            return
+        self.category = cid
+        for k, b in self.cat_btns.items():
+            ctx = b.get_style_context()
+            if k == cid:
+                ctx.add_class("active")
+            else:
+                ctx.remove_class("active")
+        self.rebuild()
+
+    def _on_query_changed(self, _entry):
+        q = self.entry.get_text().strip()
+        if q:
+            self.clear_btn.show()
+        else:
+            self.clear_btn.hide()
+        self.rebuild()
+
+    def _filtered_apps(self):
+        q = self.entry.get_text().strip()
+        if q.startswith(">"):
+            cmd = q[1:].strip()
+            if cmd:
+                return [{
+                    "id": "__run__",
+                    "name": f"Run: {cmd}",
+                    "generic": "Execute command directly",
+                    "exec": cmd,
+                    "terminal": False,
+                    "icon": "",
+                    "buckets": [],
+                    "is_cmd": True,
+                }]
+            return []
+        pool = self.apps
+        if not q:
+            if self.category == "frequent":
+                pool = [a for a in self.apps if self.usage.get(a["id"], 0) > 0]
+                if not pool:
+                    pool = self.apps[:16]
+            elif self.category != "all":
+                pool = [a for a in self.apps if self.category in a.get("buckets", [])]
+            return sorted(pool, key=lambda a: (-self.usage.get(a["id"], 0), a["name"].lower()))
+        scored = []
+        for a in pool:
+            sc = fuzzy_score(a, q, self.usage)
+            if sc >= 0:
+                scored.append((sc, a))
+        scored.sort(key=lambda x: (-x[0], x[1]["name"].lower()))
+        return [a for _, a in scored[:40]]
+
+    def _attach_tap(self, evbox, app):
+        """Distinguish a clean tap from a scroll drag so finger scrolling never misfires a launch."""
+        drag = Gtk.GestureDrag.new(evbox)
+        evbox._drag = drag
+        def on_end(_g, dx, dy):
+            if abs(dx) < 16 and abs(dy) < 16:
+                self.launch(app)
+        drag.connect("drag-end", on_end)
+
+    def rebuild(self):
+        for ch in self.content.get_children():
+            ch.destroy()
+        self.cards = []
+        self.visible_apps = self._filtered_apps()
+        self.selected_idx = 0
+        q = self.entry.get_text().strip()
+        self.count_lbl.set_text(f"{len(self.visible_apps)} apps")
+
+        if not self.visible_apps:
+            lbl = Gtk.Label(label="No matching apps")
+            lbl.get_style_context().add_class("empty-lbl")
+            lbl.set_margin_top(48)
+            self.content.pack_start(lbl, False, False, 0)
+            self.content.show_all()
+            return
+
+        if q:
+            # Modern drun fuzzy list view
+            for idx, app in enumerate(self.visible_apps):
+                ev = Gtk.EventBox()
+                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+                row.get_style_context().add_class("list-row")
+                if idx == 0:
+                    row.get_style_context().add_class("selected")
+                row.pack_start(self.icons.get_widget(app, 40), False, False, 0)
+                col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                col.set_valign(Gtk.Align.CENTER)
+                t = Gtk.Label(label=app["name"])
+                t.set_xalign(0)
+                t.set_ellipsize(Pango.EllipsizeMode.END)
+                t.get_style_context().add_class("list-title")
+                col.pack_start(t, False, False, 0)
+                if app.get("generic"):
+                    sub = Gtk.Label(label=app["generic"])
+                    sub.set_xalign(0)
+                    sub.set_ellipsize(Pango.EllipsizeMode.END)
+                    sub.get_style_context().add_class("list-sub")
+                    col.pack_start(sub, False, False, 0)
+                row.pack_start(col, True, True, 0)
+                if idx == 0:
+                    ent = Gtk.Label(label="↵")
+                    ent.get_style_context().add_class("list-enter")
+                    row.pack_end(ent, False, False, 4)
+                ev.add(row)
+                self._attach_tap(ev, app)
+                self.cards.append(row)
+                self.content.pack_start(ev, False, False, 0)
+        else:
+            # Modern touch-friendly app card grid
+            cols = self._grid_cols()
+            grid = Gtk.Grid()
+            grid.set_column_spacing(10)
+            grid.set_row_spacing(10)
+            grid.set_column_homogeneous(True)
+            for idx, app in enumerate(self.visible_apps):
+                ev = Gtk.EventBox()
+                card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+                card.get_style_context().add_class("grid-card")
+                if idx == 0:
+                    card.get_style_context().add_class("selected")
+                ico = self.icons.get_widget(app, 48)
+                ico.set_halign(Gtk.Align.CENTER)
+                card.pack_start(ico, False, False, 0)
+                lbl = Gtk.Label(label=app["name"])
+                lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                lbl.set_max_width_chars(14)
+                lbl.set_justify(Gtk.Justification.CENTER)
+                lbl.get_style_context().add_class("grid-name")
+                card.pack_start(lbl, False, False, 0)
+                ev.add(card)
+                self._attach_tap(ev, app)
+                self.cards.append(card)
+                grid.attach(ev, idx % cols, idx // cols, 1, 1)
+            self.content.pack_start(grid, False, False, 0)
+
+        self.content.show_all()
+        self.scroll.get_vadjustment().set_value(0)
+
+    def _select(self, new_idx):
+        if not self.cards:
+            return
+        new_idx = max(0, min(len(self.cards) - 1, new_idx))
+        if new_idx == self.selected_idx:
+            return
+        self.cards[self.selected_idx].get_style_context().remove_class("selected")
+        self.selected_idx = new_idx
+        self.cards[self.selected_idx].get_style_context().add_class("selected")
+
+    def _on_key(self, _win, ev):
+        kv = ev.keyval
+        if kv == Gdk.KEY_Escape:
+            self.close()
+            return True
+        if kv in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            self.launch_selected()
+            return True
+        cols = 1 if self.entry.get_text().strip() else self._grid_cols()
+        if kv == Gdk.KEY_Down:
+            self._select(self.selected_idx + cols)
+            return True
+        if kv == Gdk.KEY_Up:
+            self._select(self.selected_idx - cols)
+            return True
+        if kv == Gdk.KEY_Right and not self.entry.get_text().strip():
+            self._select(self.selected_idx + 1)
+            return True
+        if kv == Gdk.KEY_Left and not self.entry.get_text().strip():
+            self._select(self.selected_idx - 1)
+            return True
+        if kv == Gdk.KEY_Tab:
+            self._select((self.selected_idx + 1) % max(1, len(self.cards)))
+            return True
+        return False
+
+    def launch_selected(self):
+        if 0 <= self.selected_idx < len(self.visible_apps):
+            self.launch(self.visible_apps[self.selected_idx])
+
+    def launch(self, app):
+        if self.closing:
+            return
+        if not app.get("is_cmd"):
+            bump_usage(app["id"])
+        cmd = app["exec"]
+        try:
+            if app.get("terminal"):
+                argv = ["kitty", "-e"] + shlex.split(cmd)
+            else:
+                argv = ["/bin/sh", "-c", f"exec {cmd}"]
+            subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            )
+        except Exception as e:
+            print(f"{NAME}: launch failed: {e}", file=sys.stderr)
+        # Hide keyboard if it was popped for search
+        subprocess.Popen(["/root/.config/mango/bar/kbd-set", "hide"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.close()
+
+    def _poll_kbd(self):
+        if self.closing:
+            return False
+        sd = os.environ.get("OMA_STATE") or os.path.expanduser("~/.cache/omamango/state")
+        try:
+            cur = open(os.path.join(sd, "kbd")).read().strip() == "shown"
+        except OSError:
+            cur = False
+        if cur != self._last_kbd:
+            self._last_kbd = cur
+            self._apply_geometry()
+        return True
+
+    def open(self):
+        self.backdrop.show_all()
+        self.win.show_all()
+        self.entry.grab_focus()
+        self._last_kbd = kbd_is_shown()
+        self._kbd_timer = GLib.timeout_add(180, self._poll_kbd)
+        if self.start_search:
+            subprocess.Popen(["/root/.config/mango/bar/kbd-set", "show"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            GLib.timeout_add(180, self._resize_for_kbd)
+
+    def close(self):
+        if self.closing:
+            return
+        self.closing = True
+        if self._kbd_timer:
+            GLib.source_remove(self._kbd_timer)
+            self._kbd_timer = 0
+        try:
+            self.backdrop.destroy()
+            self.win.destroy()
+        except Exception:
+            pass
+        reap_child_glycin()
+        release_pid()
+        Gtk.main_quit()
+
+
+def start_detached(mode):
+    args = [sys.executable, SELF, mode, "--no-fork"]
+    proc = subprocess.Popen(
+        args,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+        env=os.environ.copy(),
+    )
+    write_pid(proc.pid)
+    return proc.pid
+
+
+def main():
+    ap = argparse.ArgumentParser(prog=NAME)
+    ap.add_argument("command", nargs="?", default="toggle",
+                    choices=["toggle", "show", "search", "hide", "status"])
+    ap.add_argument("--no-fork", action="store_true")
+    args = ap.parse_args()
+
+    pid = read_pid()
+    if args.command == "status":
+        print(f"open (pid {pid})" if pid else "closed")
+        return 0
+    if args.command == "hide":
+        if pid:
+            os.kill(pid, signal.SIGTERM)
+        return 0
+    if args.command == "toggle":
+        if pid:
+            os.kill(pid, signal.SIGTERM)
+            return 0
+        start_detached("show")
+        return 0
+    if not args.no_fork:
+        if pid:
+            os.kill(pid, signal.SIGTERM)
+            return 0
+        start_detached(args.command)
+        return 0
+
+    write_pid(os.getpid())
+    app = Launcher(start_search=(args.command == "search"))
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, lambda: (app.close(), GLib.SOURCE_CONTINUE)[1])
+    app.open()
+    Gtk.main()
+    reap_child_glycin()
+    release_pid()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

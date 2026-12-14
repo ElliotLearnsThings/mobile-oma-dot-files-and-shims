@@ -1,0 +1,8 @@
+#!/bin/sh
+# Backup-first install of the drawer bind into the live hyprland.lua (idempotent). Rollback: hyprland-install undo
+f=/root/.config/hypr/hyprland.lua
+case "$1" in
+ undo) b=$(ls -t $f.bak-notif-* 2>/dev/null | head -1); [ -n "$b" ] && cp "$b" "$f" && echo "restored $b" ;;
+ *) grep -q notif-drawer "$f" && { echo already installed; exit 0; }
+    cp "$f" "$f.bak-notif-$(date +%s)" && cat /opt/omamango/ui/hyprland-snippet.lua >> "$f" && echo installed ;;
+esac

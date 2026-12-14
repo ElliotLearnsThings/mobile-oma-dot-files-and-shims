@@ -1,0 +1,61 @@
+#!/bin/sh
+# Hyprland-side clipboard history (cliphist). Ctrl+Alt+Shift+V opens the picker; picking an entry copies it and pastes it.
+#   clip watch   keeps the history (started with Hyprland)
+#   clip pick    fuzzel list -> wl-copy -> Ctrl+V (Ctrl+Shift+V in terminals)
+DB="$HOME/.cache/omahypr/cliphist.db"; mkdir -p "$(dirname "$DB")"
+case "$1" in
+watch)
+    exec 9>"$(dirname "$DB")/clip.lock"; flock -n 9 || exit 0
+    # (wl-paste --watch gets no change events in the nested Hyprland, so poll; cliphist skips repeats)
+    last=; lastand=
+    while :; do
+        cur=$(wl-paste -n 2>/dev/null | head -c 100000; echo x)
+        if [ "$cur" != "$last" ]; then
+            last=$cur
+            printf '%s' "${cur%x}" | cliphist -db-path "$DB" -max-items 200 store 2>/dev/null
+        fi
+        # text the launcher offered from Android's clipboard (written by our libaquamarine when Hyprland is focused)
+        a="${XDG_RUNTIME_DIR:-/run/user/1002}/android-clipboard.txt"
+        if [ -f "$a" ]; then
+            ac=$(cat "$a"; echo x)
+            if [ "$ac" != "$lastand" ]; then
+                lastand=$ac
+                printf '%s' "${ac%x}" | cliphist -db-path "$DB" -max-items 200 store 2>/dev/null
+            fi
+        fi
+        sleep 1
+    done ;;
+pick)
+    LOG="$(dirname "$DB")/clip.log"; log() { echo "$(date +%T) $*" >> "$LOG"; }
+    # size the popup from the screen: logical pixels, portrait or landscape, keyboard up or not
+    set -- $(hyprctl -j monitors | python3 -c "import json,sys; m=json.load(sys.stdin)[0]; print(int(m['width']/m['scale']), int(m['height']/m['scale']))")
+    W=${1:-624}; H=${2:-986}
+    kbd=$(cat "$(dirname "$DB")/kbd" 2>/dev/null)
+    restore=
+    if [ "$W" -gt "$H" ] && [ "$kbd" = shown ]; then   # landscape: the keyboard would cover the list while you tap
+        /root/.config/hypr/bar/kbd-set hide; restore=1; kbd=hidden; sleep 0.3
+    fi
+    avail=$H; [ "$kbd" = shown ] && avail=$((H - 490))
+    lines=$(( (avail - 48 - 80) / 48 )); [ $lines -gt 8 ] && lines=8; [ $lines -lt 3 ] && lines=3
+    chars=$(( (W - 16 - 32 - 16) * 10 / 125 )); [ $chars -gt 60 ] && chars=60; [ $chars -lt 20 ] && chars=20
+    prev=$(hyprctl -j activewindow | sed -n 's/.*"address": *"\([^"]*\)".*/\1/p')   # the window to paste into
+    log "pick W=$W H=$H kbd=$kbd lines=$lines chars=$chars"
+    sel=$(cliphist -db-path "$DB" list | fuzzel --dmenu --prompt "clip " --anchor top --y-margin 40 --x-margin 8 \
+          --width "$chars" --lines "$lines" --line-height 48 --horizontal-pad 16 --vertical-pad 12)
+    rc=$?
+    [ -n "$restore" ] && /root/.config/hypr/bar/kbd-set show
+    log "fuzzel rc=$rc sel=$(printf %s "$sel" | head -c 40)"
+    [ $rc -eq 0 ] && [ -n "$sel" ] || exit 0
+    text=$(printf '%s' "$sel" | cliphist -db-path "$DB" decode; echo x); text=${text%x}
+    printf '%s' "$text" | wl-copy      # always on the clipboard too
+    # single line: type it into the focused window with wtype. Several lines would press Enter between them, so those
+    # stay on the clipboard for a manual paste.
+    one=${text%"
+"}      # a single trailing newline doesn't count
+    case "$one" in
+    *"
+"*) log "multi-line, copied only"; notify-send -t 3000 clip "copied (several lines): paste it yourself" ;;
+    *) sleep 0.3; log "typing ${#one} chars"; wtype -- "$one" >> "$LOG" 2>&1 ;;
+    esac ;;
+*) echo "usage: clip watch|pick" >&2; exit 2 ;;
+esac

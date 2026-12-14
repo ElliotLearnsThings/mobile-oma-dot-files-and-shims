@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""hz-test: shows the real frame rate this window gets, as numbers (no eyeballing).
+Every frame the compositor lets us draw is timed. Locked 120 Hz: gaps cluster at 8.3 ms.
+Locked 60 Hz: gaps cluster at 16.7 ms. A 'laggy 70' shows as gaps spread between the two.
+Run inside Hyprland. Args: [seconds] (also prints a summary and exits; default: stay open)."""
+import sys, time, gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, GLib
+secs = float(sys.argv[1]) if len(sys.argv) > 1 else 0
+BUCKETS = [(0, 6, "<6 ms  (>166 Hz)"), (6, 10.5, "6-10.5  (~120 Hz)"), (10.5, 14, "10.5-14 (~83 Hz)"),
+           (14, 19, "14-19   (~60 Hz)"), (19, 30, "19-30   (~40 Hz)"), (30, 1e9, ">30 ms  (stutter)")]
+class W(Gtk.Window):
+    def __init__(s):
+        super().__init__(title="hz-test"); s.set_default_size(700, 600)
+        s.da = Gtk.DrawingArea(); s.add(s.da); s.da.connect("draw", s.draw)
+        s.last = None; s.gaps = []; s.win = []; s.t0 = time.monotonic(); s.x = 0; s.n = 0
+        s.da.add_tick_callback(s.tick); s.connect("destroy", lambda *_: s.report() or Gtk.main_quit())
+    def tick(s, w, clock):
+        t = clock.get_frame_time() / 1e3  # ms, from the compositor's frame callback
+        if s.last is not None:
+            g = t - s.last; s.gaps.append(g); s.win.append((t, g))
+        s.last = t; s.n += 1; s.x = (s.x + 11) % 600
+        while s.win and t - s.win[0][0] > 1000: s.win.pop(0)
+        w.queue_draw()
+        if secs and time.monotonic() - s.t0 > secs: s.report(); Gtk.main_quit()
+        return True
+    def hist(s, gaps):
+        out = []
+        for lo, hi, name in BUCKETS:
+            c = sum(1 for g in gaps if lo <= g < hi); out.append((name, c, 100.0 * c / max(1, len(gaps))))
+        return out
+    def report(s):
+        if not s.gaps: return
+        span = sum(s.gaps) / 1e3
+        print("frames %d in %.1fs = %.1f fps, mean gap %.2f ms, worst %.1f ms" % (len(s.gaps), span, len(s.gaps) / span, sum(s.gaps) / len(s.gaps), max(s.gaps)))
+        for name, c, p in s.hist(s.gaps): print("  %-20s %5d  %5.1f%%" % (name, c, p))
+    def draw(s, w, cr):
+        a = w.get_allocated_width()
+        cr.set_source_rgb(0.05, 0.05, 0.05); cr.paint()
+        fps = len(s.win); gaps = [g for _, g in s.win]
+        cr.select_font_face("monospace"); cr.set_font_size(54); cr.set_source_rgb(0.85, 0.65, 0.3)
+        cr.move_to(20, 70); cr.show_text("%d fps" % fps)
+        cr.set_font_size(24); cr.set_source_rgb(0.8, 0.8, 0.8)
+        cr.move_to(20, 110); cr.show_text("last second; worst gap %.1f ms" % (max(gaps) if gaps else 0))
+        y = 160
+        for name, c, p in s.hist(gaps):
+            cr.set_source_rgb(0.8, 0.8, 0.8); cr.move_to(20, y + 18); cr.show_text(name)
+            cr.set_source_rgb(0.5, 0.7, 0.4); cr.rectangle(300, y, 360 * p / 100, 22); cr.fill(); y += 36
+        cr.set_source_rgb(0.9, 0.2, 0.2); cr.rectangle(20 + s.x, 420, 60, 60); cr.fill()
+        cr.set_source_rgb(0.5, 0.5, 0.5); cr.set_font_size(18); cr.move_to(20, 540)
+        cr.show_text("120 Hz = bars pile in 6-10.5   60 Hz = bars pile in 14-19")
+W().show_all(); Gtk.main()

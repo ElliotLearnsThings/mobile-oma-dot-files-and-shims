@@ -1,0 +1,3 @@
+#!/bin/sh
+# debug variant: same pipeline, plus a log of everything wvkbd prints and what swipeGuess answers
+env WAYLAND_DEBUG=client LD_PRELOAD=/root/.local/lib/wvkbd-noaxis.so wvkbd-mobintl -O -D '--hidden' '--no-popup' '-l' 'full,sv,special,nav,emoji' '--landscape-layers' 'split,splitsv,special,nav,emoji' '-L' '460' '-H' '490' '-R' '6' '--fn' 'Monocraft 13' '--bg' '1e1e1ee6' '--fg' '3c3836' '--fg-sp' '282828' '--press' 'd8a657' '--press-sp' 'd8a657' '--text' 'd4be98' '--text-sp' 'd8a657' '--text-press' '1e1e1e' '--text-press-sp' '1e1e1e'  2>/tmp/kbd-wl.log | tee /tmp/swipe-in.log | swipeGuess /root/.local/share/swipeguess/words-sv-en.txt 1 "'" | tee /tmp/swipe-out.log | oma-typeword

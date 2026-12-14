@@ -1,0 +1,228 @@
+#!/bin/sh
+# webapp-launch <name> [args...]: start a web app made by webapp-add.
+# Env: WEBAPP_DRYRUN=1 echoes the command instead of running it;
+#      WEBAPP_NO_BRIDGE=1 skips the notify bridge; WEBAPP_GPU=1 keeps GPU on (chromium);
+#      WEBAPP_ISOLATED=1 forces an isolated browser profile instead of sharing cookies;
+#      WEBAPP_SHOW_TABS=1 keeps Firefox tabs visible;
+#      WEBAPP_LIGHT=1 disables forced dark mode; FORCE_INVERT=1 forces CSS dark invert in Firefox.
+set -eu
+
+DIR=/opt/omamango/webapps
+
+if [ $# -lt 1 ]; then
+	echo "usage: webapp-launch <name> [args...]" >&2
+	exit 2
+fi
+name=$1
+shift
+case $name in
+'' | *[!a-z0-9-]*)
+	echo "webapp-launch: bad name: $name" >&2
+	exit 2
+	;;
+esac
+
+env_file=$DIR/apps/$name.env
+if [ ! -r "$env_file" ]; then
+	echo "webapp-launch: no web app named $name" >&2
+	exit 1
+fi
+SHARED_PROFILE=1
+FORCE_INVERT=0
+MOBILE=0
+USER_AGENT=""
+# shellcheck source=/dev/null
+. "$env_file"
+[ "${WEBAPP_MOBILE:-0}" = 1 ] && MOBILE=1
+# EXTRA_ARGS (optional, from the env file) is passed on with the browser arguments.
+# shellcheck disable=SC2086
+set -- ${EXTRA_ARGS:-} "$@"
+
+[ "${WEBAPP_ISOLATED:-0}" = 1 ] && SHARED_PROFILE=0
+
+profile=$HOME/.local/share/webapps/$name
+export OMA_APP_ID="webapp-$name"
+
+if [ "${WEBAPP_DRYRUN:-0}" != 1 ]; then
+	mkdir -p "$profile" "$HOME/.cache"
+	if [ "${WEBAPP_NO_BRIDGE:-0}" != 1 ]; then
+		setsid nohup flock -n /run/user/0/omamango-notify-bridge.lock /opt/omamango/ui/notify-bridge >>"$HOME/.cache/webapps-notify-bridge.log" 2>&1 </dev/null &
+	fi
+fi
+
+setup_ff_webapp_profile() {
+	ffprof=$1
+	mkdir -p "$ffprof/chrome"
+	css="$ffprof/chrome/userChrome.css"
+	[ -f "$css" ] && sed -i '/^\/\* >>> oma webapp chrome/,/^\/\* <<< oma webapp chrome/d' "$css"
+	if [ "${WEBAPP_SHOW_TABS:-0}" = 1 ]; then
+		cat >>"$css" <<'CSS'
+/* >>> oma webapp chrome (managed by webapp-launch) */
+notification-message[value="sandbox-content-disabled"],
+notification[value="sandbox-content-disabled"] {
+  display: none !important;
+}
+/* <<< oma webapp chrome */
+CSS
+	else
+		cat >>"$css" <<'CSS'
+/* >>> oma webapp chrome (managed by webapp-launch) */
+:root, #main-window, browser, tabpanels {
+  background-color: #1d2021 !important;
+  color-scheme: dark !important;
+}
+notification-message[value="sandbox-content-disabled"],
+notification[value="sandbox-content-disabled"] {
+  display: none !important;
+}
+#TabsToolbar,
+#PersonalToolbar,
+#sidebar-box,
+#sidebar-main {
+  display: none !important;
+}
+#nav-bar {
+  visibility: collapse !important;
+  max-height: 0 !important;
+  min-height: 0 !important;
+  overflow: hidden !important;
+}
+#nav-bar:focus-within {
+  visibility: visible !important;
+  max-height: 44px !important;
+  min-height: 40px !important;
+  overflow: visible !important;
+}
+/* <<< oma webapp chrome */
+CSS
+	fi
+
+	ucss="$ffprof/chrome/userContent.css"
+	[ -f "$ucss" ] && sed -i '/^\/\* >>> oma webapp dark/,/^\/\* <<< oma webapp dark/d' "$ucss"
+	if [ "${WEBAPP_LIGHT:-0}" != 1 ]; then
+		{
+			cat <<'CSS'
+/* >>> oma webapp dark (managed by webapp-launch) */
+@-moz-document url("about:blank"), url("about:newtab"), url("about:home") {
+  html, body { background-color: #1d2021 !important; color: #ebdbb2 !important; }
+}
+:root { color-scheme: dark; }
+/* Google Maps desktop web has no native dark theme: invert UI/canvas while preserving photos */
+@-moz-document url-prefix("https://www.google.com/maps"), url-prefix("https://maps.google.com") {
+  html { filter: invert(0.92) hue-rotate(180deg) !important; background-color: #1d2021 !important; }
+  img, video, picture { filter: invert(1) hue-rotate(180deg) !important; }
+}
+CSS
+			if [ "${FORCE_INVERT:-0}" = 1 ]; then
+				cat <<'CSS'
+html { filter: invert(0.92) hue-rotate(180deg) !important; background-color: #1d2021 !important; }
+img, video, picture, svg { filter: invert(1) hue-rotate(180deg) !important; }
+CSS
+			fi
+			echo '/* <<< oma webapp dark */'
+		} >>"$ucss"
+	fi
+
+	uj="$ffprof/user.js"
+	[ -f "$uj" ] && sed -i '/^\/\/ >>> oma webapp prefs/,/^\/\/ <<< oma webapp prefs/d' "$uj"
+	dark_pref=0
+	dark_ui=1
+	[ "${WEBAPP_LIGHT:-0}" = 1 ] && { dark_pref=1; dark_ui=0; }
+	ua_line='user_pref("general.useragent.override", "");'
+	vp_pref=false
+	if [ "${MOBILE:-0}" = 1 ] || [ -n "${USER_AGENT:-}" ]; then
+		ua="${USER_AGENT:-Mozilla/5.0 (Android 15; Mobile; rv:136.0) Gecko/136.0 Firefox/136.0}"
+		ua_esc=$(printf '%s' "$ua" | sed 's/\\/\\\\/g; s/"/\\"/g')
+		ua_line="user_pref(\"general.useragent.override\", \"$ua_esc\");"
+		vp_pref=true
+	fi
+	cat >>"$uj" <<JS
+// >>> oma webapp prefs (managed by webapp-launch)
+user_pref("toolkit.legacyUserProfileCustomizations.stylesheets", true);
+user_pref("dom.webnotifications.enabled", true);
+user_pref("alerts.useSystemBackend", true);
+user_pref("widget.use-xdg-desktop-portal.notification", 0);
+user_pref("dom.w3c_touch_events.enabled", 1);
+user_pref("dom.w3c_pointer_events.enabled", true);
+user_pref("apz.allow_zooming", true);
+user_pref("apz.gtk.kinetic_scroll.enabled", true);
+user_pref("apz.overscroll.enabled", true);
+user_pref("dom.meta-viewport.enabled", $vp_pref);
+$ua_line
+user_pref("layout.css.prefers-color-scheme.content-override", $dark_pref);
+user_pref("ui.systemUsesDarkTheme", $dark_ui);
+user_pref("browser.theme.content-theme", $dark_pref);
+user_pref("browser.theme.toolbar-theme", $dark_pref);
+user_pref("browser.in-content.dark-mode", true);
+user_pref("extensions.activeThemeID", "firefox-compact-dark@mozilla.org");
+user_pref("browser.tabs.inTitlebar", 0);
+user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("browser.startup.homepage_override.mstone", "ignore");
+user_pref("browser.aboutwelcome.enabled", false);
+user_pref("datareporting.policy.dataSubmissionEnabled", false);
+user_pref("toolkit.telemetry.enabled", false);
+user_pref("accessibility.force_disabled", 1);
+user_pref("media.av1.enabled", false);
+user_pref("gfx.webrender.all", true);
+user_pref("gfx.webrender.software", false);
+user_pref("layers.acceleration.force-enabled", true);
+user_pref("gfx.canvas.accelerated", true);
+user_pref("dom.ipc.processPrelaunch.enabled", false);
+user_pref("dom.ipc.processCount.webIsolated", 2);
+// <<< oma webapp prefs
+JS
+}
+
+case $BROWSER in
+chromium)
+	gpu=--disable-gpu
+	if [ "${WEBAPP_GPU:-0}" = 1 ]; then
+		gpu=
+	fi
+	if [ "${SHARED_PROFILE:-1}" = 1 ]; then
+		udir="$HOME/.config/chromium"
+		pdir="Default"
+	else
+		udir="$profile"
+		pdir="webapp-$name"
+	fi
+	if [ "${WEBAPP_LIGHT:-0}" = 1 ]; then
+		dark_flags="--enable-features=UseOzonePlatform,WebRTCPipeWireCapturer"
+	else
+		dark_flags="--force-dark-mode --enable-features=UseOzonePlatform,WebRTCPipeWireCapturer,WebContentsForceDark --blink-settings=forceDarkModeEnabled=true"
+	fi
+	mobile_flags=""
+	if [ "${MOBILE:-0}" = 1 ] || [ -n "${USER_AGENT:-}" ]; then
+		cua="${USER_AGENT:-Mozilla/5.0 (Linux; Android 15; Pixel 9 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36}"
+		set -- --user-agent="$cua" --touch-events=enabled --enable-pinch "$@"
+	fi
+	# $gpu and $dark_flags are deliberately unquoted so each expands into its flag tokens.
+	# --test-type suppresses the "--no-sandbox unsupported flag" infobar.
+	# shellcheck disable=SC2086
+	set -- chromium --no-sandbox --test-type --ozone-platform=wayland $dark_flags \
+		--disable-dev-shm-usage --disable-features=VaapiVideoDecoder,UseChromeOSDirectVideoDecoder,HardwareMediaKeyHandling \
+		--profile-directory="$pdir" --user-data-dir="$udir" --app="$URL" $gpu \
+		--no-first-run --disable-session-crashed-bubble "$@"
+	;;
+firefox)
+	export GTK_THEME="${GTK_THEME:-Adwaita:dark}"
+	ffprof="$profile/ff"
+	if [ "${WEBAPP_DRYRUN:-0}" != 1 ]; then
+		setup_ff_webapp_profile "$ffprof"
+		if [ "${SHARED_PROFILE:-1}" = 1 ] && [ "${WEBAPP_NO_COOKIE_SYNC:-0}" != 1 ] && [ -x "$DIR/sync-ff-cookies" ]; then
+			timeout 3 "$DIR/sync-ff-cookies" "$ffprof" || true
+		fi
+	fi
+	set -- "$HOME/.local/bin/ff" --profile "$ffprof" --name "webapp-$name" --no-remote --new-window "$URL" "$@"
+	;;
+*)
+	echo "webapp-launch: unknown browser in $env_file: $BROWSER" >&2
+	exit 1
+	;;
+esac
+
+if [ "${WEBAPP_DRYRUN:-0}" = 1 ]; then
+	echo "OMA_APP_ID=$OMA_APP_ID $*"
+	exit 0
+fi
+exec "$@"

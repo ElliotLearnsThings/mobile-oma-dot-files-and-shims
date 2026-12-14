@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Notification Passthrough
+GenericName=Android Notification Bridge TUI
+Comment=Control Desktop -> Android notification passthrough, per-app rules, and history
+Exec=/opt/omamango/ui/notify-tui
+Icon=preferences-desktop-notification
+Categories=System;Settings;Utility;
+Keywords=notify;notification;android;passthrough;bridge;dnd;mako;tui;
+Terminal=true

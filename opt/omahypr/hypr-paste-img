@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+# The on-screen keyboard's ⎘ key (F23, bound in hyprland.lua): paste the image last copied on the phone
+# (the launcher saves those in /tmp/clipboard). In a terminal (kitty, foot) it pastes the image's path,
+# which Claude Code and most CLI tools take as an attached image; elsewhere the image itself. GTK owns the
+# clipboard, so this stays running for 10 minutes or until the next paste.
+import glob, json, os, subprocess, sys, gi
+gi.require_version("Gtk", "3.0"); gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gtk, Gdk, GdkPixbuf, GLib
+
+imgs = sorted(glob.glob("/tmp/clipboard/*.png") + glob.glob("/tmp/clipboard/*.jpg") + glob.glob("/tmp/clipboard/*.jpeg"),
+              key=os.path.getmtime)
+if not imgs:
+    subprocess.run(["notify-send", "paste", "no copied image in /tmp/clipboard"]); sys.exit(0)
+img = imgs[-1]
+# one at a time: an older one still holding the clipboard steps aside
+for pid in subprocess.run(["pgrep", "-f", "hypr-paste-img"], capture_output=True, text=True).stdout.split():
+    if int(pid) != os.getpid():
+        try: os.kill(int(pid), 15)
+        except OSError: pass
+try:
+    cls = json.loads(subprocess.run(["hyprctl", "-j", "activewindow"], capture_output=True, text=True).stdout or "{}").get("class", "")
+except ValueError:
+    cls = ""
+term = cls in ("kitty", "foot", "footclient", "Alacritty", "org.wezfurlong.wezterm")
+cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+if term:
+    cb.set_text(img, -1)
+else:
+    cb.set_image(GdkPixbuf.Pixbuf.new_from_file(img))
+cb.store()
+
+def paste():
+    mods = "CTRL SHIFT" if term else "CTRL"
+    subprocess.run(["hyprctl", "dispatch", 'hl.dsp.send_shortcut({ mods = "%s", key = "V" })' % mods],
+                   stdout=subprocess.DEVNULL)
+    return False
+GLib.timeout_add(150, paste)
+GLib.timeout_add_seconds(600, Gtk.main_quit)
+Gtk.main()
