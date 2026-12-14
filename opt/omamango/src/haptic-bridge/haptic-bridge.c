@@ -81,6 +81,12 @@ int main(void) {
     fputs("0 ready\n", stdout);
     fflush(stdout);
 
+    FILE *logf = fopen("/tmp/haptic-bridge.log", "a");
+    if (logf) {
+        fprintf(logf, "start pid=%d port=%d t=%lld\n", (int)getpid(), port, (long long)mono_ms());
+        fflush(logf);
+    }
+
     /* Rate-limit bursts slightly (min 18ms between ticks) so swipes feel crisp without flooding */
     int64_t last_ms = 0;
     unsigned long seq = 0;
@@ -89,26 +95,38 @@ int main(void) {
         ssize_t n = recvfrom(fd, buf, sizeof(buf) - 1, 0, NULL, NULL);
         if (n <= 0) {
             if (errno == EINTR) continue;
+            if (logf) { fprintf(logf, "recv_end pid=%d n=%zd errno=%d\n", (int)getpid(), n, errno); fflush(logf); }
             break;
         }
         int64_t now = mono_ms();
         char c = buf[0];
-        const char *lvl = "light";
-        if (c == '2') lvl = "medium";
-        else if (c == '3' || c == '4') lvl = "strong";
-        else if (c == '1') lvl = "light";
+        /* Map key taps to crisp Android feedback: '1'->medium (normal key), '2'/'3'/'4'->strong (special key) */
+        const char *lvl = "medium";
+        if (c == '2' || c == '3' || c == '4') lvl = "strong";
+        else if (c == '1') lvl = "medium";
+        else if (c == '0') lvl = "light";
         else continue;
 
-        /* Allow strong/medium immediately; throttle rapid light ticks to >=18ms */
+        /* Allow strong immediately; throttle rapid ticks to >=18ms */
         if (c == '1' && (now - last_ms) < 18) continue;
         last_ms = now;
         seq++;
 
+        if (logf && seq <= 50) {
+            fprintf(logf, "rx pid=%d c=%c -> %lu %s\n", (int)getpid(), c, seq, lvl);
+            fflush(logf);
+        }
+
         if (fprintf(stdout, "%lu %s\n", seq, lvl) < 0 || fflush(stdout) == EOF) {
+            if (logf) { fprintf(logf, "stdout_eof pid=%d\n", (int)getpid()); fflush(logf); }
             break;
         }
     }
 
+    if (logf) {
+        fprintf(logf, "exit pid=%d running=%d\n", (int)getpid(), (int)running);
+        fclose(logf);
+    }
     unlink(port_path);
     close(fd);
     return 0;

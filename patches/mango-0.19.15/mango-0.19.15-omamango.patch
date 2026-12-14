@@ -1,7 +1,7 @@
-diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6rYyIB/mango-0.19.15/include/mango/common/server.h /root/src/mango-src/mango-0.19.15/include/mango/common/server.h
---- /tmp/mango-orig-6rYyIB/mango-0.19.15/include/mango/common/server.h	2026-12-13 05:24:23.000000000 +0100
-+++ /root/src/mango-src/mango-0.19.15/include/mango/common/server.h	2026-12-14 11:54:51.950998286 +0100
-@@ -192,6 +192,11 @@
+diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6XF3EY/mango-0.19.15/include/mango/common/server.h /root/src/mango-src/mango-0.19.15/include/mango/common/server.h
+--- /tmp/mango-orig-6XF3EY/mango-0.19.15/include/mango/common/server.h	2026-12-13 05:24:23.000000000 +0100
++++ /root/src/mango-src/mango-0.19.15/include/mango/common/server.h	2026-12-14 22:37:33.047792769 +0100
+@@ -192,6 +192,15 @@
  	struct wl_event_source *hide_cursor_source;
  	struct wl_event_source *keep_idle_inhibit_source;
  
@@ -9,12 +9,26 @@ diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6rYyIB/mango-0.19.15
 +	int32_t kbd_pan_y;
 +	int32_t kbd_pan_mode;     /* 0=off, 1=auto, 2=full, 3=manual */
 +	int32_t kbd_pan_manual_y;
++	void *kbd_pan_tap_client;
++	int32_t kbd_pan_tap_y;
++	bool kbd_pan_tap_valid;
++	const char *kbd_pan_source;
 +
  	/* Key mode / IPC print-status signal */
  	KeyMode key_mode;
  	struct wl_signal print_status_signal;
-diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6rYyIB/mango-0.19.15/include/mango/manage/layer.h /root/src/mango-src/mango-0.19.15/include/mango/manage/layer.h
---- /tmp/mango-orig-6rYyIB/mango-0.19.15/include/mango/manage/layer.h	2026-12-13 05:24:23.000000000 +0100
+diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6XF3EY/mango-0.19.15/include/mango/input/touch.h /root/src/mango-src/mango-0.19.15/include/mango/input/touch.h
+--- /tmp/mango-orig-6XF3EY/mango-0.19.15/include/mango/input/touch.h	2026-12-13 05:24:23.000000000 +0100
++++ /root/src/mango-src/mango-0.19.15/include/mango/input/touch.h	2026-12-14 22:37:33.079792769 +0100
+@@ -28,4 +28,6 @@
+ 
+ void touch_finish_all(void);
+ 
++void touch_client_destroyed(void *client);
++
+ #endif
+diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6XF3EY/mango-0.19.15/include/mango/manage/layer.h /root/src/mango-src/mango-0.19.15/include/mango/manage/layer.h
+--- /tmp/mango-orig-6XF3EY/mango-0.19.15/include/mango/manage/layer.h	2026-12-13 05:24:23.000000000 +0100
 +++ /root/src/mango-src/mango-0.19.15/include/mango/manage/layer.h	2026-12-14 11:54:51.998998286 +0100
 @@ -68,5 +68,6 @@
  void handle_new_layer_surface(struct wl_listener *listener, void *data);
@@ -23,8 +37,8 @@ diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6rYyIB/mango-0.19.15
 +void mango_update_kbd_pan(void);
  
  #endif
-diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6rYyIB/mango-0.19.15/src/ext-protocol/text-input.c /root/src/mango-src/mango-0.19.15/src/ext-protocol/text-input.c
---- /tmp/mango-orig-6rYyIB/mango-0.19.15/src/ext-protocol/text-input.c	2026-12-13 05:24:23.000000000 +0100
+diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6XF3EY/mango-0.19.15/src/ext-protocol/text-input.c /root/src/mango-src/mango-0.19.15/src/ext-protocol/text-input.c
+--- /tmp/mango-orig-6XF3EY/mango-0.19.15/src/ext-protocol/text-input.c	2026-12-13 05:24:23.000000000 +0100
 +++ /root/src/mango-src/mango-0.19.15/src/ext-protocol/text-input.c	2026-12-14 19:59:48.483999634 +0100
 @@ -6,6 +6,7 @@
  #include "mango/input/keyboard.h"
@@ -114,10 +128,145 @@ diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6rYyIB/mango-0.19.15
  	update_active_text_input(relay);
 +	mango_update_kbd_pan();
  }
-diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6rYyIB/mango-0.19.15/src/ipc/ipc.c /root/src/mango-src/mango-0.19.15/src/ipc/ipc.c
---- /tmp/mango-orig-6rYyIB/mango-0.19.15/src/ipc/ipc.c	2026-12-13 05:24:23.000000000 +0100
-+++ /root/src/mango-src/mango-0.19.15/src/ipc/ipc.c	2026-12-14 19:45:59.815999950 +0100
-@@ -901,6 +901,47 @@
+diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6XF3EY/mango-0.19.15/src/input/touch.c /root/src/mango-src/mango-0.19.15/src/input/touch.c
+--- /tmp/mango-orig-6XF3EY/mango-0.19.15/src/input/touch.c	2026-12-13 05:24:23.000000000 +0100
++++ /root/src/mango-src/mango-0.19.15/src/input/touch.c	2026-12-14 22:37:47.575152971 +0100
+@@ -7,8 +7,10 @@
+ #include "mango/input/seat.h"
+ #include "mango/ipc/ipc.h"
+ #include "mango/manage/client.h"
++#include "mango/manage/layer.h"
+ #include "mango/manage/misc.h"
+ #include "mango/manage/monitor.h"
++#include <math.h>
+ #include <wayland-client-core.h>
+ #include <wlr/backend/libinput.h>
+ #include <wlr/types/wlr_compositor.h>
+@@ -43,6 +45,29 @@
+ static bool simulating_pointer_from_touch = false;
+ static int32_t pointer_touch_id = -1;
+ 
++// Tracks clean single-finger taps on client windows so dynamic kbd-pan knows
++// the exact un-panned Y of the tapped input field (even when the app does not
++// report a usable text-input-v3 cursor_rectangle, e.g. Firefox web inputs).
++static struct {
++	bool active;
++	int32_t touch_id;
++	Client *client;
++	double start_lx, start_ly;
++	int32_t content_y;
++	bool moved;
++} pan_tap = {0};
++
++void touch_client_destroyed(void *client) {
++	if (pan_tap.client == client) {
++		pan_tap.active = false;
++		pan_tap.client = NULL;
++	}
++	if (server.kbd_pan_tap_client == client) {
++		server.kbd_pan_tap_client = NULL;
++		server.kbd_pan_tap_valid = false;
++	}
++}
++
+ // Reapplied on every touch down.
+ void touch_apply_monitor_mapping(struct wlr_touch *touch) {
+ 	if (!touch)
+@@ -179,6 +204,21 @@
+ 	wl_list_insert(&server.touch_points, &point->link);
+ 	int touch_point_count = wl_list_length(&server.touch_points);
+ 
++	if (touch_point_count == 1 && c != NULL) {
++		double tlx = 0.0, tly = 0.0;
++		wlr_cursor_absolute_to_layout_coords(server.cursor, &event->touch->base,
++											 event->x, event->y, &tlx, &tly);
++		pan_tap.active = true;
++		pan_tap.touch_id = event->touch_id;
++		pan_tap.client = c;
++		pan_tap.start_lx = tlx;
++		pan_tap.start_ly = tly;
++		pan_tap.content_y = (int32_t)llround(tly) + server.kbd_pan_y;
++		pan_tap.moved = false;
++	} else {
++		pan_tap.active = false;
++	}
++
+ 	// Hides the cursor during touch input.
+ 	pointer_hide_cursor(NULL);
+ 
+@@ -239,6 +279,18 @@
+ 		if (point->touch_id != event->touch_id)
+ 			continue;
+ 
++		if (pan_tap.active && event->touch_id == pan_tap.touch_id &&
++			!pan_tap.moved) {
++			double tlx = 0.0, tly = 0.0;
++			wlr_cursor_absolute_to_layout_coords(server.cursor,
++												 &event->touch->base, event->x,
++												 event->y, &tlx, &tly);
++			if (fabs(tlx - pan_tap.start_lx) > 24.0 ||
++				fabs(tly - pan_tap.start_ly) > 24.0) {
++				pan_tap.moved = true;
++			}
++		}
++
+ 		if (point->touch_protocol && point->surface) {
+ 			double lx, ly;
+ 			wlr_cursor_absolute_to_layout_coords(server.cursor,
+@@ -278,6 +330,17 @@
+ 		if (point->touch_id != event->touch_id)
+ 			continue;
+ 
++		if (pan_tap.active && event->touch_id == pan_tap.touch_id) {
++			if (!pan_tap.moved && pan_tap.client) {
++				server.kbd_pan_tap_client = pan_tap.client;
++				server.kbd_pan_tap_y = pan_tap.content_y;
++				server.kbd_pan_tap_valid = true;
++				if (server.kbd_pan_mode == 1)
++					mango_update_kbd_pan();
++			}
++			pan_tap.active = false;
++		}
++
+ 		if (point->touch_protocol && point->surface) {
+ 			mango_seat_touch_notify_up(server.seat, event->time_msec,
+ 									   event->touch_id);
+@@ -312,6 +375,7 @@
+ 	}
+ 
+ 	wlr_idle_notifier_v1_notify_activity(server.idle_notifier, server.seat);
++	pan_tap.active = false;
+ 
+ 	wl_list_for_each_safe(point, tmp, &server.touch_points, link) {
+ 		if (point->touch_id != event->touch_id)
+@@ -361,6 +425,7 @@
+ 		touch_emulate_button(BTN_LEFT, WL_POINTER_BUTTON_STATE_RELEASED, 0);
+ 	simulating_pointer_from_touch = false;
+ 	pointer_touch_id = -1;
++	pan_tap.active = false;
+ 
+ 	wl_list_for_each_safe(point, tmp, &server.touch_points, link) {
+ 		if (point->touch_protocol && point->surface)
+diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6XF3EY/mango-0.19.15/src/ipc/ipc.c /root/src/mango-src/mango-0.19.15/src/ipc/ipc.c
+--- /tmp/mango-orig-6XF3EY/mango-0.19.15/src/ipc/ipc.c	2026-12-13 05:24:23.000000000 +0100
++++ /root/src/mango-src/mango-0.19.15/src/ipc/ipc.c	2026-12-14 22:42:01.537452870 +0100
+@@ -3,6 +3,7 @@
+ #include "mango/common/server.h"
+ #include "mango/common/util.h"
+ #include "mango/ext-protocol/ext-workspace.h"
++#include "mango/ext-protocol/text-input.h"
+ #include "mango/input/device.h"
+ #include "mango/input/keyboard.h"
+ #include "mango/layout/layout.h"
+@@ -27,6 +28,7 @@
+ #include <wlr/types/wlr_input_device.h>
+ #include <wlr/types/wlr_keyboard.h>
+ #include <wlr/types/wlr_layer_shell_v1.h>
++#include <wlr/types/wlr_text_input_v3.h>
+ 
+ static struct wl_list ipc_watch_clients;
+ static int ipc_device_watch_count;
+@@ -901,6 +903,65 @@
  		resp = build_monitor_tags_response(m);
  	} else if (strcmp(cmd, "get layouts") == 0) {
  		resp = build_layouts_response();
@@ -129,6 +278,24 @@ diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6rYyIB/mango-0.19.15
 +		resp = cJSON_CreateObject();
 +		cJSON_AddStringToObject(resp, "mode", mstr);
 +		cJSON_AddNumberToObject(resp, "pan_y", server.kbd_pan_y);
++		cJSON_AddStringToObject(resp, "source",
++								server.kbd_pan_source ? server.kbd_pan_source
++													  : "off");
++		cJSON_AddBoolToObject(resp, "tap_valid", server.kbd_pan_tap_valid);
++		cJSON_AddNumberToObject(resp, "tap_y", server.kbd_pan_tap_y);
++		bool ti_act = server.input_method_relay &&
++					  server.input_method_relay->active_text_input != NULL;
++		cJSON_AddBoolToObject(resp, "ti_active", ti_act);
++		if (ti_act && server.input_method_relay->active_text_input->input) {
++			struct wlr_text_input_v3 *ti =
++				server.input_method_relay->active_text_input->input;
++			cJSON_AddNumberToObject(resp, "cr_x", ti->current.cursor_rectangle.x);
++			cJSON_AddNumberToObject(resp, "cr_y", ti->current.cursor_rectangle.y);
++			cJSON_AddNumberToObject(resp, "cr_w",
++									ti->current.cursor_rectangle.width);
++			cJSON_AddNumberToObject(resp, "cr_h",
++									ti->current.cursor_rectangle.height);
++		}
 +	} else if (strncmp(cmd, "set kbd-pan ", 12) == 0) {
 +		const char *val = cmd + 12;
 +		if (strcmp(val, "off") == 0 || strcmp(val, "0") == 0) {
@@ -165,8 +332,8 @@ diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6rYyIB/mango-0.19.15
  	} else if (strncmp(cmd, "dispatch ", 9) == 0) {
  		char *dispatch_copy = strdup(cmd_raw + 9);
  		char *out = dispatch_copy, *ptr = dispatch_copy;
-diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6rYyIB/mango-0.19.15/src/main.c /root/src/mango-src/mango-0.19.15/src/main.c
---- /tmp/mango-orig-6rYyIB/mango-0.19.15/src/main.c	2026-12-13 05:24:23.000000000 +0100
+diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6XF3EY/mango-0.19.15/src/main.c /root/src/mango-src/mango-0.19.15/src/main.c
+--- /tmp/mango-orig-6XF3EY/mango-0.19.15/src/main.c	2026-12-13 05:24:23.000000000 +0100
 +++ /root/src/mango-src/mango-0.19.15/src/main.c	2026-12-14 19:45:59.827999950 +0100
 @@ -28,6 +28,7 @@
  #include "mango/manage/misc.h"
@@ -305,9 +472,28 @@ diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6rYyIB/mango-0.19.15
  	server.drm_lease_manager =
  		wlr_drm_lease_v1_manager_create(server.display, server.backend);
  	if (server.drm_lease_manager) {
-diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6rYyIB/mango-0.19.15/src/manage/layer.c /root/src/mango-src/mango-0.19.15/src/manage/layer.c
---- /tmp/mango-orig-6rYyIB/mango-0.19.15/src/manage/layer.c	2026-12-13 05:24:23.000000000 +0100
-+++ /root/src/mango-src/mango-0.19.15/src/manage/layer.c	2026-12-14 19:59:48.527999634 +0100
+diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6XF3EY/mango-0.19.15/src/manage/client.c /root/src/mango-src/mango-0.19.15/src/manage/client.c
+--- /tmp/mango-orig-6XF3EY/mango-0.19.15/src/manage/client.c	2026-12-13 05:24:23.000000000 +0100
++++ /root/src/mango-src/mango-0.19.15/src/manage/client.c	2026-12-14 22:37:33.131792769 +0100
+@@ -11,6 +11,7 @@
+ #include "mango/ext-protocol/text-input.h"
+ #include "mango/input/keyboard.h"
+ #include "mango/input/pointer.h"
++#include "mango/input/touch.h"
+ #include "mango/input/seat.h"
+ #include "mango/ipc/ipc.h"
+ #include "mango/layout/arrange.h"
+@@ -2849,6 +2850,7 @@
+ 	switcher_remove_client(c);
+ 	workspace_overview_client_removed(c);
+ 	pointer_client_destroyed(c);
++	touch_client_destroyed(c);
+ 	client_tag_states_remove(c);
+ 	free(c);
+ }
+diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6XF3EY/mango-0.19.15/src/manage/layer.c /root/src/mango-src/mango-0.19.15/src/manage/layer.c
+--- /tmp/mango-orig-6XF3EY/mango-0.19.15/src/manage/layer.c	2026-12-13 05:24:23.000000000 +0100
++++ /root/src/mango-src/mango-0.19.15/src/manage/layer.c	2026-12-14 22:37:33.143792769 +0100
 @@ -1,6 +1,7 @@
  #include "mango/manage/layer.h"
  #include "mango/animation/common.h"
@@ -316,7 +502,7 @@ diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6rYyIB/mango-0.19.15
  #include "mango/common/log.h"
  #include "mango/common/scene_node.h"
  #include "mango/common/server.h"
-@@ -156,6 +157,122 @@
+@@ -156,6 +157,153 @@
  	/* Arrange non-exlusive surfaces from top->bottom */
  	for (i = 3; i >= 0; i--)
  		arrange_layer(m, &m->layers[i], &usable_area, 0);
@@ -326,9 +512,11 @@ diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6rYyIB/mango-0.19.15
 +
 +void mango_update_kbd_pan(void) {
 +	int32_t target = 0;
++	const char *src = "off";
 +
 +	if (server.kbd_pan_mode == 3) {
 +		target = server.kbd_pan_manual_y > 0 ? server.kbd_pan_manual_y : 0;
++		src = "manual";
 +	} else if (server.kbd_pan_mode == 1 || server.kbd_pan_mode == 2) {
 +		Monitor *m = server.selected_monitor;
 +		LayerSurface *kb = NULL;
@@ -358,9 +546,13 @@ diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6rYyIB/mango-0.19.15
 +							   : (int32_t)kb->layer_surface->current.desired_height;
 +			int32_t mon_h = m->m.height;
 +			target = kb_h;
++			src = "full";
 +
 +			if (server.kbd_pan_mode == 1) {
-+				bool used_cursor_rect = false;
++				bool resolved = false;
++				int32_t avail = mon_h - kb_h - 56;
++
++				/* Priority 1: valid text-input-v3 cursor_rectangle (ignoring bogus {0,0} origin rects) */
 +				if (server.input_method_relay &&
 +					server.input_method_relay->active_text_input &&
 +					server.input_method_relay->focused_surface) {
@@ -369,7 +561,9 @@ diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6rYyIB/mango-0.19.15
 +					if (ti &&
 +						((ti->current.features | ti->active_features) &
 +						 WLR_TEXT_INPUT_V3_FEATURE_CURSOR_RECTANGLE) &&
-+						ti->current.cursor_rectangle.height > 0) {
++						ti->current.cursor_rectangle.height >= 4 &&
++						(ti->current.cursor_rectangle.x > 0 ||
++						 ti->current.cursor_rectangle.y > 0)) {
 +						struct wlr_box cr = ti->current.cursor_rectangle;
 +						Client *c = NULL;
 +						toplevel_from_wlr_surface(
@@ -384,7 +578,6 @@ diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6rYyIB/mango-0.19.15
 +						if (xs)
 +							base_y -= xs->geometry.y;
 +						int32_t cursor_bot = base_y + cr.y + cr.height;
-+						int32_t avail = mon_h - kb_h - 48;
 +						if (cursor_bot <= avail) {
 +							target = 0;
 +						} else {
@@ -392,18 +585,39 @@ diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6rYyIB/mango-0.19.15
 +							if (target > kb_h)
 +								target = kb_h;
 +						}
-+						used_cursor_rect = true;
++						src = "cursor_rect";
++						resolved = true;
 +					}
 +				}
-+				/* Fallback when client does not report cursor_rectangle:
-+				 * if the focused client itself sits completely above the keyboard, don't pan. */
-+				if (!used_cursor_rect && m->sel) {
++
++				/* Priority 2: exact un-panned Y of the last clean tap inside the focused client
++				 * (handles Firefox web inputs, URL bar, Electron, and any client without cursor_rect) */
++				if (!resolved && server.kbd_pan_tap_valid && m->sel &&
++					server.kbd_pan_tap_client == m->sel) {
++					int32_t tap_bot = server.kbd_pan_tap_y + 32;
++					if (tap_bot <= avail) {
++						target = 0;
++					} else {
++						target = tap_bot - avail;
++						if (target > kb_h)
++							target = kb_h;
++					}
++					src = "tap";
++					resolved = true;
++				}
++
++				/* Priority 3: window bounds fallback (never pan a window sitting completely above kbd) */
++				if (!resolved && m->sel) {
 +					int32_t win_bot = m->sel->geom.y + m->sel->geom.height;
 +					int32_t kb_top = mon_h - kb_h;
 +					if (win_bot <= kb_top) {
 +						target = 0;
++						src = "window_above";
 +					} else if (win_bot - kb_top < kb_h) {
 +						target = win_bot - kb_top;
++						src = "window_partial";
++					} else {
++						src = "window_full";
 +					}
 +				}
 +			}
@@ -413,9 +627,12 @@ diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6rYyIB/mango-0.19.15
 +				target = 0;
 +			if (target > max_pan)
 +				target = max_pan;
++		} else {
++			src = "kbd_hidden";
 +		}
 +	}
 +
++	server.kbd_pan_source = src;
 +	if (target == server.kbd_pan_y)
 +		return;
 +
@@ -439,14 +656,14 @@ diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6rYyIB/mango-0.19.15
  }
  
  void iter_layer_scene_buffers(struct wlr_scene_buffer *buffer, int32_t sx,
-@@ -618,4 +735,5 @@
+@@ -618,4 +766,5 @@
  		l->shadow = NULL;
  	}
  	l->being_unmapped = false;
 +	mango_update_kbd_pan();
  }
-diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6rYyIB/mango-0.19.15/src/workspace_overview/workspace_overview.c /root/src/mango-src/mango-0.19.15/src/workspace_overview/workspace_overview.c
---- /tmp/mango-orig-6rYyIB/mango-0.19.15/src/workspace_overview/workspace_overview.c	2026-12-13 05:24:23.000000000 +0100
+diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6XF3EY/mango-0.19.15/src/workspace_overview/workspace_overview.c /root/src/mango-src/mango-0.19.15/src/workspace_overview/workspace_overview.c
+--- /tmp/mango-orig-6XF3EY/mango-0.19.15/src/workspace_overview/workspace_overview.c	2026-12-13 05:24:23.000000000 +0100
 +++ /root/src/mango-src/mango-0.19.15/src/workspace_overview/workspace_overview.c	2026-12-14 19:45:59.807999950 +0100
 @@ -327,6 +327,7 @@
  		focus_client = client_focus_top(m);
