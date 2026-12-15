@@ -128,13 +128,15 @@ CSS
 	dark_pref=0
 	dark_ui=1
 	[ "${WEBAPP_LIGHT:-0}" = 1 ] && { dark_pref=1; dark_ui=0; }
-	ua_line='user_pref("general.useragent.override", "");'
+	ua_line=""
 	vp_pref=false
 	if [ "${MOBILE:-0}" = 1 ] || [ -n "${USER_AGENT:-}" ]; then
 		ua="${USER_AGENT:-Mozilla/5.0 (Android 15; Mobile; rv:136.0) Gecko/136.0 Firefox/136.0}"
 		ua_esc=$(printf '%s' "$ua" | sed 's/\\/\\\\/g; s/"/\\"/g')
 		ua_line="user_pref(\"general.useragent.override\", \"$ua_esc\");"
 		vp_pref=true
+	elif [ -f "$ffprof/prefs.js" ]; then
+		sed -i '/^user_pref("general\.useragent\.override",/d' "$ffprof/prefs.js"
 	fi
 	cat >>"$uj" <<JS
 // >>> oma webapp prefs (managed by webapp-launch)
@@ -144,11 +146,22 @@ user_pref("alerts.useSystemBackend", true);
 user_pref("widget.use-xdg-desktop-portal.notification", 0);
 user_pref("dom.w3c_touch_events.enabled", 1);
 user_pref("dom.w3c_pointer_events.enabled", true);
+user_pref("layout.css.touch_action.enabled", true);
 user_pref("apz.allow_zooming", true);
+user_pref("apz.allow_double_tap_zooming", true);
 user_pref("apz.gtk.kinetic_scroll.enabled", true);
 user_pref("apz.overscroll.enabled", true);
+user_pref("apz.drag.enabled", true);
+user_pref("apz.drag.touch.enabled", true);
+user_pref("apz.pinch_lock.mode", 0);
+user_pref("dom.events.touch.coalescing.enabled", true);
+user_pref("nglayout.enable_drag_images", true);
+user_pref("ui.dragThresholdX", 6);
+user_pref("ui.dragThresholdY", 6);
 user_pref("dom.meta-viewport.enabled", $vp_pref);
-$ua_line
+JS
+	[ -n "$ua_line" ] && printf '%s\n' "$ua_line" >>"$uj"
+	cat >>"$uj" <<JS
 user_pref("layout.css.prefers-color-scheme.content-override", $dark_pref);
 user_pref("ui.systemUsesDarkTheme", $dark_ui);
 user_pref("browser.theme.content-theme", $dark_pref);

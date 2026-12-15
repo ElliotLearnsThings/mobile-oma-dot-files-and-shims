@@ -1,5 +1,5 @@
-diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6XF3EY/mango-0.19.15/include/mango/common/server.h /root/src/mango-src/mango-0.19.15/include/mango/common/server.h
---- /tmp/mango-orig-6XF3EY/mango-0.19.15/include/mango/common/server.h	2026-12-13 05:24:23.000000000 +0100
+diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-wGjlBM/mango-0.19.15/include/mango/common/server.h /root/src/mango-src/mango-0.19.15/include/mango/common/server.h
+--- /tmp/mango-orig-wGjlBM/mango-0.19.15/include/mango/common/server.h	2026-12-13 05:24:23.000000000 +0100
 +++ /root/src/mango-src/mango-0.19.15/include/mango/common/server.h	2026-12-14 22:37:33.047792769 +0100
 @@ -192,6 +192,15 @@
  	struct wl_event_source *hide_cursor_source;
@@ -17,8 +17,8 @@ diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6XF3EY/mango-0.19.15
  	/* Key mode / IPC print-status signal */
  	KeyMode key_mode;
  	struct wl_signal print_status_signal;
-diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6XF3EY/mango-0.19.15/include/mango/input/touch.h /root/src/mango-src/mango-0.19.15/include/mango/input/touch.h
---- /tmp/mango-orig-6XF3EY/mango-0.19.15/include/mango/input/touch.h	2026-12-13 05:24:23.000000000 +0100
+diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-wGjlBM/mango-0.19.15/include/mango/input/touch.h /root/src/mango-src/mango-0.19.15/include/mango/input/touch.h
+--- /tmp/mango-orig-wGjlBM/mango-0.19.15/include/mango/input/touch.h	2026-12-13 05:24:23.000000000 +0100
 +++ /root/src/mango-src/mango-0.19.15/include/mango/input/touch.h	2026-12-14 22:37:33.079792769 +0100
 @@ -28,4 +28,6 @@
  
@@ -27,8 +27,8 @@ diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6XF3EY/mango-0.19.15
 +void touch_client_destroyed(void *client);
 +
  #endif
-diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6XF3EY/mango-0.19.15/include/mango/manage/layer.h /root/src/mango-src/mango-0.19.15/include/mango/manage/layer.h
---- /tmp/mango-orig-6XF3EY/mango-0.19.15/include/mango/manage/layer.h	2026-12-13 05:24:23.000000000 +0100
+diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-wGjlBM/mango-0.19.15/include/mango/manage/layer.h /root/src/mango-src/mango-0.19.15/include/mango/manage/layer.h
+--- /tmp/mango-orig-wGjlBM/mango-0.19.15/include/mango/manage/layer.h	2026-12-13 05:24:23.000000000 +0100
 +++ /root/src/mango-src/mango-0.19.15/include/mango/manage/layer.h	2026-12-14 11:54:51.998998286 +0100
 @@ -68,5 +68,6 @@
  void handle_new_layer_surface(struct wl_listener *listener, void *data);
@@ -37,8 +37,8 @@ diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6XF3EY/mango-0.19.15
 +void mango_update_kbd_pan(void);
  
  #endif
-diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6XF3EY/mango-0.19.15/src/ext-protocol/text-input.c /root/src/mango-src/mango-0.19.15/src/ext-protocol/text-input.c
---- /tmp/mango-orig-6XF3EY/mango-0.19.15/src/ext-protocol/text-input.c	2026-12-13 05:24:23.000000000 +0100
+diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-wGjlBM/mango-0.19.15/src/ext-protocol/text-input.c /root/src/mango-src/mango-0.19.15/src/ext-protocol/text-input.c
+--- /tmp/mango-orig-wGjlBM/mango-0.19.15/src/ext-protocol/text-input.c	2026-12-13 05:24:23.000000000 +0100
 +++ /root/src/mango-src/mango-0.19.15/src/ext-protocol/text-input.c	2026-12-14 19:59:48.483999634 +0100
 @@ -6,6 +6,7 @@
  #include "mango/input/keyboard.h"
@@ -128,10 +128,44 @@ diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6XF3EY/mango-0.19.15
  	update_active_text_input(relay);
 +	mango_update_kbd_pan();
  }
-diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6XF3EY/mango-0.19.15/src/input/touch.c /root/src/mango-src/mango-0.19.15/src/input/touch.c
---- /tmp/mango-orig-6XF3EY/mango-0.19.15/src/input/touch.c	2026-12-13 05:24:23.000000000 +0100
-+++ /root/src/mango-src/mango-0.19.15/src/input/touch.c	2026-12-14 22:37:47.575152971 +0100
-@@ -7,8 +7,10 @@
+diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-wGjlBM/mango-0.19.15/src/input/pointer.c /root/src/mango-src/mango-0.19.15/src/input/pointer.c
+--- /tmp/mango-orig-wGjlBM/mango-0.19.15/src/input/pointer.c	2026-12-13 05:24:23.000000000 +0100
++++ /root/src/mango-src/mango-0.19.15/src/input/pointer.c	2026-12-15 08:29:56.667809891 +0100
+@@ -1569,12 +1569,18 @@
+ 
+ void handle_request_start_drag(struct wl_listener *listener, void *data) {
+ 	struct wlr_seat_request_start_drag_event *event = data;
++	struct wlr_touch_point *touch_point = NULL;
+ 
+ 	if (wlr_seat_validate_pointer_grab_serial(server.seat, event->origin,
+-											  event->serial))
++											  event->serial)) {
+ 		wlr_seat_start_pointer_drag(server.seat, event->drag, event->serial);
+-	else
++	} else if (wlr_seat_validate_touch_grab_serial(
++				   server.seat, event->origin, event->serial, &touch_point)) {
++		wlr_seat_start_touch_drag(server.seat, event->drag, event->serial,
++								  touch_point);
++	} else {
+ 		wlr_data_source_destroy(event->drag->source);
++	}
+ }
+ 
+ void handle_request_set_cursor(struct wl_listener *listener, void *data) {
+@@ -1626,6 +1632,9 @@
+ 
+ 	drag->icon->data =
+ 		&wlr_scene_drag_icon_create(server.drag_icon, drag->icon)->node;
++	wlr_scene_node_set_position(&server.drag_icon->node,
++								(int32_t)round(server.cursor->x),
++								(int32_t)round(server.cursor->y));
+ 	LISTEN_STATIC(&drag->icon->events.destroy, handle_drag_icon_destroy);
+ }
+ 
+diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-wGjlBM/mango-0.19.15/src/input/touch.c /root/src/mango-src/mango-0.19.15/src/input/touch.c
+--- /tmp/mango-orig-wGjlBM/mango-0.19.15/src/input/touch.c	2026-12-13 05:24:23.000000000 +0100
++++ /root/src/mango-src/mango-0.19.15/src/input/touch.c	2026-12-15 08:31:24.551809857 +0100
+@@ -7,12 +7,16 @@
  #include "mango/input/seat.h"
  #include "mango/ipc/ipc.h"
  #include "mango/manage/client.h"
@@ -139,10 +173,16 @@ diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6XF3EY/mango-0.19.15
  #include "mango/manage/misc.h"
  #include "mango/manage/monitor.h"
 +#include <math.h>
++#include <scenefx/types/wlr_scene.h>
  #include <wayland-client-core.h>
  #include <wlr/backend/libinput.h>
  #include <wlr/types/wlr_compositor.h>
-@@ -43,6 +45,29 @@
+ #include <wlr/types/wlr_cursor.h>
++#include <wlr/types/wlr_data_device.h>
+ #include <wlr/types/wlr_idle_notify_v1.h>
+ #include <wlr/types/wlr_input_device.h>
+ #include <wlr/types/wlr_seat.h>
+@@ -43,6 +47,29 @@
  static bool simulating_pointer_from_touch = false;
  static int32_t pointer_touch_id = -1;
  
@@ -172,7 +212,7 @@ diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6XF3EY/mango-0.19.15
  // Reapplied on every touch down.
  void touch_apply_monitor_mapping(struct wlr_touch *touch) {
  	if (!touch)
-@@ -179,6 +204,21 @@
+@@ -179,6 +206,21 @@
  	wl_list_insert(&server.touch_points, &point->link);
  	int touch_point_count = wl_list_length(&server.touch_points);
  
@@ -194,7 +234,7 @@ diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6XF3EY/mango-0.19.15
  	// Hides the cursor during touch input.
  	pointer_hide_cursor(NULL);
  
-@@ -239,6 +279,18 @@
+@@ -239,6 +281,45 @@
  		if (point->touch_id != event->touch_id)
  			continue;
  
@@ -210,13 +250,41 @@ diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6XF3EY/mango-0.19.15
 +			}
 +		}
 +
++		if (server.seat->drag &&
++			server.seat->drag->grab_type == WLR_DRAG_GRAB_KEYBOARD_TOUCH &&
++			server.seat->drag->touch_id == event->touch_id) {
++			double lx = 0.0, ly = 0.0, dsx = 0.0, dsy = 0.0;
++			struct wlr_surface *dsurf = NULL;
++			Client *dc = NULL;
++			wlr_cursor_absolute_to_layout_coords(server.cursor,
++												 &event->touch->base, event->x,
++												 event->y, &lx, &ly);
++			wlr_cursor_warp_absolute(server.cursor, &event->touch->base,
++									 event->x, event->y);
++			wlr_scene_node_set_position(&server.drag_icon->node,
++										(int32_t)round(lx), (int32_t)round(ly));
++			node_at_point(lx, ly, &dsurf, &dc, NULL, NULL, &dsx, &dsy);
++			if (dsurf) {
++				touch_apply_xwayland_scale(dsurf, &dsx, &dsy);
++				wlr_seat_touch_point_focus(server.seat, dsurf, event->time_msec,
++										   event->touch_id, dsx, dsy);
++				mango_seat_touch_notify_motion(server.seat, event->time_msec,
++											   event->touch_id, dsx, dsy);
++			} else {
++				wlr_seat_touch_point_clear_focus(server.seat, event->time_msec,
++												 event->touch_id);
++			}
++			return;
++		}
++
  		if (point->touch_protocol && point->surface) {
  			double lx, ly;
  			wlr_cursor_absolute_to_layout_coords(server.cursor,
-@@ -278,6 +330,17 @@
+@@ -278,10 +359,25 @@
  		if (point->touch_id != event->touch_id)
  			continue;
  
+-		if (point->touch_protocol && point->surface) {
 +		if (pan_tap.active && event->touch_id == pan_tap.touch_id) {
 +			if (!pan_tap.moved && pan_tap.client) {
 +				server.kbd_pan_tap_client = pan_tap.client;
@@ -228,10 +296,19 @@ diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6XF3EY/mango-0.19.15
 +			pan_tap.active = false;
 +		}
 +
- 		if (point->touch_protocol && point->surface) {
++		if ((point->touch_protocol && point->surface) ||
++			(server.seat->drag &&
++			 server.seat->drag->grab_type == WLR_DRAG_GRAB_KEYBOARD_TOUCH &&
++			 server.seat->drag->touch_id == event->touch_id)) {
  			mango_seat_touch_notify_up(server.seat, event->time_msec,
  									   event->touch_id);
-@@ -312,6 +375,7 @@
+-			wl_list_remove(&point->surface_destroy.link);
++			if (point->touch_protocol && point->surface)
++				wl_list_remove(&point->surface_destroy.link);
+ 		} else if (config.touch_enable_mouse_emulation &&
+ 				   simulating_pointer_from_touch &&
+ 				   point->touch_id == pointer_touch_id) {
+@@ -312,6 +408,7 @@
  	}
  
  	wlr_idle_notifier_v1_notify_activity(server.idle_notifier, server.seat);
@@ -239,7 +316,7 @@ diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6XF3EY/mango-0.19.15
  
  	wl_list_for_each_safe(point, tmp, &server.touch_points, link) {
  		if (point->touch_id != event->touch_id)
-@@ -361,6 +425,7 @@
+@@ -361,6 +458,7 @@
  		touch_emulate_button(BTN_LEFT, WL_POINTER_BUTTON_STATE_RELEASED, 0);
  	simulating_pointer_from_touch = false;
  	pointer_touch_id = -1;
@@ -247,8 +324,8 @@ diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6XF3EY/mango-0.19.15
  
  	wl_list_for_each_safe(point, tmp, &server.touch_points, link) {
  		if (point->touch_protocol && point->surface)
-diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6XF3EY/mango-0.19.15/src/ipc/ipc.c /root/src/mango-src/mango-0.19.15/src/ipc/ipc.c
---- /tmp/mango-orig-6XF3EY/mango-0.19.15/src/ipc/ipc.c	2026-12-13 05:24:23.000000000 +0100
+diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-wGjlBM/mango-0.19.15/src/ipc/ipc.c /root/src/mango-src/mango-0.19.15/src/ipc/ipc.c
+--- /tmp/mango-orig-wGjlBM/mango-0.19.15/src/ipc/ipc.c	2026-12-13 05:24:23.000000000 +0100
 +++ /root/src/mango-src/mango-0.19.15/src/ipc/ipc.c	2026-12-14 22:42:01.537452870 +0100
 @@ -3,6 +3,7 @@
  #include "mango/common/server.h"
@@ -332,8 +409,8 @@ diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6XF3EY/mango-0.19.15
  	} else if (strncmp(cmd, "dispatch ", 9) == 0) {
  		char *dispatch_copy = strdup(cmd_raw + 9);
  		char *out = dispatch_copy, *ptr = dispatch_copy;
-diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6XF3EY/mango-0.19.15/src/main.c /root/src/mango-src/mango-0.19.15/src/main.c
---- /tmp/mango-orig-6XF3EY/mango-0.19.15/src/main.c	2026-12-13 05:24:23.000000000 +0100
+diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-wGjlBM/mango-0.19.15/src/main.c /root/src/mango-src/mango-0.19.15/src/main.c
+--- /tmp/mango-orig-wGjlBM/mango-0.19.15/src/main.c	2026-12-13 05:24:23.000000000 +0100
 +++ /root/src/mango-src/mango-0.19.15/src/main.c	2026-12-14 19:45:59.827999950 +0100
 @@ -28,6 +28,7 @@
  #include "mango/manage/misc.h"
@@ -472,8 +549,8 @@ diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6XF3EY/mango-0.19.15
  	server.drm_lease_manager =
  		wlr_drm_lease_v1_manager_create(server.display, server.backend);
  	if (server.drm_lease_manager) {
-diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6XF3EY/mango-0.19.15/src/manage/client.c /root/src/mango-src/mango-0.19.15/src/manage/client.c
---- /tmp/mango-orig-6XF3EY/mango-0.19.15/src/manage/client.c	2026-12-13 05:24:23.000000000 +0100
+diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-wGjlBM/mango-0.19.15/src/manage/client.c /root/src/mango-src/mango-0.19.15/src/manage/client.c
+--- /tmp/mango-orig-wGjlBM/mango-0.19.15/src/manage/client.c	2026-12-13 05:24:23.000000000 +0100
 +++ /root/src/mango-src/mango-0.19.15/src/manage/client.c	2026-12-14 22:37:33.131792769 +0100
 @@ -11,6 +11,7 @@
  #include "mango/ext-protocol/text-input.h"
@@ -491,8 +568,8 @@ diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6XF3EY/mango-0.19.15
  	client_tag_states_remove(c);
  	free(c);
  }
-diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6XF3EY/mango-0.19.15/src/manage/layer.c /root/src/mango-src/mango-0.19.15/src/manage/layer.c
---- /tmp/mango-orig-6XF3EY/mango-0.19.15/src/manage/layer.c	2026-12-13 05:24:23.000000000 +0100
+diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-wGjlBM/mango-0.19.15/src/manage/layer.c /root/src/mango-src/mango-0.19.15/src/manage/layer.c
+--- /tmp/mango-orig-wGjlBM/mango-0.19.15/src/manage/layer.c	2026-12-13 05:24:23.000000000 +0100
 +++ /root/src/mango-src/mango-0.19.15/src/manage/layer.c	2026-12-14 22:37:33.143792769 +0100
 @@ -1,6 +1,7 @@
  #include "mango/manage/layer.h"
@@ -662,8 +739,8 @@ diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6XF3EY/mango-0.19.15
  	l->being_unmapped = false;
 +	mango_update_kbd_pan();
  }
-diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-6XF3EY/mango-0.19.15/src/workspace_overview/workspace_overview.c /root/src/mango-src/mango-0.19.15/src/workspace_overview/workspace_overview.c
---- /tmp/mango-orig-6XF3EY/mango-0.19.15/src/workspace_overview/workspace_overview.c	2026-12-13 05:24:23.000000000 +0100
+diff -ruN '--exclude=build' '--exclude=*.o' /tmp/mango-orig-wGjlBM/mango-0.19.15/src/workspace_overview/workspace_overview.c /root/src/mango-src/mango-0.19.15/src/workspace_overview/workspace_overview.c
+--- /tmp/mango-orig-wGjlBM/mango-0.19.15/src/workspace_overview/workspace_overview.c	2026-12-13 05:24:23.000000000 +0100
 +++ /root/src/mango-src/mango-0.19.15/src/workspace_overview/workspace_overview.c	2026-12-14 19:45:59.807999950 +0100
 @@ -327,6 +327,7 @@
  		focus_client = client_focus_top(m);

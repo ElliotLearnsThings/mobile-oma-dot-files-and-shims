@@ -97,7 +97,33 @@ oma_hide_sandbox_banner() {
       'user_pref("toolkit.legacyUserProfileCustomizations.stylesheets", true);' '// <<< oma chrome' >> "$uj"
   done
 }
+oma_touch_prefs() {
+  ini="$HOME/.config/mozilla/firefox/profiles.ini"; [ -f "$ini" ] || return 0
+  sed -n 's/^Path=//p' "$ini" | while read -r rel; do
+    uj="$HOME/.config/mozilla/firefox/$rel/user.js"; [ -d "$(dirname "$uj")" ] || continue
+    [ -f "$uj" ] && sed -i '/^\/\/ >>> oma touch/,/^\/\/ <<< oma touch/d' "$uj"
+    cat >> "$uj" << 'JS'
+// >>> oma touch (managed by ~/.local/bin/ff)
+user_pref("dom.w3c_touch_events.enabled", 1);
+user_pref("dom.w3c_pointer_events.enabled", true);
+user_pref("layout.css.touch_action.enabled", true);
+user_pref("apz.allow_zooming", true);
+user_pref("apz.allow_double_tap_zooming", true);
+user_pref("apz.gtk.kinetic_scroll.enabled", true);
+user_pref("apz.overscroll.enabled", true);
+user_pref("apz.drag.enabled", true);
+user_pref("apz.drag.touch.enabled", true);
+user_pref("apz.pinch_lock.mode", 0);
+user_pref("dom.events.touch.coalescing.enabled", true);
+user_pref("nglayout.enable_drag_images", true);
+user_pref("ui.dragThresholdX", 6);
+user_pref("ui.dragThresholdY", 6);
+// <<< oma touch
+JS
+  done
+}
 oma_hide_sandbox_banner
+oma_touch_prefs
 # GPU prefs on the launcher (the system-wide layer makes that path zero-copy) and inside Hyprland (the driver's own Wayland
 # WSI into Hyprland's dmabuf import; the freezes seen in the home tile came from its failed direct path, not from this).
 # FF_SOFTWARE=1 forces software WebRender.
