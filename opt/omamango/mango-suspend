@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""mango-suspend [--close|--dry-run]: gracefully snapshot Mango session to disk and power off.
+
+Saves active workspace tag and open apps to ~/.cache/omamango/session-snapshot.json,
+flushes Wayland clients cleanly (so Firefox writes sessionstore to disk), then shuts down
+Mango and all session helpers (0% CPU, 0 MB RAM, 0 swap).
+
+Use --close to cleanly shut down without saving a resume snapshot.
+Use --dry-run to print the snapshot JSON without shutting down.
+"""
+import glob
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+DIR = os.path.join(HOME, ".cache", "omamango")
+SD = os.environ.get("OMA_STATE") or os.path.join(DIR, "state")
+RT = os.environ.get("XDG_RUNTIME_DIR", "/run/user/0")
+SNAP = os.path.join(DIR, "session-snapshot.json")
+os.makedirs(DIR, exist_ok=True)
+
+
+def find_mango_sock():
+    sig = os.environ.get("MANGO_INSTANCE_SIGNATURE")
+    if sig and os.path.exists(sig):
+        return sig
+    try:
+        mp = open(os.path.join(DIR, "pid")).read().strip()
+        p = os.path.join(RT, f"mango-{mp}.sock")
+        if os.path.exists(p):
+            return p
+    except OSError:
+        pass
+    socks = sorted(glob.glob(os.path.join(RT, "mango-*.sock")), key=os.path.getmtime)
+    return socks[-1] if socks else None
+
+
+def ipc(cmd, timeout=1.5):
+    sp = find_mango_sock()
+    if not sp:
+        return None
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(sp)
+        s.sendall((cmd + "\n").encode("utf-8"))
+        s.shutdown(socket.SHUT_WR)
+        chunks = []
+        while True:
+            b = s.recv(65536)
+            if not b:
+                break
+            chunks.append(b)
+        return json.loads(b"".join(chunks).decode("utf-8", errors="replace"))
+    except Exception:
+        return None
+    finally:
+        s.close()
+
+
+def read_proc_cmdline(pid):
+    try:
+        raw = open(f"/proc/{pid}/cmdline", "rb").read()
+        return [a.decode("utf-8", errors="replace") for a in raw.split(b"\0") if a]
+    except OSError:
+        return []
+
+
+def read_proc_cwd(pid):
+    try:
+        return os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        return HOME
+
+
+def launch_cmd_for(client):
+    appid = (client.get("appid") or "").strip()
+    pid = int(client.get("pid") or 0)
+    cmd = read_proc_cmdline(pid) if pid > 0 else []
+    low = appid.lower()
+
+    # Webapps (Firefox/Chromium webapp-launch wrappers)
+    if low.startswith("webapp-"):
+        name = appid[7:]
+        if name:
+            return ["/opt/omamango/webapps/webapp-launch", name], "webapp"
+
+    # Regular Firefox
+    if low in ("firefox", "org.mozilla.firefox", "firefox-esr"):
+        return [os.path.join(HOME, ".local", "bin", "ff")], "firefox"
+
+    # Chromium
+    if low in ("chromium", "google-chrome"):
+        return ["chromium"], "chromium"
+
+    # Inkpad
+    if low in ("mango-inkpad", "inkpad"):
+        return ["/opt/omamango/bin/mango-inkpad"], "app"
+
+    # Terminals (skip the first default autostart kitty/foot since config.conf starts one)
+    if low in ("kitty", "foot", "alacritty"):
+        cwd = read_proc_cwd(pid)
+        if low == "kitty":
+            return ["kitty", "--directory", cwd], "terminal"
+        if low == "foot":
+            return ["foot", "-D", cwd], "terminal"
+        return [low], "terminal"
+
+    # Generic fallback from /proc/<pid>/cmdline
+    if cmd and cmd[0] and not cmd[0].startswith("-"):
+        exe = cmd[0]
+        if os.path.basename(exe) in ("zathura", "btop", "yazi", "imv", "mpv", "spotify_player"):
+            return cmd[:6], "app"
+    return None, None
+
+
+def build_snapshot():
+    mons = ipc("get all-monitors") or {}
+    clients_data = ipc("get all-clients") or {}
+    active_tag = 1
+    for m in mons.get("monitors", []):
+        if m.get("active"):
+            for t in m.get("tags", []):
+                if t.get("is_active"):
+                    active_tag = int(t.get("index", 1))
+                    break
+            break
+
+    saved_clients = []
+    seen_keys = set()
+    skipped_autostart_term = False
+    has_firefox = False
+    client_pids = []
+
+    for c in clients_data.get("clients", []):
+        pid = int(c.get("pid") or 0)
+        if pid > 1:
+            client_pids.append(pid)
+        launch, kind = launch_cmd_for(c)
+        if not launch:
+            continue
+        tags = c.get("tags") or [1]
+        tag = int(tags[0]) if tags else 1
+        # config.conf exec_once already spawns 1 default terminal on tag 1
+        if kind == "terminal" and tag == 1 and not skipped_autostart_term:
+            skipped_autostart_term = True
+            continue
+        if kind == "firefox":
+            has_firefox = True
+        dedup_key = (kind, tuple(launch), tag) if kind in ("firefox", "webapp", "chromium") else None
+        if dedup_key and dedup_key in seen_keys:
+            continue
+        if dedup_key:
+            seen_keys.add(dedup_key)
+        saved_clients.append({
+            "appid": c.get("appid") or "",
+            "title": (c.get("title") or "")[:80],
+            "tag": tag,
+            "kind": kind,
+            "is_fullscreen": bool(c.get("is_fullscreen")),
+            "cmd": launch,
+        })
+
+    def rd(path, default=""):
+        try:
+            return open(path).read().strip()
+        except OSError:
+            return default
+
+    return {
+        "version": 1,
+        "saved_at": int(time.time()),
+        "owner": rd(os.path.join(DIR, "owner"), "tile") or "tile",
+        "active_tag": active_tag,
+        "kbd_mode": rd(os.path.join(SD, "kbd-mode"), "translucent"),
+        "barmode": rd(os.path.join(SD, "barmode"), "top").split()[0] if rd(os.path.join(SD, "barmode")) else "top",
+        "has_firefox": has_firefox,
+        "clients": saved_clients,
+        "_pids": sorted(set(client_pids)),
+    }
+
+
+def arm_firefox_resume_once():
+    """Ensure Firefox restores open tabs on next launch after clean suspend."""
+    ini = os.path.join(HOME, ".config", "mozilla", "firefox", "profiles.ini")
+    if not os.path.isfile(ini):
+        return
+    try:
+        for line in open(ini):
+            if line.startswith("Path="):
+                rel = line.split("=", 1)[1].strip()
+                pdir = os.path.join(HOME, ".config", "mozilla", "firefox", rel)
+                prefs = os.path.join(pdir, "prefs.js")
+                if os.path.isfile(prefs):
+                    txt = open(prefs).read()
+                    if 'browser.sessionstore.resume_session_once' not in txt:
+                        with open(prefs, "a") as f:
+                            f.write('\nuser_pref("browser.sessionstore.resume_session_once", true);\n')
+    except OSError:
+        pass
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def main():
+    args = sys.argv[1:]
+    dry_run = "--dry-run" in args
+    close_only = "--close" in args or "close" in args
+    detached = "--detached" in args
+
+    if dry_run:
+        snap = build_snapshot()
+        snap.pop("_pids", None)
+        print(json.dumps(snap, indent=2))
+        return
+
+    # Detach and scrub OMAMANGO_SESSION so mango-window stop cannot kill us mid-flight
+    if not detached:
+        env = os.environ.copy()
+        env.pop("OMAMANGO_SESSION", None)
+        cmd = [sys.executable, os.path.abspath(__file__), "--detached"] + args
+        subprocess.Popen(
+            cmd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+        return
+
+    import fcntl
+    lock_fd = open(os.path.join(DIR, "suspend.lock"), "w")
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return
+
+    snap = build_snapshot()
+    pids = snap.pop("_pids", [])
+
+    if close_only:
+        try:
+            os.unlink(SNAP)
+        except OSError:
+            pass
+        reason = "closed"
+    else:
+        tmp = SNAP + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(snap, f, indent=2)
+        os.replace(tmp, SNAP)
+        reason = "suspended"
+
+    with open(os.path.join(DIR, "log"), "a") as lf:
+        lf.write(f"{time.strftime('%F %T')} graceful {reason} (clients={len(snap['clients'])}, active_tag={snap['active_tag']})\n")
+
+    # Mark closed & stop-reason BEFORE tearing down so mango-tile never treats this as a crash
+    with open(os.path.join(DIR, "closed"), "w") as f:
+        f.write(reason + "\n")
+    with open(os.path.join(DIR, "stop-reason"), "w") as f:
+        f.write(reason + "\n")
+
+    # 1. Ask GUI clients (Firefox, webapps, etc.) to exit cleanly first so they flush disk state
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.monotonic() + 3.5
+    while pids and time.monotonic() < deadline:
+        pids = [p for p in pids if pid_alive(p)]
+        if not pids:
+            break
+        time.sleep(0.15)
+
+    # Now that Firefox has flushed prefs.js/sessionstore cleanly, arm one-shot session restore
+    if not close_only and snap.get("has_firefox"):
+        arm_firefox_resume_once()
+
+    # 2. Ask Mango compositor itself to quit cleanly via IPC
+    ipc("dispatch quit", timeout=1.5)
+    mp = 0
+    try:
+        mp = int(open(os.path.join(DIR, "pid")).read().strip())
+    except Exception:
+        pass
+    if mp > 1:
+        deadline = time.monotonic() + 2.5
+        while time.monotonic() < deadline and pid_alive(mp):
+            time.sleep(0.15)
+
+    # 3. Reap all remaining helpers (waybar, wvkbd, notif-daemon, swaybg, etc.) & stale sockets
+    subprocess.run(["/opt/omamango/mango-window", "stop"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    with open(os.path.join(DIR, "state"), "w") as f:
+        f.write("stopped\n")
+    with open(os.path.join(DIR, "last-exit"), "w") as f:
+        f.write(f"stopped:{reason}\n")
+
+    # Immediately update owl face & pwrtop so lock releases, suspended card shows, and return to home page 1
+    if not close_only:
+        subprocess.run(["owl-send", "mango.owl", "set", "mgOn", "false"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["owl-send", "mango.owl", "set", "goHome", "true"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for w in ("mango.owl", "30-pwrtop.owl"):
+        subprocess.Popen(["owl-send", w, "refresh"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+if __name__ == "__main__":
+    main()

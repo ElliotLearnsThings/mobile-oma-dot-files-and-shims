@@ -3,10 +3,10 @@ face "mango" {
   // Lifecycle flows handled cleanly:
   //   - cold start: waits for initial beat before auto-launching (no closed race)
   //   - fold/unfold or reload while running: re-attaches seamlessly via SIGUSR2 + nudge-frame
-  //   - crash / OOM: drops dead Terminal immediately, unlocks home, shows reason (no crash loop)
-  //   - hung / lost window: drops Terminal, unlocks home, offers one-tap recovery
+  //   - graceful suspend: saves snapshot to disk, shuts down (0 RAM/swap), jumps to home page 1,
+  //     and shows a suspended popup card with saved stats + tap-to-wake
+  //   - crash / OOM / hung / lost window: drops Terminal immediately, unlocks home, shows recovery
   //   - standalone window: never kills it silently; offers Attach Here or Restart Here
-  //   - closed / idle-paused: clean Start card with home unlocked
   meta { owl: 29 }
   let mc = "~/.local/share/fonts/Monocraft.ttf"
   // swipes and long presses are mango's while it runs; the launcher's chip at the top (or Back) lets go
@@ -21,9 +21,15 @@ face "mango" {
   state mode = "off"
   state reason = ""
   state autoTried = false
+  state goHome = false
   state tileCmd = "/opt/omamango/mango-tile"
   state t = 0
   state beatN = 0
+
+  when goHome {
+    goHome = false
+    launcher("page:1")
+  }
 
   every frame {
     t = t + dt
@@ -43,6 +49,7 @@ face "mango" {
     }
   }
 
+  source snap = file("~/.cache/omamango/session-snapshot.json") json
   source beat = cmd("/opt/omamango/mango-beat mango ${beatN}")
   on beat first {
     let parts = words(trim(value ?? ""))
@@ -61,11 +68,20 @@ face "mango" {
 
   let isErr = mode == "crashed" || mode == "hung" || mode == "nowin"
   let isWin = mode == "window"
+  let isSusp = (mode == "stopped" && reason == "suspended") || (closed && snap != null && snap.saved_at != null)
+  let snapClients = (snap != null && snap.clients != null) ? snap.clients : []
+  let snapCount = len(snapClients)
+  let snapNames = join(snapClients.map(c => c.appid != "" ? c.appid : "app"), ", ")
+  let snapTag = (snap != null && snap.active_tag != null) ? snap.active_tag : 1
+  let snapTime = (snap != null && snap.saved_at != null) ? fmtTime(snap.saved_at, "HH:mm") : ""
+  let snapMode = (snap != null && snap.kbd_mode != null) ? snap.kbd_mode : ""
+
   let subtitle = isErr
     ? (mode == "crashed" ? "crashed (${reason != "" ? reason : "unexpected exit"})"
       : mode == "hung" ? "session unresponsive"
       : "window lost (background process)")
     : isWin ? "running as a standalone window"
+    : isSusp ? "saved to disk · 0 RAM · power saving"
     : closed ? "closed from controls"
     : (mode == "stopped" && reason == "idle") ? "paused after idle timeout"
     : mode == "stopped" ? "stopped (${reason != "" ? reason : "clean"})"
@@ -83,7 +99,63 @@ face "mango" {
       }
     }
 
-    if !mgOn {
+    if !mgOn && isSusp {
+      Column {
+        fill: true
+        align: center
+        gap: 18
+        padding: [28, 28]
+        onTap: {
+          haptic()
+          closed = false
+          mode = "starting"
+          reason = ""
+          autoTried = true
+          tileCmd = "/opt/omamango/mango-tile"
+          mgOn = true
+        }
+        Box {
+          background: alpha(foreground, 0.06)
+          radius: 24 * corners
+          padding: [24, 24]
+          Column {
+            align: center
+            gap: 12
+            Text { font: mc; text: "󰤄  mango suspended"; style: title; color: accent }
+            Text { font: mc; text: "saved to disk · 0 RAM · power saving"; style: small; color: muted }
+            Text {
+              font: mc
+              text: "tag ${snapTag}  ·  ${snapCount} ${snapCount == 1 ? "app" : "apps"}${snapTime != "" ? "  ·  " + snapTime : ""}${snapMode != "" ? "  ·  kbd:" + snapMode : ""}"
+              style: small
+              color: foreground
+            }
+            if snapCount > 0 {
+              Text { font: mc; text: snapNames; style: small; color: muted; maxLines: 2 }
+            }
+            Box {
+              padding: [22, 12]
+              radius: 18 * corners
+              background: accent
+              Text { font: mc; text: "▶ tap to wake"; color: background; bold: true }
+            }
+          }
+        }
+        Box {
+          onTap: {
+            haptic("light")
+            closed = false
+            mode = "starting"
+            reason = ""
+            autoTried = true
+            tileCmd = "/opt/omamango/mango-tile fresh"
+            mgOn = true
+          }
+          Text { font: mc; text: "[ start fresh ]"; style: small; color: muted; padding: [12, 8] }
+        }
+      }
+    }
+
+    if !mgOn && !isSusp {
       Column {
         fill: true
         align: center
@@ -98,6 +170,7 @@ face "mango" {
             align: center
             Box {
               onTap: {
+                haptic()
                 closed = false
                 mode = "running"
                 reason = "tile"
@@ -109,6 +182,7 @@ face "mango" {
             }
             Box {
               onTap: {
+                haptic()
                 closed = false
                 mode = "starting"
                 reason = ""
@@ -124,6 +198,7 @@ face "mango" {
         if !isWin && ready {
           Box {
             onTap: {
+              haptic()
               closed = false
               mode = "starting"
               reason = ""

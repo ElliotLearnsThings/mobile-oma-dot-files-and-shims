@@ -62,7 +62,8 @@ else
     stopped)
       status="stopped"
       reason="${last#stopped:}"
-      [ -z "$reason" ] && reason="stopped" ;;
+      [ -z "$reason" ] && reason="stopped"
+      [ -f "$dir/session-snapshot.json" ] && reason="suspended" ;;
     running|starting)
       # Died without mango-tile updating state (e.g. SIGKILL to both foot & mango)
       echo crashed > "$dir/state"

@@ -187,8 +187,9 @@ echo "zen $(pgrep -f '^/opt/zen/zen( |$)' >/dev/null && echo up || echo down) $(
       Spacer { weight: 1 }
       Text { onTap: { run(mKeep ? "rm -f ~/.cache/omamango/keep" : "mkdir -p ~/.cache/omamango && touch ~/.cache/omamango/keep"); stTick = stTick + 1; haptic() }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: (mKeep) ? "■ " : "", color: green}, {text: "keep", color: (mKeep) ? green : accent}, {text: "]", color: dim}] }
       if mUp {
+        Text { onTap: { run("/opt/omamango/mango-suspend"); stTick = stTick + 1; haptic() }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: "susp", color: accent}, {text: "]", color: dim}] }
         Text { onTap: { run("/opt/omamango/mango-restart"); stTick = stTick + 1; haptic() }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: "restart", color: yellow}, {text: "]", color: dim}] }
-        Text { onTap: { run("mkdir -p ~/.cache/omamango && touch ~/.cache/omamango/closed; /opt/omamango/mango-window stop"); stTick = stTick + 1; haptic("strong") }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: "close", color: red}, {text: "]", color: dim}] }
+        Text { onTap: { run("/opt/omamango/mango-suspend --close"); stTick = stTick + 1; haptic("strong") }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: "close", color: red}, {text: "]", color: dim}] }
       }
       if !mUp && mClosed {
         Text { onTap: { run("rm -f ~/.cache/omamango/closed"); stTick = stTick + 1; haptic() }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: "allow start", color: green}, {text: "]", color: dim}] }

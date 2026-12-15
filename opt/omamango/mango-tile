@@ -163,6 +163,7 @@ fi
 # Clean slate for fresh tile session
 for f in kbd bar barvis topvis; do echo hidden > "$sd/$f"; done
 rm -f "$sd/kbd-auto-suppressed" "$dir/stop-reason" "$dir/last-exit"
+[ "$force_fresh" = 1 ] && rm -f "$dir/session-snapshot.json"
 touch "$dir/beat"
 echo tile > "$dir/owner"
 echo starting > "$dir/state"
@@ -188,6 +189,9 @@ setsid /opt/omamango/mango-idle-watch "$mp" </dev/null >/dev/null 2>&1 &
     if [ -S "$rt/mango-$mp.sock" ]; then
       echo running > "$dir/state"
       notify_widgets
+      if [ -f "$dir/session-snapshot.json" ] && [ -x /opt/omamango/mango-restore ]; then
+        MANGO_INSTANCE_SIGNATURE="$rt/mango-$mp.sock" setsid /opt/omamango/mango-restore </dev/null >/dev/null 2>&1 &
+      fi
       exit 0
     fi
     sleep 0.15

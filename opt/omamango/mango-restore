@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""mango-restore: restores open apps & workspace from ~/.cache/omamango/session-snapshot.json
+once Mango's IPC socket is ready after a graceful suspend. Consumes the snapshot file.
+"""
+import glob
+import json
+import os
+import shlex
+import socket
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+DIR = os.path.join(HOME, ".cache", "omamango")
+RT = os.environ.get("XDG_RUNTIME_DIR", "/run/user/0")
+SNAP = os.path.join(DIR, "session-snapshot.json")
+
+
+def find_sock():
+    sig = os.environ.get("MANGO_INSTANCE_SIGNATURE")
+    if sig and os.path.exists(sig):
+        return sig
+    try:
+        mp = open(os.path.join(DIR, "pid")).read().strip()
+        p = os.path.join(RT, f"mango-{mp}.sock")
+        if os.path.exists(p):
+            return p
+    except OSError:
+        pass
+    socks = sorted(glob.glob(os.path.join(RT, "mango-*.sock")), key=os.path.getmtime)
+    return socks[-1] if socks else None
+
+
+def ipc(cmd):
+    sp = find_sock()
+    if not sp:
+        return None
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(2.0)
+    try:
+        s.connect(sp)
+        s.sendall((cmd + "\n").encode("utf-8"))
+        s.shutdown(socket.SHUT_WR)
+        chunks = []
+        while True:
+            b = s.recv(65536)
+            if not b:
+                break
+            chunks.append(b)
+        return json.loads(b"".join(chunks).decode("utf-8", errors="replace"))
+    except Exception:
+        return None
+    finally:
+        s.close()
+
+
+def main():
+    if not os.path.isfile(SNAP):
+        return
+    try:
+        snap = json.load(open(SNAP))
+    except Exception:
+        try:
+            os.unlink(SNAP)
+        except OSError:
+            pass
+        return
+
+    # Consume snapshot atomically so a later restart won't double-restore
+    try:
+        os.unlink(SNAP)
+    except OSError:
+        pass
+
+    # Wait until Mango has an active output
+    for _ in range(40):
+        m = ipc("get all-monitors")
+        if m and any(x.get("active") for x in m.get("monitors", [])):
+            break
+        time.sleep(0.15)
+    else:
+        return
+
+    # Let config.conf exec_once settle briefly
+    time.sleep(0.7)
+
+    clients = snap.get("clients") or []
+    for c in clients:
+        cmd = c.get("cmd") or []
+        tag = int(c.get("tag") or 1)
+        if not cmd:
+            continue
+        ipc(f"dispatch view,{tag},0")
+        time.sleep(0.12)
+        cmdline = " ".join(shlex.quote(str(a)) for a in cmd)
+        ipc(f"dispatch spawn,{cmdline}")
+        time.sleep(0.35)
+
+    active_tag = int(snap.get("active_tag") or 1)
+    ipc(f"dispatch view,{active_tag},0")
+
+    with open(os.path.join(DIR, "log"), "a") as lf:
+        lf.write(f"{time.strftime('%F %T')} restored session snapshot ({len(clients)} apps, tag={active_tag})\n")
+
+
+if __name__ == "__main__":
+    main()
