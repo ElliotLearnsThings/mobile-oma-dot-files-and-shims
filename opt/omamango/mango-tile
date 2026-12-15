@@ -17,6 +17,43 @@ id=$(tr '\0' '\n' < /proc/$PPID/cmdline 2>/dev/null | sed -n 's/^--app-id=//p' |
 [ -z "$id" ] && echo "mango-tile: not in a Terminal tile; mango opens as its own window"
 [ -n "$id" ] && echo "$id" > "$dir/appid"
 
+# Auto-register any new omarchy.tile-N id in omalauncher style.toml so raw-touch,
+# no-long-press, edge-to-edge, and immersive NEVER break when tile IDs increment.
+ensure_style_appid() {
+  tid=$1
+  stf="$HOME/.config/omalauncher/style/style.toml"
+  [ -n "$tid" ] && [ -f "$stf" ] || return 0
+  # Fast check: skip python if all 4 keys already contain tid
+  missing=0
+  for k in raw-touch no-long-press edge-to-edge immersive; do
+    grep -Eq "^${k}[[:space:]]*=.*[\" ,]${tid}[\" ,]" "$stf" || { missing=1; break; }
+  done
+  [ "$missing" = 0 ] && return 0
+  python3 - "$stf" "$tid" << 'PY' 2>/dev/null || true
+import os, re, sys
+path, tid = sys.argv[1], sys.argv[2]
+txt = open(path).read()
+keys = ("raw-touch", "no-long-press", "edge-to-edge", "immersive")
+changed = False
+def repl(m):
+    global changed
+    key, val = m.group(1), m.group(2)
+    items = [x.strip() for x in val.split(",") if x.strip() and x.strip() != "none"]
+    if tid not in items and "all" not in items:
+        items.append(tid)
+        changed = True
+    return f'{key} = "{",".join(items)}"'
+for k in keys:
+    txt = re.sub(rf'^({re.escape(k)})\s*=\s*"([^"]*)"', repl, txt, flags=re.M)
+if changed:
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(txt)
+    os.replace(tmp, path)
+PY
+}
+[ -n "$id" ] && ensure_style_appid "$id"
+
 alive_pid() { [ -n "$1" ] && [ "$(cat "/proc/$1/comm" 2>/dev/null)" = mango ]; }
 
 sig_name() {

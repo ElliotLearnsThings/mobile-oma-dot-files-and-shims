@@ -3,8 +3,8 @@
 # Changes show on the phone within a second; errors.txt says what was ignored.
 
 version = 1
-theme = "kanagawa"
-background = "image-1797109807656.jpg"
+theme = "monolith-slate"
+background = "daily-20261214200549-b02e81.jpg"
 font = "GeistMono Nerd Font"
 
 [home]
@@ -27,8 +27,8 @@ font = "GeistMono Nerd Font"
 
 [window]
 frame-rate = 120
-raw-touch = "omarchy.tile-1,omarchy.tile-2,omarchy.tile-7,aquamarine,mango"
-no-long-press = "omarchy.tile-1,omarchy.tile-2,omarchy.tile-7,aquamarine,mango"
-edge-to-edge = "omarchy.tile-1,omarchy.tile-2,omarchy.tile-7,aquamarine,mango"
-immersive = "omarchy.tile-1,omarchy.tile-2,omarchy.tile-7,aquamarine,mango"
+raw-touch = "omarchy.tile-1,omarchy.tile-2,omarchy.tile-3,omarchy.tile-4,omarchy.tile-5,omarchy.tile-6,omarchy.tile-7,omarchy.tile-8,omarchy.tile-9,omarchy.tile-10,omarchy.tile-11,omarchy.tile-12,omarchy.tile-13,omarchy.tile-14,omarchy.tile-15,omarchy.tile-16,omarchy.tile-17,omarchy.tile-18,omarchy.tile-19,omarchy.tile-20,aquamarine,mango"
+no-long-press = "omarchy.tile-1,omarchy.tile-2,omarchy.tile-3,omarchy.tile-4,omarchy.tile-5,omarchy.tile-6,omarchy.tile-7,omarchy.tile-8,omarchy.tile-9,omarchy.tile-10,omarchy.tile-11,omarchy.tile-12,omarchy.tile-13,omarchy.tile-14,omarchy.tile-15,omarchy.tile-16,omarchy.tile-17,omarchy.tile-18,omarchy.tile-19,omarchy.tile-20,aquamarine,mango"
+edge-to-edge = "omarchy.tile-1,omarchy.tile-2,omarchy.tile-3,omarchy.tile-4,omarchy.tile-5,omarchy.tile-6,omarchy.tile-7,omarchy.tile-8,omarchy.tile-9,omarchy.tile-10,omarchy.tile-11,omarchy.tile-12,omarchy.tile-13,omarchy.tile-14,omarchy.tile-15,omarchy.tile-16,omarchy.tile-17,omarchy.tile-18,omarchy.tile-19,omarchy.tile-20,aquamarine,mango"
+immersive = "omarchy.tile-1,omarchy.tile-2,omarchy.tile-3,omarchy.tile-4,omarchy.tile-5,omarchy.tile-6,omarchy.tile-7,omarchy.tile-8,omarchy.tile-9,omarchy.tile-10,omarchy.tile-11,omarchy.tile-12,omarchy.tile-13,omarchy.tile-14,omarchy.tile-15,omarchy.tile-16,omarchy.tile-17,omarchy.tile-18,omarchy.tile-19,omarchy.tile-20,aquamarine,mango"
 open-on-tap = "all"
