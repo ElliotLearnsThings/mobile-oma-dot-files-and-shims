@@ -5,6 +5,8 @@ import glob
 import json
 import os
 import re
+import select
+import signal
 import socket
 import subprocess
 import sys
@@ -69,9 +71,9 @@ def ipc(cmd):
 def bar_mode():
     try:
         m = open(os.path.join(sd, "barmode")).read().split()[0]
-        return "compact" if m == "compact" else "top"
+        return "top" if m == "top" else "compact"
     except (OSError, IndexError):
-        return "top"
+        return "compact"
 
 
 def bar_file():
@@ -114,6 +116,8 @@ def bar_regions(mons, layers):
     if layer_names & OVERLAY_COVERING:
         return []
     mode = bar_mode()
+    if mode != "top" and NS in layer_names:
+        return []
     name = "topvis" if mode == "top" else "barvis"
     try:
         if open(os.path.join(sd, name)).read().strip() != "shown":
@@ -214,9 +218,34 @@ def update():
     return True
 
 
+def is_low_power():
+    try:
+        return open(os.path.join(sd, "low-power")).read().strip() == "on"
+    except OSError:
+        return False
+
+
 def main():
+    r_fd, w_fd = os.pipe()
+    os.set_blocking(r_fd, False)
+    os.set_blocking(w_fd, False)
+    signal.signal(signal.SIGUSR1, lambda *_: None)
+    signal.signal(signal.SIGUSR2, lambda *_: None)
+    signal.set_wakeup_fd(w_fd, warn_on_full_buffer=False)
+
+    def wait_or_wake(secs):
+        select.select([r_fd], [], [], secs)
+        try:
+            while os.read(r_fd, 64):
+                pass
+        except BlockingIOError:
+            pass
+
     fails = 0
     while True:
+        if is_low_power():
+            wait_or_wake(60.0)
+            continue
         ok = update()
         if ok:
             fails = 0
@@ -224,7 +253,7 @@ def main():
             fails += 1
             if fails >= 10:
                 sys.exit(0)
-        time.sleep(0.5)
+        wait_or_wake(0.5)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,92 @@
+# app-icons.toml: Nerd Font glyph per app, used for mako notifications and by
+# app-icon / app_icons.lookup().
+#
+# Each [[icon]] table has:
+#   match  a regex, searched (case-insensitively) against the app name AND the
+#          desktop-entry / app-id. Write \b around short words (\bzen\b) so
+#          they don't match inside other words.
+#   glyph  one Nerd Font character, written as the literal UTF-8 character
+#          (not an escape). The codepoint is in the comment above each entry.
+# The first [[icon]] whose match fits wins. New entries go at the top with
+# `app-icon add <regex> <glyph>`; to extend by hand, add a block above the others.
+# [default] is used when nothing matches (a bell).
+# After editing run `app-icon gen-mako` to refresh mako-icons.conf.
+
+# nf-md-email U+F01EE
+[[icon]]
+match = "mail|gmail|aerc|thunderbird"
+glyph = "󰇮"
+
+# nf-fa-comment U+F075
+[[icon]]
+match = "chat|whatsapp|signal|telegram|discord|slack|element|messages"
+glyph = ""
+
+# nf-fa-calendar U+F073
+[[icon]]
+match = "calendar"
+glyph = ""
+
+# nf-fa-firefox U+F269
+[[icon]]
+match = "\\b(firefox|chromium|zen|brave)\\b"
+glyph = ""
+
+# nf-oct-terminal U+F489
+[[icon]]
+match = "\\b(foot|kitty|alacritty|wezterm)\\b"
+glyph = ""
+
+# nf-fa-music U+F001
+[[icon]]
+match = "\\b(spotify|mpd|cliamp)\\b"
+glyph = ""
+
+# nf-fa-wrench U+F0AD
+[[icon]]
+match = "\\b(ci|build)\\b"
+glyph = ""
+
+# nf-fa-code U+F121
+[[icon]]
+match = "\\b(claude|ai)\\b"
+glyph = ""
+
+# nf-fa-folder U+F07B
+[[icon]]
+match = "files|nautilus|thunar|dolphin|nemo"
+glyph = ""
+
+# nf-fa-camera U+F030
+[[icon]]
+match = "camera"
+glyph = ""
+
+# nf-fa-phone U+F095
+[[icon]]
+match = "phone|dialer"
+glyph = ""
+
+# nf-fa-refresh U+F021
+[[icon]]
+match = "update|pacman|upgrade"
+glyph = ""
+
+# nf-fa-battery_full U+F240
+[[icon]]
+match = "battery"
+glyph = ""
+
+# nf-fa-github U+F09B
+[[icon]]
+match = "github"
+glyph = ""
+
+# nf-fa-sticky_note_o U+F249
+[[icon]]
+match = "notes|obsidian|joplin"
+glyph = ""
+
+# nf-fa-bell U+F0F3
+[default]
+glyph = ""

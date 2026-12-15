@@ -19,18 +19,19 @@ widget "pwrtop" {
 dh=~/.cache/omahypr
 ms=$(/opt/omamango/mango-window status 2>/dev/null)
 case "$ms" in running) m=up;; "running, no window") m=nowin;; hung) m=hung;; *) m=down;; esac
-echo "mango $m $(test -e $dm/keep && echo keep || echo -) $(test -e $dm/closed && echo closed || echo -) $(cat $dm/launch 2>/dev/null || echo new)"
+echo "mango $m $(test -e $dm/keep && echo keep || echo -) $(test -e $dm/closed && echo closed || echo -) $(cat $dm/launch 2>/dev/null || echo new) $(cat $dm/state/low-power 2>/dev/null || echo off)"
 h=$(pgrep -x Hyprland >/dev/null && echo up || echo down)
 echo "hypr $h $(test -e $dh/keep && echo keep || echo -) $(test -e $dh/closed && echo closed || echo -)"
 echo "tmux $(tmux has-session -t workspace 2>/dev/null && echo up || echo down)"
 echo "zen $(pgrep -f '^/opt/zen/zen( |$)' >/dev/null && echo up || echo down) $(test -e ~/.cache/omazen/keep && echo keep || echo -)"
 # ${stTick}""") every 30s
   let sl = lines(sess ?? "").map(l => words(l))
-  let ms = sl.find(x => x[0] == "mango") ?? ["mango", "down", "-", "-", "new"]
+  let ms = sl.find(x => x[0] == "mango") ?? ["mango", "down", "-", "-", "new", "off"]
   let mUp = ms[1] == "up" || ms[1] == "nowin" || ms[1] == "hung"
   let mKeep = ms[2] == "keep"
   let mClosed = ms[3] == "closed"
   let mResume = ms[4] == "resume"
+  let mEco = ms[5] == "on"
   let hs = sl.find(x => x[0] == "hypr") ?? ["hypr", "down", "-", "-"]
   let hUp = hs[1] == "up"
   let hKeep = hs[2] == "keep"
@@ -183,12 +184,13 @@ echo "zen $(pgrep -f '^/opt/zen/zen( |$)' >/dev/null && echo up || echo down) $(
       align: center
       height: 24
       Text { font: mono; fontSize: 11; width: 64; spans: [{text: mUp ? "● " : "○ ", color: mUp ? green : dim}, {text: "mango", color: foreground, bold: true}] }
-      Text { text: ms[1] == "up" ? "tile+app" : ms[1] == "hung" ? "hung!" : ms[1] == "nowin" ? "no win" : mClosed ? "closed" : "off"; font: mono; fontSize: 10; color: ms[1] == "hung" ? red : dim; width: 72; maxLines: 1 }
+      Text { text: ms[1] == "up" ? (mEco ? "low pwr" : "tile+app") : ms[1] == "hung" ? "hung!" : ms[1] == "nowin" ? "no win" : mClosed ? "closed" : "off"; font: mono; fontSize: 10; color: ms[1] == "hung" ? red : mEco ? green : dim; width: 64; maxLines: 1 }
       Spacer { weight: 1 }
       Text { onTap: { run(mKeep ? "rm -f ~/.cache/omamango/keep" : "mkdir -p ~/.cache/omamango && touch ~/.cache/omamango/keep"); stTick = stTick + 1; haptic() }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: (mKeep) ? "■ " : "", color: green}, {text: "keep", color: (mKeep) ? green : accent}, {text: "]", color: dim}] }
       if mUp {
+        Text { onTap: { run("/opt/omamango/mango-lowpower toggle"); stTick = stTick + 1; haptic() }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: (mEco) ? "■ " : "", color: green}, {text: "eco", color: (mEco) ? green : accent}, {text: "]", color: dim}] }
         Text { onTap: { run("/opt/omamango/mango-suspend"); stTick = stTick + 1; haptic() }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: "susp", color: accent}, {text: "]", color: dim}] }
-        Text { onTap: { run("/opt/omamango/mango-restart"); stTick = stTick + 1; haptic() }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: "restart", color: yellow}, {text: "]", color: dim}] }
+        Text { onTap: { run("/opt/omamango/mango-restart"); stTick = stTick + 1; haptic() }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: "rst", color: yellow}, {text: "]", color: dim}] }
         Text { onTap: { run("/opt/omamango/mango-suspend --close"); stTick = stTick + 1; haptic("strong") }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: "close", color: red}, {text: "]", color: dim}] }
       }
       if !mUp && mClosed {

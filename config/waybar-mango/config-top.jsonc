@@ -1,6 +1,7 @@
 // Mango port of /root/.config/waybar/config-top.jsonc: the Hyprland workspace/window modules are mango/workspaces and
 // mango/window (waybar's dwl/tags and dwl/window need the dwl protocol, which mangowm does not advertise);
-// the on-click commands are mmsg / the mango bar scripts. Generated from the Hyprland file.
+// the on-click commands are mmsg / the mango bar scripts.
+// Includes Z Fold unfolded landscape right-half hole-punch clearance (custom/punch-r) and tap-to-expand sys pills.
 {
   "layer": "top",
   "position": "top",
@@ -19,10 +20,9 @@
   ],
   "modules-right": [
     "custom/battery",
-    "cpu",
-    "memory",
-    "clock#date",
-    "clock",
+    "custom/sys",
+    "custom/clock",
+    "custom/punch-r",
     "custom/notif",
     "custom/compact",
     "custom/kbd",
@@ -30,28 +30,34 @@
     "custom/close"
   ],
   "custom/battery": {
-    "exec": "omalauncher battery | python3 -c 'import json,sys;b=json.load(sys.stdin);print((\"󰂄 \" if b[\"charging\"] else \"󰁹 \")+str(b[\"level\"])+\"%\")'",
-    "interval": 60,
-    "tooltip": false
+    "exec": "/opt/omamango/ui/bar-pill battery",
+    "return-type": "json",
+    "interval": 30,
+    "signal": 9,
+    "tooltip": false,
+    "on-click": "/opt/omamango/ui/bar-pill toggle battery"
   },
-  "cpu": {
-    "format": " {usage}%",
+  "custom/sys": {
+    "exec": "/opt/omamango/ui/bar-pill sys",
+    "return-type": "json",
     "interval": 5,
-    "tooltip": false
+    "signal": 10,
+    "tooltip": false,
+    "on-click": "/opt/omamango/ui/bar-pill toggle sys"
   },
-  "memory": {
-    "format": "󰍛 {used:0.1f}G",
-    "interval": 10,
-    "tooltip": false
+  "custom/clock": {
+    "exec": "/opt/omamango/ui/bar-pill clock",
+    "return-type": "json",
+    "interval": 15,
+    "signal": 11,
+    "tooltip": false,
+    "on-click": "/opt/omamango/ui/bar-pill toggle clock"
   },
-  "clock#date": {
-    "timezone": "Europe/Stockholm",
-    "format": " {:%a %b %d}",
-    "tooltip": false
-  },
-  "clock": {
-    "timezone": "Europe/Stockholm",
-    "format": " {:%H:%M}",
+  "custom/punch-r": {
+    "exec": "/opt/omamango/ui/bar-pill punch",
+    "return-type": "json",
+    "interval": "once",
+    "signal": 12,
     "tooltip": false
   },
   "custom/launcher": {
@@ -103,7 +109,16 @@
     "hide-vacant": false
   },
   "mango/window": {
-    "max-length": 40,
-    "separate-outputs": true
+    "max-length": 18,
+    "separate-outputs": true,
+    "rewrite": {
+      "(.*) — Mozilla Firefox": "$1",
+      "(.*) - Mozilla Firefox": "$1",
+      "(.*) - Chromium": "$1",
+      "(.*) - Google Chrome": "$1",
+      "(.*) - Visual Studio Code": "$1",
+      "(.*) — Zen Browser": "$1",
+      "(.*) - Zen Browser": "$1"
+    }
   }
 }

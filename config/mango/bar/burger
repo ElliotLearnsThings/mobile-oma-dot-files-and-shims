@@ -48,16 +48,33 @@ ev.connect("button-release-event", release)
 w.show_all()
 # out of the way while the on-screen keyboard is up (its ▼ key hides it again)
 from gi.repository import GLib
-import os
+import os, signal
 sd = os.environ.get("OMA_STATE") or os.path.expanduser("~/.cache/omamango/state")
 os.makedirs(sd, exist_ok=True)
 def rd(name, default):
     try: return open(os.path.join(sd, name)).read().split()[0]
     except (OSError, IndexError): return default
+timer_id = [0]
 def watch():
+    if rd("low-power", "off") == "on":
+        timer_id[0] = 0
+        return False
     # hidden while the on-screen keyboard is up, and in top mode (the top bar has its own button)
     up = rd("kbd", "hidden") == "shown" or rd("barmode", "top") != "compact"
     (w.hide if up else w.show_all)() if up == w.get_visible() else None
     return True
-GLib.timeout_add(300, watch)
+def start_watch():
+    if timer_id[0] == 0:
+        watch()
+        if rd("low-power", "off") != "on":
+            timer_id[0] = GLib.timeout_add(300, watch)
+    return True
+def pause_watch():
+    if timer_id[0] != 0:
+        GLib.source_remove(timer_id[0])
+        timer_id[0] = 0
+    return True
+GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, start_watch)
+GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR2, pause_watch)
+start_watch()
 Gtk.main()

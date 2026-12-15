@@ -57,17 +57,21 @@ def sock_path():
     return None
 
 
-def parse_profile(data):
+def parse_monitor(data):
     for m in data.get("monitors", []):
         if m.get("active"):
-            return "narrow" if int(m.get("width", 1224)) < NARROW_MAX_W else "wide"
-    return None
+            w = int(m.get("width", 1224))
+            h = int(m.get("height", 924))
+            profile = "narrow" if w < NARROW_MAX_W else "wide"
+            orient = "landscape" if (w >= NARROW_MAX_W and w > h) else "portrait"
+            return profile, orient
+    return None, None
 
 
-def get_profile_once():
+def get_monitor_once():
     sp = sock_path()
     if not sp:
-        return None, False
+        return None, None, False
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(1.5)
     try:
@@ -80,9 +84,10 @@ def get_profile_once():
             if not b:
                 break
             chunks.append(b)
-        return parse_profile(json.loads(b"".join(chunks).decode("utf-8", errors="replace"))), True
+        p, o = parse_monitor(json.loads(b"".join(chunks).decode("utf-8", errors="replace")))
+        return p, o, True
     except Exception:
-        return None, False
+        return None, None, False
     finally:
         s.close()
 
@@ -105,9 +110,9 @@ def open_watch_socket():
 def get_barmode():
     try:
         m = open(os.path.join(SD, "barmode")).read().split()[0]
-        return "compact" if m == "compact" else "top"
+        return "top" if m == "top" else "compact"
     except (OSError, IndexError):
-        return "top"
+        return "compact"
 
 
 def write_state(name, value):
@@ -118,11 +123,21 @@ def write_state(name, value):
         pass
 
 
-def ensure_waybar(want_key, current_key):
+def signal_waybar_punch():
+    if wb_proc is not None and wb_proc.poll() is None:
+        try:
+            os.kill(wb_proc.pid, signal.SIGRTMIN + 12)
+        except OSError:
+            pass
+
+
+def ensure_waybar(want_key, current_key, orient=None):
     global wb_proc
     alive = wb_proc is not None and wb_proc.poll() is None
     if want_key == current_key and alive:
-        return current_key
+        return current_key, False
+    if orient:
+        write_state("orient", orient)
     mode, profile = want_key.split("-", 1)
     if mode == "top":
         c = os.path.join(CFG, "config-top-portrait.jsonc" if profile == "narrow" else "config-top.jsonc")
@@ -135,23 +150,23 @@ def ensure_waybar(want_key, current_key):
         stderr=subprocess.DEVNULL,
     )
     write_state("waybar.pid", str(wb_proc.pid))
-    if mode == "top":
-        write_state("topvis", "shown")
-    else:
-        time.sleep(0.8)
-        subprocess.run(["/opt/omamango/mango-ui", "reset"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return want_key
+    write_state("topvis", "shown")
+    write_state("barvis", "shown")
+    write_state("bar", "shown")
+    return want_key, True
 
 
 def main():
-    profile, ok = get_profile_once()
+    profile, orient, ok = get_monitor_once()
     if not ok:
         sys.exit(0)
     current = None
+    last_orient = orient
     pending_profile = profile
+    pending_orient = orient
     pending_since = 0.0
     if profile:
-        current = ensure_waybar(f"{get_barmode()}-{profile}", current)
+        current, _ = ensure_waybar(f"{get_barmode()}-{profile}", current, orient=orient)
 
     ws = open_watch_socket()
     buf = b""
@@ -160,7 +175,7 @@ def main():
         if ws is None:
             ws = open_watch_socket()
             if ws is None:
-                p, ok = get_profile_once()
+                p, o, ok = get_monitor_once()
                 if not ok:
                     fails += 1
                     if fails >= 5:
@@ -168,8 +183,9 @@ def main():
                         sys.exit(0)
                 else:
                     fails = 0
-                    if p and p != pending_profile:
-                        pending_profile = p
+                    if (p and p != pending_profile) or (o and o != pending_orient):
+                        pending_profile = p or pending_profile
+                        pending_orient = o or pending_orient
                         pending_since = time.monotonic()
                 time.sleep(0.5)
                 continue
@@ -187,7 +203,7 @@ def main():
             if chunk == b"":
                 ws.close()
                 ws = None
-                _, ok = get_profile_once()
+                _, _, ok = get_monitor_once()
                 if not ok:
                     fails += 1
                     if fails >= 3:
@@ -203,21 +219,28 @@ def main():
                     if not line:
                         continue
                     try:
-                        p = parse_profile(json.loads(line.decode("utf-8", errors="replace")))
-                        if p and p != pending_profile:
-                            pending_profile = p
+                        p, o = parse_monitor(json.loads(line.decode("utf-8", errors="replace")))
+                        if (p and p != pending_profile) or (o and o != pending_orient):
+                            pending_profile = p or pending_profile
+                            pending_orient = o or pending_orient
                             pending_since = time.monotonic()
                     except Exception:
                         pass
 
-        # Apply profile change after short debounce so intermediate resize sizes settle first
+        # Apply profile/orientation change after short debounce so intermediate resize sizes settle first
         if pending_profile and (pending_since == 0.0 or (time.monotonic() - pending_since) >= DEBOUNCE_S):
             pending_since = 0.0
             profile = pending_profile
+            orient = pending_orient
 
         if profile:
             want = f"{get_barmode()}-{profile}"
-            current = ensure_waybar(want, current)
+            current, respawned = ensure_waybar(want, current, orient=orient)
+            if orient and orient != last_orient:
+                write_state("orient", orient)
+                last_orient = orient
+                if not respawned:
+                    signal_waybar_punch()
 
 
 if __name__ == "__main__":

@@ -178,7 +178,7 @@ def build_snapshot():
         "owner": rd(os.path.join(DIR, "owner"), "tile") or "tile",
         "active_tag": active_tag,
         "kbd_mode": rd(os.path.join(SD, "kbd-mode"), "translucent"),
-        "barmode": rd(os.path.join(SD, "barmode"), "top").split()[0] if rd(os.path.join(SD, "barmode")) else "top",
+        "barmode": rd(os.path.join(SD, "barmode"), "compact").split()[0] if rd(os.path.join(SD, "barmode")) else "compact",
         "has_firefox": has_firefox,
         "clients": saved_clients,
         "_pids": sorted(set(client_pids)),
@@ -307,6 +307,11 @@ def main():
 
     with open(os.path.join(DIR, "state"), "w") as f:
         f.write("stopped\n")
+    try:
+        with open(os.path.join(SD, "low-power"), "w") as f:
+            f.write("off\n")
+    except OSError:
+        pass
     with open(os.path.join(DIR, "last-exit"), "w") as f:
         f.write(f"stopped:{reason}\n")
 

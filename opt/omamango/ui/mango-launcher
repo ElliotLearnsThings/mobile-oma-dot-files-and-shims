@@ -29,6 +29,14 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("GtkLayerShell", "0.1")
 from gi.repository import Gtk, Gdk, GLib, GdkPixbuf, GtkLayerShell, Pango  # noqa: E402
 
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+try:
+    import agent_store
+    import agent_panel
+except Exception:
+    agent_store = None
+    agent_panel = None
+
 sys.path.insert(0, "/opt/omamango/notify")
 try:
     from app_icons import lookup as app_glyph_lookup
@@ -207,6 +215,11 @@ button.cat-pill.active {
 .empty-lbl {
   color: @muted;
   font-size: 14pt;
+}
+.hdr-title {
+  color: @fg_bright;
+  font-size: 14pt;
+  font-weight: bold;
 }
 scrollbar { opacity: 0; min-width: 0; min-height: 0; }
 """
@@ -446,6 +459,10 @@ class IconCache:
         self.cache = {}
 
     def get_widget(self, app, size=44):
+        if app.get("is_agent"):
+            lbl = Gtk.Label(label="󰧑" if app.get("agent") == "claude" else "󰚩")
+            lbl.get_style_context().add_class("glyph-badge" if size >= 44 else "glyph-badge-sm")
+            return lbl
         key = (app["icon"], size)
         pb = self.cache.get(key)
         if key not in self.cache:
@@ -496,7 +513,7 @@ class IconCache:
 
 
 class Launcher:
-    def __init__(self, start_search=False):
+    def __init__(self, start_search=False, start_agents=False):
         self.apps = load_apps()
         self.usage = load_usage()
         self.icons = IconCache()
@@ -506,6 +523,8 @@ class Launcher:
         self.cards = []
         self.closing = False
         self.start_search = start_search
+        self.mode = "agents" if (start_agents and agent_panel is not None) else "apps"
+        self._agent_counts = (0, 0, 0, 0)
 
         self.mon_w, self.mon_h = active_monitor_size()
         self.portrait = self.mon_w < self.mon_h
@@ -514,12 +533,13 @@ class Launcher:
 
         screen = Gdk.Screen.get_default()
         css = Gtk.CssProvider()
+        full_css = CSS + ("\n" + agent_panel.AGENT_CSS if agent_panel is not None else "")
         try:
             sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
             import theme_helper as _th
-            css.load_from_data(_th.load_themed_css(CSS))
+            css.load_from_data(_th.load_themed_css(full_css))
         except Exception:
-            css.load_from_data(CSS.encode("utf-8"))
+            css.load_from_data(full_css.encode("utf-8"))
         Gtk.StyleContext.add_provider_for_screen(
             screen, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         )
@@ -529,6 +549,7 @@ class Launcher:
         screen.connect("size-changed", lambda *_: GLib.idle_add(self._on_screen_resize))
         screen.connect("monitors-changed", lambda *_: GLib.idle_add(self._on_screen_resize))
         self.rebuild()
+        self._sync_mode_ui()
 
     def _layer_win(self, ns):
         w = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
@@ -628,15 +649,22 @@ class Launcher:
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         root.get_style_context().add_class("panel")
 
-        # Top Search Bar
+        # Top Bar (adaptive left stack for Apps search vs Agents header + shared action buttons)
         sbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         sbar.get_style_context().add_class("search-bar")
+
+        self.hdr_stack = Gtk.Stack()
+        self.hdr_stack.set_transition_type(Gtk.StackTransitionType.NONE)
+        self.hdr_stack.set_hexpand(True)
+
+        # Left page 1: Apps search
+        apps_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         sico = Gtk.Label(label="󰍉")
         sico.get_style_context().add_class("search-icon")
-        sbar.pack_start(sico, False, False, 0)
+        apps_hdr.pack_start(sico, False, False, 0)
 
         self.entry = Gtk.Entry()
-        self.entry.set_placeholder_text("Search apps or > command...")
+        self.entry.set_placeholder_text("Search apps, > cmd, or @ ask agent...")
         self.entry.get_style_context().add_class("search-input")
         self.entry.set_hexpand(True)
         self.entry.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.TOUCH_MASK)
@@ -644,13 +672,36 @@ class Launcher:
         self.entry.connect("activate", lambda *_: self.launch_selected())
         self.entry.connect("button-press-event", self._on_entry_tap)
         self.entry.connect("touch-event", self._on_entry_touch)
-        sbar.pack_start(self.entry, True, True, 0)
+        apps_hdr.pack_start(self.entry, True, True, 0)
 
         self.clear_btn = Gtk.Button(label="󰅖")
         self.clear_btn.get_style_context().add_class("icon-btn")
         self.clear_btn.connect("clicked", lambda *_: (self.entry.set_text(""), self.entry.grab_focus()))
         self.clear_btn.set_no_show_all(True)
-        sbar.pack_start(self.clear_btn, False, False, 0)
+        apps_hdr.pack_start(self.clear_btn, False, False, 0)
+        self.hdr_stack.add_named(apps_hdr, "apps")
+
+        # Left page 2: Agents header
+        agents_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        apps_back = Gtk.Button(label="󰀻 Apps")
+        apps_back.get_style_context().add_class("icon-btn")
+        apps_back.connect("clicked", lambda *_: self.set_mode("apps"))
+        agents_hdr.pack_start(apps_back, False, False, 0)
+        ag_title = Gtk.Label(label="Detached Agents")
+        ag_title.set_xalign(0)
+        ag_title.get_style_context().add_class("hdr-title")
+        agents_hdr.pack_start(ag_title, True, True, 4)
+        self.hdr_stack.add_named(agents_hdr, "agents")
+
+        sbar.pack_start(self.hdr_stack, True, True, 0)
+
+        self.agent_btn = None
+        if agent_panel is not None:
+            self.agent_btn = Gtk.Button(label="󰚩")
+            self.agent_btn.set_tooltip_text("Detached Agents (agy / claude)")
+            self.agent_btn.get_style_context().add_class("agent-top-btn")
+            self.agent_btn.connect("clicked", self._on_agent_btn)
+            sbar.pack_start(self.agent_btn, False, False, 0)
 
         kbd_btn = Gtk.Button(label="󰌌")
         kbd_btn.get_style_context().add_class("icon-btn")
@@ -664,6 +715,14 @@ class Launcher:
         sbar.pack_start(close_btn, False, False, 0)
 
         root.pack_start(sbar, False, False, 0)
+
+        # Body stack: Apps vs Agents
+        self.body_stack = Gtk.Stack()
+        self.body_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.body_stack.set_transition_duration(90)
+        self.body_stack.set_vexpand(True)
+
+        apps_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
 
         # Category pills bar
         cat_scroll = Gtk.ScrolledWindow()
@@ -683,7 +742,7 @@ class Launcher:
         self.count_lbl.get_style_context().add_class("count-lbl")
         cat_row.pack_end(self.count_lbl, False, False, 6)
         cat_scroll.add(cat_row)
-        root.pack_start(cat_scroll, False, False, 0)
+        apps_body.pack_start(cat_scroll, False, False, 0)
 
         # Main scrollable results area
         self.scroll = Gtk.ScrolledWindow()
@@ -693,10 +752,74 @@ class Launcher:
         self.scroll.set_vexpand(True)
         self.content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         self.scroll.add(self.content)
-        root.pack_start(self.scroll, True, True, 0)
+        apps_body.pack_start(self.scroll, True, True, 0)
+        self.body_stack.add_named(apps_body, "apps")
+
+        self.agent_panel = None
+        if agent_panel is not None:
+            self.agent_panel = agent_panel.AgentPanel(
+                on_close_launcher=self.close,
+                on_request_resize=self._resize_for_kbd,
+                on_counts_changed=self._on_agent_counts,
+            )
+            self.body_stack.add_named(self.agent_panel, "agents")
+
+        root.pack_start(self.body_stack, True, True, 0)
 
         win.add(root)
         return win
+
+    def _on_agent_counts(self, working, unread, error, settled):
+        self._agent_counts = (working, unread, error, settled)
+        self._update_agent_btn()
+
+    def _update_agent_btn(self):
+        if self.agent_btn is None:
+            return
+        working, unread, error, _settled = self._agent_counts
+        n = working + unread + error
+        self.agent_btn.set_label(f"󰚩 {n}" if n > 0 else "󰚩")
+        ctx = self.agent_btn.get_style_context()
+        for cls in ("mode-active", "has-working", "has-new"):
+            ctx.remove_class(cls)
+        if self.mode == "agents":
+            ctx.add_class("mode-active")
+        elif working > 0:
+            ctx.add_class("has-working")
+        elif unread > 0 or error > 0:
+            ctx.add_class("has-new")
+
+    def _sync_mode_ui(self):
+        self.hdr_stack.set_visible_child_name(self.mode)
+        self.body_stack.set_visible_child_name(self.mode)
+        self._update_agent_btn()
+
+    def set_mode(self, mode, prefill=""):
+        if mode == "agents" and self.agent_panel is None:
+            return
+        if self.mode == "agents" and mode != "agents" and self.agent_panel is not None:
+            self.agent_panel.finalize_viewed_thread()
+        self.mode = mode
+        self._sync_mode_ui()
+        if mode == "agents" and self.agent_panel is not None:
+            self.agent_panel.reload(force=True)
+            if prefill:
+                self.agent_panel.prefill_prompt(prefill, focus=True)
+            else:
+                self.agent_panel.focus_composer()
+        else:
+            self.entry.grab_focus()
+
+    def _on_agent_btn(self, _btn):
+        if self.mode == "agents":
+            self.set_mode("apps")
+            return
+        q = self.entry.get_text().strip()
+        if q.startswith("@"):
+            q = q[1:].strip()
+        if q:
+            self.entry.set_text("")
+        self.set_mode("agents", prefill=q)
 
     def _resize_for_kbd(self):
         self._apply_geometry()
@@ -741,6 +864,47 @@ class Launcher:
 
     def _filtered_apps(self):
         q = self.entry.get_text().strip()
+        if q.startswith("@") and agent_store is not None:
+            prompt = q[1:].strip()
+            if prompt:
+                ag = "agy"
+                body = prompt
+                low = prompt.lower()
+                if low.startswith("claude "):
+                    ag = "claude"
+                    body = prompt[7:].strip()
+                elif low.startswith("agy "):
+                    ag = "agy"
+                    body = prompt[4:].strip()
+                elif self.agent_panel is not None:
+                    ag = self.agent_panel.selected_agent
+                if body:
+                    other = "claude" if ag == "agy" else "agy"
+                    return [
+                        {
+                            "id": "__ask_agent__",
+                            "name": f"Ask {ag}: {body}",
+                            "generic": f"Start detached {ag} agent thread",
+                            "exec": body,
+                            "agent": ag,
+                            "terminal": False,
+                            "icon": "",
+                            "buckets": [],
+                            "is_agent": True,
+                        },
+                        {
+                            "id": "__ask_agent_alt__",
+                            "name": f"Ask {other}: {body}",
+                            "generic": f"Start detached {other} agent thread",
+                            "exec": body,
+                            "agent": other,
+                            "terminal": False,
+                            "icon": "",
+                            "buckets": [],
+                            "is_agent": True,
+                        },
+                    ]
+            return []
         if q.startswith(">"):
             cmd = q[1:].strip()
             if cmd:
@@ -873,8 +1037,12 @@ class Launcher:
     def _on_key(self, _win, ev):
         kv = ev.keyval
         if kv == Gdk.KEY_Escape:
+            if self.mode == "agents" and self.agent_panel is not None and self.agent_panel.handle_escape():
+                return True
             self.close()
             return True
+        if self.mode == "agents":
+            return False
         if kv in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
             self.launch_selected()
             return True
@@ -902,6 +1070,13 @@ class Launcher:
 
     def launch(self, app):
         if self.closing:
+            return
+        if app.get("is_agent") and agent_store is not None:
+            agent_store.create_thread(app.get("agent", "agy"), app["exec"])
+            self.entry.set_text("")
+            subprocess.Popen(["/root/.config/mango/bar/kbd-set", "hide"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.set_mode("agents")
             return
         if not app.get("is_cmd"):
             bump_usage(app["id"])
@@ -942,7 +1117,13 @@ class Launcher:
     def open(self):
         self.backdrop.show_all()
         self.win.show_all()
-        self.entry.grab_focus()
+        self._sync_mode_ui()
+        if self.agent_panel is not None:
+            self.agent_panel.start_polling()
+        if self.mode == "agents" and self.agent_panel is not None:
+            self.agent_panel.focus_composer()
+        else:
+            self.entry.grab_focus()
         self._last_kbd = kbd_is_shown()
         self._kbd_timer = GLib.timeout_add(180, self._poll_kbd)
         if self.start_search:
@@ -954,6 +1135,12 @@ class Launcher:
         if self.closing:
             return
         self.closing = True
+        if self.agent_panel is not None:
+            try:
+                self.agent_panel.finalize_viewed_thread()
+                self.agent_panel.stop_polling()
+            except Exception:
+                pass
         if self._kbd_timer:
             GLib.source_remove(self._kbd_timer)
             self._kbd_timer = 0
@@ -985,7 +1172,7 @@ def start_detached(mode):
 def main():
     ap = argparse.ArgumentParser(prog=NAME)
     ap.add_argument("command", nargs="?", default="toggle",
-                    choices=["toggle", "show", "search", "hide", "status"])
+                    choices=["toggle", "show", "search", "agents", "hide", "status"])
     ap.add_argument("--no-fork", action="store_true")
     args = ap.parse_args()
 
@@ -1011,7 +1198,7 @@ def main():
         return 0
 
     write_pid(os.getpid())
-    app = Launcher(start_search=(args.command == "search"))
+    app = Launcher(start_search=(args.command == "search"), start_agents=(args.command == "agents"))
     for sig in (signal.SIGTERM, signal.SIGINT):
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, lambda: (app.close(), GLib.SOURCE_CONTINUE)[1])
     app.open()

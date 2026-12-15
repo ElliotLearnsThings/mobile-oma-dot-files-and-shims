@@ -9,6 +9,7 @@ face "inkpad" {
   //            two fingers pan and pinch to zoom (a flick glides on, less the more the pinch zoomed, and zoom
   //            eases back inside its limits);
   //            the − 100% + chip zooms in steps, its % fits the drawing or goes back to 100%, all eased;
+  //            the chip's padlock locks zoom (two fingers still pan without changing zoom);
   //            ↶ takes back your last stroke. Every stroke is saved as it's drawn.
   //   ⇪        export: PNG (to Pictures/Inkpad, at 1–3×), PDF or SVG (to Documents/Inkpad/exports), on paper,
   //            white, dark or no background; save or share. In ≡ on the bar, ⇪ in the no-distraction pill.
@@ -67,12 +68,15 @@ face "inkpad" {
   state chunks = []                    // [{b: [x0,y0,x1,y1], s: [...]}] up to 200 strokes/chunk (no 1000-stroke list cap)
   state chunksV = 0                    // ensures open pad reloads into chunks after hot-reload
   state cur = []
+  state curIds = []                    // segment ids committed mid-stroke for long words (undone together by ↶)
+  state curCont = false                // true once the active stroke has auto-split a segment
   state smPt = null                    // running EMA-smoothed pen position while drawing
-  state mine = []                      // ids drawn here this time, newest last, for ↶
+  state mine = []                      // undo stack: [[id, ...], ...] newest last, for ↶
   state panX = 0
   state panY = 0
   state panning = false
   state zoom = 1                       // drawing units → screen: strokes are stored unzoomed
+  state zoomLocked = false persist     // lock the pad's zoom (two fingers still pan)
   state aZ = 1                         // where an eased zoom/pan is heading
   state aX = 0
   state aY = 0
@@ -109,6 +113,8 @@ face "inkpad" {
   state fbText = ""
   state swX = 0                        // how far a finger moved over the PDF: sideways swipes make it big or small
   state swY = 0
+  state pdfBack = ""                   // where fullscreen PDF returns to on swipe-to-close ("pad" or "split")
+  state pdfSlide = 0                   // horizontal drag offset while swiping to close fullscreen PDF
 
   // ── results of commands ──
   state loadOut = null
@@ -209,7 +215,7 @@ face "inkpad" {
     }
   }
   on padP first {
-    chunks = []; chunksV = 1; cur = []; smPt = null; sel = []; mine = []; panX = 0; panY = 0; zoom = 1; anim = false; glide = false
+    chunks = []; chunksV = 1; cur = []; curIds = []; curCont = false; smPt = null; sel = []; mine = []; panX = 0; panY = 0; zoom = 1; anim = false; glide = false
     if padP != "" { loadOut = run("${ink} load ${sh(padP)}") }
   }
   when padP != "" && chunksV == 0 {
@@ -583,9 +589,9 @@ face "inkpad" {
         onTap: {
           let u = last(mine)
           if u != null {
-            chunks = chunks.map(ch => merge(ch, {s: ch.s.filter(s => s.id != u)})).filter(ch => len(ch.s) > 0)
+            chunks = chunks.map(ch => merge(ch, {s: ch.s.filter(s => !contains(u, s.id))})).filter(ch => len(ch.s) > 0)
             mine = remove(mine, -1)
-            run("${ink} del ${sh(padP)} ${u}")
+            run("${ink} del ${sh(padP)} ${sh(join(u, ","))}")
           }
         }
         ToolBtn { glyph: "↶"; on: false }
@@ -665,51 +671,85 @@ face "inkpad" {
     if panning && lastMid != null { prevPan = lastMid } else if prevPan != null { prevPan = null }
   }
 
-  // − 100% +: steps zoom around the pad's middle; % fits the drawing, or goes back to 100%
+  // − 100% + 🔒: steps zoom around the pad's middle; % fits the drawing, or goes back to 100%; padlock locks zoom
   component ZoomChip() {
+    let showStep = !zoomLocked && (!zen || abs(zoom - 1) > 0.005 || anim)
     Row {
       gap: 0
       align: center
       radius: 14
-      padding: [2, 4]
-      background: alpha(background, 0.8)
+      padding: [4, 3]
+      background: alpha(background, (zen && !showStep && !zoomLocked) ? 0.65 : 0.8)
       border: 1
-      borderColor: alpha(foreground, 0.1)
-      Text {
-        text: "−"; font: mono; fontSize: 15; padding: [10, 4]; color: muted
-        onTap: {
-          let bz = anim ? aZ : zoom
-          let nz = clamp(bz / 1.25, minZ, maxZ)
-          aX = padW / 2 - (padW / 2 - (anim ? aX : panX)) / bz * nz
-          aY = padH / 2 - (padH / 2 - (anim ? aY : panY)) / bz * nz
-          aZ = nz; anim = true; glide = false
+      borderColor: zoomLocked ? alpha(accent, 0.45) : alpha(foreground, 0.1)
+      if showStep {
+        Text {
+          text: "−"; font: mono; fontSize: 15; padding: [10, 4]; color: muted
+          onTap: {
+            let bz = anim ? aZ : zoom
+            let nz = clamp(bz / 1.25, minZ, maxZ)
+            aX = padW / 2 - (padW / 2 - (anim ? aX : panX)) / bz * nz
+            aY = padH / 2 - (padH / 2 - (anim ? aY : panY)) / bz * nz
+            aZ = nz; anim = true; glide = false
+          }
         }
       }
       Text {
-        text: "${round(zoom * 100)}%"; font: mono; style: small; padding: [6, 4]; align: center; width: 52
+        text: "${round(zoom * 100)}%"; font: mono; style: small; padding: [6, 4]; align: center; width: 48; color: zoomLocked ? accent : foreground
         onTap: {
-          glide = false
-          if abs(zoom - 1) < 0.01 && inkBB != null {
-            aZ = fitZ
-            aX = padW / 2 - (inkBB[0] + inkBB[2]) / 2 * fitZ
-            aY = padH / 2 - (inkBB[1] + inkBB[3]) / 2 * fitZ
-          } else {
-            aX = padW / 2 - (padW / 2 - panX) / zoom
-            aY = padH / 2 - (padH / 2 - panY) / zoom
-            aZ = 1
+          if !zoomLocked {
+            glide = false
+            if abs(zoom - 1) < 0.01 && inkBB != null {
+              aZ = fitZ
+              aX = padW / 2 - (inkBB[0] + inkBB[2]) / 2 * fitZ
+              aY = padH / 2 - (inkBB[1] + inkBB[3]) / 2 * fitZ
+            } else {
+              aX = padW / 2 - (padW / 2 - panX) / zoom
+              aY = padH / 2 - (padH / 2 - panY) / zoom
+              aZ = 1
+            }
+            anim = true
+            haptic("light")
           }
-          anim = true
+        }
+      }
+      if showStep {
+        Text {
+          text: "+"; font: mono; fontSize: 15; padding: [10, 4]; color: muted
+          onTap: {
+            let bz = anim ? aZ : zoom
+            let nz = clamp(bz * 1.25, minZ, maxZ)
+            aX = padW / 2 - (padW / 2 - (anim ? aX : panX)) / bz * nz
+            aY = padH / 2 - (padH / 2 - (anim ? aY : panY)) / bz * nz
+            aZ = nz; anim = true; glide = false
+          }
+        }
+      }
+      Box {
+        width: 28
+        height: 26
+        radius: 10
+        align: center
+        background: zoomLocked ? accent : transparent
+        onTap: {
+          zoomLocked = !zoomLocked
+          if zoomLocked { anim = false }
           haptic("light")
         }
-      }
-      Text {
-        text: "+"; font: mono; fontSize: 15; padding: [10, 4]; color: muted
-        onTap: {
-          let bz = anim ? aZ : zoom
-          let nz = clamp(bz * 1.25, minZ, maxZ)
-          aX = padW / 2 - (padW / 2 - (anim ? aX : panX)) / bz * nz
-          aY = padH / 2 - (padH / 2 - (anim ? aY : panY)) / bz * nz
-          aZ = nz; anim = true; glide = false
+        Canvas {
+          width: 14
+          height: 14
+          let fg = zoomLocked ? background : muted
+          if zoomLocked {
+            arc(7, 4.5, 2.5, 270, 180, stroke: fg, width: 1.4, cap: round)
+            line(4.5, 4.5, 4.5, 6.8, stroke: fg, width: 1.4, cap: round)
+            line(9.5, 4.5, 9.5, 6.8, stroke: fg, width: 1.4, cap: round)
+          } else {
+            arc(7, 3.8, 2.5, 270, 145, stroke: fg, width: 1.4, cap: round)
+            line(4.5, 3.8, 4.5, 6.8, stroke: fg, width: 1.4, cap: round)
+          }
+          rect(2.8, 6.8, 8.4, 6, radius: 1.5, stroke: fg, width: 1.4)
+          circle(7, 9.8, 0.9, fill: fg)
         }
       }
     }
@@ -757,7 +797,7 @@ face "inkpad" {
             let cum = len(rc) > m ? drop(rc, 1) : rc
             let tot = last(cum) ?? 0
             let br = penW * 0.5
-            let tS = min(tot * 0.16, penW * 2.4)
+            let tS = curCont ? 0 : min(tot * 0.16, penW * 2.4)
             let tE = min(tot * 0.42, penW * 9.5)
             let rr = (m < 2 || tot <= 0.4) ? [] : range(m).map(i => br * clamp(1.08 - 0.038 * ((i == 0 ? segs[1] : segs[i]) + (i == m - 1 ? segs[i] : segs[i + 1])) * 0.5, 0.80, 1.06) * min(tS > 0.01 && cum[i] < tS ? 0.58 + 0.42 * pow(cum[i] / tS, 2) * (3 - 2 * cum[i] / tS) : 1, tE > 0.01 && tot - cum[i] < tE ? 0.14 + 0.86 * (1 - pow(1 - (tot - cum[i]) / tE, 2)) : 1))
             let rads = len(rr) == 0 ? [] : range(m).map(i => (i == 0 || i == m - 1) ? rr[i] : 0.25 * rr[i - 1] + 0.5 * rr[i] + 0.25 * rr[i + 1])
@@ -774,7 +814,7 @@ face "inkpad" {
             let o = len(ts) == 0 ? null : sCap + ls + eCap + reverse(rs)
             let b = reduce(pts, (bb, q) => [min(bb[0], q[0]), min(bb[1], q[1]), max(bb[2], q[0]), max(bb[3], q[1])], [99999, 99999, -99999, -99999])
             let sid = random(1000000000)
-            let saved = {id: sid, c: pen, w: penW, p: pts, b: b}
+            let saved = curCont ? {id: sid, c: pen, w: penW, p: pts, b: b, ts: false} : {id: sid, c: pen, w: penW, p: pts, b: b}
             let st = merge(saved, {o: o})
             let nC = len(chunks)
             if nC == 0 || len(chunks[nC - 1].s) >= 200 {
@@ -783,9 +823,11 @@ face "inkpad" {
               let lc = chunks[nC - 1]
               chunks = set(chunks, nC - 1, {b: [min(lc.b[0], b[0]), min(lc.b[1], b[1]), max(lc.b[2], b[2]), max(lc.b[3], b[3])], s: lc.s + [st]})
             }
-            mine = (len(mine) >= 200 ? drop(mine, 1) : mine) + [sid]
+            mine = (len(mine) >= 200 ? drop(mine, 1) : mine) + [curIds + [sid]]
             toast = ""
             run("${ink} add ${sh(padP)} ${sh(toJson(saved))}")
+          } else if len(curIds) > 0 {
+            mine = (len(mine) >= 200 ? drop(mine, 1) : mine) + [curIds]
           }
           if tool == "erase" && len(erased) > 0 {
             let gone = erased
@@ -827,25 +869,48 @@ face "inkpad" {
               if abs(vX) + abs(vY) > 200 { glide = true }
             }
           }
-          cur = []; smPt = null; erased = []; panning = false; lastMid = null; lastDist = 0; down = false; eraserAt = null; twoMoved = 0
+          cur = []; curIds = []; curCont = false; smPt = null; erased = []; panning = false; lastMid = null; lastDist = 0; down = false; eraserAt = null; twoMoved = 0
           selMoving = false; selBox = null; selDX = 0; selDY = 0
         } else if n >= 2 {
+          // if a long word is already underway when a second touch (e.g. palm) hits, keep it instead of cancelling
+          if tool == "pen" && !panning && (len(cur) > 15 || curCont) {
+            if len(cur) > 0 {
+              let pts = cur
+              let b = reduce(pts, (bb, q) => [min(bb[0], q[0]), min(bb[1], q[1]), max(bb[2], q[0]), max(bb[3], q[1])], [99999, 99999, -99999, -99999])
+              let sid = random(1000000000)
+              let saved = curCont ? {id: sid, c: pen, w: penW, p: pts, b: b, ts: false} : {id: sid, c: pen, w: penW, p: pts, b: b}
+              let st = merge(saved, {o: null})
+              let nC = len(chunks)
+              if nC == 0 || len(chunks[nC - 1].s) >= 200 {
+                chunks = chunks + [{b: b, s: [st]}]
+              } else {
+                let lc = chunks[nC - 1]
+                chunks = set(chunks, nC - 1, {b: [min(lc.b[0], b[0]), min(lc.b[1], b[1]), max(lc.b[2], b[2]), max(lc.b[3], b[3])], s: lc.s + [st]})
+              }
+              mine = (len(mine) >= 200 ? drop(mine, 1) : mine) + [curIds + [sid]]
+              run("${ink} add ${sh(padP)} ${sh(toJson(saved))}")
+            } else if len(curIds) > 0 {
+              mine = (len(mine) >= 200 ? drop(mine, 1) : mine) + [curIds]
+            }
+          }
           let mx = (touches[0].x + touches[1].x) / 2
           let my = (touches[0].y + touches[1].y) / 2
           let d = max(sqrt(pow(touches[0].x - touches[1].x, 2) + pow(touches[0].y - touches[1].y, 2)), 1)
           if !panning { anim = false; glide = false; vX = 0; vY = 0; pinchZ0 = zoom }
           if lastMid != null {
             // the point under the fingers stays under them as they move apart or together
-            let nz = lastDist > 0 ? clamp(zoom * d / lastDist, minZ * 0.6, maxZ * 1.4) : zoom
+            let nz = (!zoomLocked && lastDist > 0) ? clamp(zoom * d / lastDist, minZ * 0.6, maxZ * 1.4) : zoom
             panX = mx - (lastMid[0] - panX) / zoom * nz
             panY = my - (lastMid[1] - panY) / zoom * nz
             zoom = nz
-            twoMoved = twoMoved + abs(mx - lastMid[0]) + abs(my - lastMid[1]) + abs(d - lastDist)
+            twoMoved = twoMoved + abs(mx - lastMid[0]) + abs(my - lastMid[1]) + (zoomLocked ? 0 : abs(d - lastDist))
           }
           lastMid = [mx, my]
           lastDist = d
           panning = true
           cur = []
+          curIds = []
+          curCont = false
           smPt = null
           selBox = null
           selMoving = false
@@ -862,7 +927,30 @@ face "inkpad" {
             let rx = round(sx, 1)
             let ry = round(sy, 1)
             let lp = last(cur)
-            if len(cur) < 400 && (lp == null || abs(rx - lp[0]) + abs(ry - lp[1]) > 1.5 / zoom) { cur = cur + [[rx, ry]] }
+            if lp == null || abs(rx - lp[0]) + abs(ry - lp[1]) > 1.5 / zoom {
+              if len(cur) >= 320 {
+                // seamlessly split long continuous words into chained segments (no 400-pt cap, stays under Owl's 1000-item limit)
+                let pts = cur
+                let b = reduce(pts, (bb, q) => [min(bb[0], q[0]), min(bb[1], q[1]), max(bb[2], q[0]), max(bb[3], q[1])], [99999, 99999, -99999, -99999])
+                let sid = random(1000000000)
+                let saved = curCont ? {id: sid, c: pen, w: penW, p: pts, b: b, ts: false, te: false} : {id: sid, c: pen, w: penW, p: pts, b: b, te: false}
+                let st = merge(saved, {o: null})
+                let nC = len(chunks)
+                if nC == 0 || len(chunks[nC - 1].s) >= 200 {
+                  chunks = chunks + [{b: b, s: [st]}]
+                } else {
+                  let lc = chunks[nC - 1]
+                  chunks = set(chunks, nC - 1, {b: [min(lc.b[0], b[0]), min(lc.b[1], b[1]), max(lc.b[2], b[2]), max(lc.b[3], b[3])], s: lc.s + [st]})
+                }
+                curIds = curIds + [sid]
+                curCont = true
+                toast = ""
+                run("${ink} add ${sh(padP)} ${sh(toJson(saved))}")
+                cur = [lp, [rx, ry]]
+              } else {
+                cur = cur + [[rx, ry]]
+              }
+            }
           } else if tool == "erase" {
             eraserAt = [t.x, t.y]
             let hid = flatten(chunks.filter(ch => px > ch.b[0] - ez && px < ch.b[2] + ez && py > ch.b[1] - ez && py < ch.b[3] + ez).map(ch => ch.s.filter(s => px > s.b[0] - ez && px < s.b[2] + ez && py > s.b[1] - ez && py < s.b[3] + ez && any(s.p, q => abs(q[0] - px) < ez && abs(q[1] - py) < ez)).map(s => s.id)))
@@ -930,7 +1018,7 @@ face "inkpad" {
       }
       if eraserAt != null { circle(eraserAt[0], eraserAt[1], er, stroke: alpha(foreground, 0.6), width: 1.5) }
       if strokeCount == 0 && len(cur) == 0 {
-        text("draw here · two fingers pan and pinch · tap with two for full screen", width / 2, height / 2, align: center, color: alpha(foreground, 0.3), size: 13)
+        text(zoomLocked ? "draw here · two fingers pan (zoom locked) · tap with two for full screen" : "draw here · two fingers pan and pinch · tap with two for full screen", width / 2, height / 2, align: center, color: alpha(foreground, 0.3), size: 13)
       }
     }
   }
@@ -980,8 +1068,9 @@ face "inkpad" {
                 width: 200
                 Text { text: "⇪ export image…"; padding: 10; onTap: menu = "export" }
                 Text { text: "show folder"; padding: 10; onTap: { menu = ""; run("omarchy-files ${sh(join(remove(split(padP, "/"), -1), "/"))}") } }
-                Text { text: "zoom to fit"; padding: 10; onTap: { menu = ""; if inkBB != null { aZ = fitZ; aX = padW / 2 - (inkBB[0] + inkBB[2]) / 2 * fitZ; aY = padH / 2 - (inkBB[1] + inkBB[3]) / 2 * fitZ; anim = true; glide = false } } }
-                Text { text: "back to the middle"; padding: 10; onTap: { menu = ""; aZ = 1; aX = 0; aY = 0; anim = true; glide = false } }
+                Text { text: "zoom to fit"; padding: 10; color: zoomLocked ? muted : foreground; onTap: { menu = ""; if zoomLocked { toast = "zoom is locked" } else if inkBB != null { aZ = fitZ; aX = padW / 2 - (inkBB[0] + inkBB[2]) / 2 * fitZ; aY = padH / 2 - (inkBB[1] + inkBB[3]) / 2 * fitZ; anim = true; glide = false } } }
+                Text { text: "back to the middle"; padding: 10; onTap: { menu = ""; aZ = zoomLocked ? zoom : 1; aX = 0; aY = 0; anim = true; glide = false } }
+                Text { text: zoomLocked ? "unlock zoom" : "lock zoom"; padding: 10; color: zoomLocked ? accent : foreground; onTap: { menu = ""; zoomLocked = !zoomLocked; if zoomLocked { anim = false }; haptic("light") } }
                 Text { text: "clear page (hold)"; padding: 10; color: red; onLongPress: { menu = ""; chunks = []; mine = []; sel = []; run("${ink} clear ${sh(padP)}") } }
                 Text { text: "delete drawing…"; padding: 10; color: red; onTap: { menu = ""; delTarget = padP } }
               }
@@ -999,7 +1088,7 @@ face "inkpad" {
         fill: width
         align: bottomStart
         Pad { }
-        if !zen || abs(zoom - 1) > 0.005 || anim { Box { padding: 8; ZoomChip { } } }
+        Box { padding: 8; ZoomChip { } }
       }
     }
   }
@@ -1022,28 +1111,48 @@ face "inkpad" {
           fill: true
           clip: true
           onPress: {
-            swX = 0; swY = 0
+            swX = 0; swY = 0; pdfSlide = 0
             if pgl {
               pgl = false; pgV = 0
               if pdfP != "" { let here = pdfP; let at = pdfPg; pdfPos = pdfPos.filter(x => x.p != here) + [{p: here, g: at}] }
             }
           }
-          onDrag: { swX = swX + dx; swY = swY + dy; pdfPg = clamp(curPg - dy / ph, 0, pgMax) }
+          onDrag: {
+            swX = swX + dx
+            swY = swY + dy
+            let horiz = abs(swX) > 16 && abs(swX) > 1.5 * abs(swY)
+            if eff == "pdf" && padP != "" && horiz && (pdfBack == "pad" || swX < 0) {
+              pdfSlide = swX
+            } else {
+              pdfSlide = 0
+              pdfPg = clamp(curPg - dy / ph, 0, pgMax)
+            }
+          }
           onDragEnd: {
             if pdfP != "" {
               let here = pdfP
               let at = pdfPg
               pdfPos = pdfPos.filter(x => x.p != here) + [{p: here, g: at}]
             }
-            if swX > 90 && abs(swX) > 2 * abs(swY) { mode = "pdf"; pgV = 0; haptic() }
-            else if swX < -90 && abs(swX) > 2 * abs(swY) { if eff == "pdf" && padP != "" { mode = "split"; ratio = (ratio < 0.16 || ratio > 0.86) ? 0.55 : ratio; haptic() } pgV = 0 }
-            else if abs(vy) > 300 { pgV = -vy / ph; pgl = true }
+            let horiz = abs(swX) > 1.6 * abs(swY)
+            if eff == "pdf" && padP != "" && pdfBack == "pad" && horiz && (abs(swX) > 85 || abs(vx) > 900) {
+              mode = "pad"; pdfBack = ""; pgV = 0; pdfSlide = 0; haptic("light")
+            } else if eff != "pdf" && swX > 90 && horiz {
+              pdfBack = eff; mode = "pdf"; pgV = 0; pdfSlide = 0; haptic()
+            } else if eff == "pdf" && padP != "" && (swX < -90 || vx < -900) && horiz {
+              mode = pdfBack == "pad" ? "pad" : "split"
+              if mode == "split" { ratio = (ratio < 0.16 || ratio > 0.86) ? 0.55 : ratio }
+              pdfBack = ""; pgV = 0; pdfSlide = 0; haptic()
+            } else {
+              pdfSlide = 0
+              if abs(vy) > 300 && !horiz { pgV = -vy / ph; pgl = true }
+            }
           }
           let cw = max(width - 2 * pdfMx, 40)
           let ch = cw * pdfInfo.aspect
           let step = ch + 8
           for i in range(pgI, min(pdfReady, pgI + pgSpan)) {
-            image("${pdfDir}/p-${i + 1}.png", pdfMx, pdfMx + (i - curPg) * step, cw, ch)
+            image("${pdfDir}/p-${i + 1}.png", pdfMx + pdfSlide, pdfMx + (i - curPg) * step, cw, ch)
           }
         }
         if pdfReady < pdfInfo.n { Text { text: "rendering page ${pdfReady + 1} of ${pdfInfo.n}…"; style: small; color: muted; padding: 6; background: alpha(background, 0.7); radius: 6 } }
@@ -1261,9 +1370,9 @@ face "inkpad" {
             }
             Spacer { weight: 1 }
             if showModes {
-              Box { onTap: mode = "pdf"; ToolBtn { glyph: "▤"; on: eff == "pdf" } }
-              Box { onTap: mode = "split"; ToolBtn { glyph: wide ? "◫" : "⬒"; on: eff == "split" } }
-              Box { onTap: mode = "pad"; ToolBtn { glyph: "✎"; on: eff == "pad" } }
+              Box { onTap: { if eff != "pdf" { pdfBack = eff }; mode = "pdf" }; ToolBtn { glyph: "▤"; on: eff == "pdf" } }
+              Box { onTap: { pdfBack = ""; mode = "split" }; ToolBtn { glyph: wide ? "◫" : "⬒"; on: eff == "split" } }
+              Box { onTap: { pdfBack = ""; mode = "pad" }; ToolBtn { glyph: "✎"; on: eff == "pad" } }
             }
             Box { onTap: voiceOn = !voiceOn; ToolBtn { glyph: voiceOn ? "♪" : "♩"; on: voiceOn } }
             Box { onTap: speech("toggle"); ToolBtn { glyph: fbBusy ? "…" : "●"; on: said.listening } }
@@ -1307,7 +1416,7 @@ face "inkpad" {
               fill: true
               gap: 0
               Box { weight: 1; fill: width; PdfPane { } }
-              if padP != "" { Peek { label: "✎ ${padTab.n} · drag up"; atEnd: true } }
+              if padP != "" { Peek { label: pdfBack == "pad" ? "✎ ${padTab.n} · swipe to close" : "✎ ${padTab.n} · drag up"; atEnd: true } }
             }
           }
           // no-distraction mode: the tools as a slim rail on the right side (the top stays clear for the
@@ -1417,12 +1526,21 @@ face "inkpad" {
                 Column {
                   offset: [fullW - 262, 56]
                   width: 200
-                  gap: 4
+                  gap: 6
                   padding: [12, 8]
                   radius: 12
                   background: alpha(background, 0.92)
                   Text { text: "cover the wallpaper ${round(zenA * 100)}%"; style: small; color: muted }
                   Slider { value: zenA * 100; min: 30; max: 100; step: 5; live: true; onChange: zenA = value / 100 }
+                  if eff != "pdf" {
+                    Row {
+                      align: center
+                      padding: [0, 2]
+                      onTap: { zoomLocked = !zoomLocked; if zoomLocked { anim = false }; haptic("light") }
+                      Text { text: "lock zoom (${round(zoom * 100)}%)"; style: small; color: zoomLocked ? accent : foreground; weight: 1 }
+                      Chip { label: zoomLocked ? "on" : "off"; on: zoomLocked }
+                    }
+                  }
                 }
             }
               Column {
@@ -1435,6 +1553,26 @@ face "inkpad" {
                 border: 1
                 borderColor: alpha(foreground, 0.12)
                 Box { onTap: menu = menu == "zenTabs" ? "" : "zenTabs"; ToolBtn { glyph: "☰"; on: menu == "zenTabs" } }
+                if eff != "pdf" {
+                  Box {
+                    onTap: {
+                      menu = ""
+                      if pdfP != "" { pdfBack = eff; mode = "pdf"; haptic("light") }
+                      else { fxExts = "pdf"; fxOpen = true }
+                    }
+                    Text { text: "▤"; font: mono; fontSize: 16; align: center; width: 34; padding: [0, 5]; radius: 8 * corners; color: pdfP != "" ? blue : muted; background: transparent }
+                  }
+                } else if padP != "" {
+                  Box {
+                    onTap: {
+                      menu = ""
+                      mode = pdfBack == "split" ? "split" : "pad"
+                      pdfBack = ""
+                      haptic("light")
+                    }
+                    Text { text: "✎"; font: mono; fontSize: 16; align: center; width: 34; padding: [0, 5]; radius: 8 * corners; color: accent; background: transparent }
+                  }
+                }
                 Box { width: 20; height: 1; background: alpha(foreground, 0.15) }
                 if eff != "pdf" {
                   Box { onTap: { tool = "pen"; sel = [] }; ToolBtn { glyph: "✎"; on: tool == "pen" } }
@@ -1444,9 +1582,9 @@ face "inkpad" {
                     onTap: {
                       let u = last(mine)
                       if u != null {
-                        chunks = chunks.map(ch => merge(ch, {s: ch.s.filter(s => s.id != u)})).filter(ch => len(ch.s) > 0)
+                        chunks = chunks.map(ch => merge(ch, {s: ch.s.filter(s => !contains(u, s.id))})).filter(ch => len(ch.s) > 0)
                         mine = remove(mine, -1)
-                        run("${ink} del ${sh(padP)} ${u}")
+                        run("${ink} del ${sh(padP)} ${sh(join(u, ","))}")
                       }
                     }
                     ToolBtn { glyph: "↶"; on: false }

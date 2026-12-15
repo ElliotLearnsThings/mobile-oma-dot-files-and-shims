@@ -561,6 +561,8 @@ window#waybar.empty #window {{
 }}
 
 #custom-battery,
+#custom-sys,
+#custom-clock,
 #cpu,
 #memory,
 #clock,
@@ -576,11 +578,65 @@ window#waybar.empty #window {{
   border-radius: 13px;
   padding: 0 13px;
   margin-left: 5px;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
 }}
 
 #custom-battery {{
   color: {green};
   border-color: {rgba(green, 0.28)};
+  padding: 0 11px;
+}}
+
+#custom-battery.charging {{
+  color: {bgreen};
+  border-color: {rgba(green, 0.55)};
+}}
+
+#custom-battery.low {{
+  color: {yellow};
+  border-color: {rgba(yellow, 0.45)};
+}}
+
+#custom-battery.critical {{
+  color: {red};
+  border-color: {rgba(red, 0.65)};
+  background: {rgba(red, 0.16)};
+  font-weight: 700;
+}}
+
+#custom-battery.expanded {{
+  padding: 0 12px;
+}}
+
+#custom-sys {{
+  color: {blue};
+  border-color: {rgba(blue, 0.28)};
+  padding: 0 11px;
+}}
+
+#custom-sys.med {{
+  color: {yellow};
+  border-color: {rgba(yellow, 0.45)};
+}}
+
+#custom-sys.high {{
+  color: {red};
+  border-color: {rgba(red, 0.60)};
+  background: {rgba(red, 0.14)};
+}}
+
+#custom-sys.expanded {{
+  padding: 0 12px;
+}}
+
+#custom-clock {{
+  color: {bfg};
+  font-weight: 700;
+  padding: 0 12px;
+}}
+
+#custom-clock.expanded {{
+  border-color: {rgba(acc, 0.38)};
 }}
 
 #cpu {{
@@ -631,6 +687,9 @@ window#waybar.empty #window {{
   padding: 0 11px;
 }}
 
+#custom-battery:hover,
+#custom-sys:hover,
+#custom-clock:hover,
 #custom-notif:hover,
 #custom-top:hover,
 #custom-compact:hover,
@@ -643,13 +702,25 @@ window#waybar.empty #window {{
   background: {rgba(red, 0.22)};
 }}
 
-/* Fold cover-screen hole-punch spacer + compact portrait bar spacing */
+/* Fold cover-screen hole-punch spacer + unfolded landscape right-half hole-punch spacer */
 #custom-punch {{
   min-width: 48px;
   background: transparent;
   border: none;
   padding: 0;
   margin: 0;
+}}
+
+#custom-punch-r {{
+  min-width: 0;
+  background: transparent;
+  border: none;
+  padding: 0;
+  margin: 0;
+}}
+
+#custom-punch-r.active {{
+  min-width: 120px;
 }}
 
 window#waybar.portrait #custom-launcher {{
@@ -668,6 +739,7 @@ window#waybar.portrait #clock {{
 
 window#waybar.portrait #custom-battery,
 window#waybar.portrait #custom-notif,
+window#waybar.portrait #custom-top,
 window#waybar.portrait #custom-compact,
 window#waybar.portrait #custom-kbd,
 window#waybar.portrait #custom-full,

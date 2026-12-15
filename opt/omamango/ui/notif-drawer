@@ -92,6 +92,8 @@ button.small { min-height: 42px; min-width: 48px; font-size: 11pt; padding: 0 14
 button.action { min-width: 48px; min-height: 48px; font-size: 16pt; border-radius: 14px; background-color: @surface; }
 button.action-current-on { background-color: alpha(@blue, 0.22); color: @blue; border-color: @blue; }
 button.close-pill { color: @red; border-color: alpha(@red, 0.28); }
+button.power-eco { background-color: alpha(@green, 0.20); color: @green; border-color: alpha(@green, 0.45); font-weight: bold; }
+button.power-eco.eco-on { background-color: @green; color: @bg_darker; border-color: @green; font-weight: bold; }
 button.power-suspend { background-color: alpha(@blue, 0.20); color: @blue; border-color: alpha(@blue, 0.45); font-weight: bold; }
 button.power-restart { background-color: alpha(@accent, 0.20); color: @accent; border-color: alpha(@accent, 0.45); font-weight: bold; }
 button.power-close { background-color: alpha(@red, 0.18); color: @red; border-color: alpha(@red, 0.45); font-weight: bold; }
@@ -623,34 +625,45 @@ class Drawer:
         self.search_revealer.add(search_row)
         root.pack_start(self.search_revealer, False, False, 0)
 
-        # Collapsible session power bar: Suspend (save state to disk + stop), Restart, Shutdown
+        # Collapsible session power bar (2x2 touch grid): Low Power, Suspend, Restart, Shutdown
         self.power_revealer = Gtk.Revealer()
         self.power_revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_DOWN)
         self.power_revealer.set_transition_duration(120)
         self.power_revealer.set_reveal_child(False)
-        power_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        power_grid = Gtk.Grid()
+        power_grid.set_row_spacing(8)
+        power_grid.set_column_spacing(8)
+        power_grid.set_column_homogeneous(True)
+
+        self.eco_btn = Gtk.Button(label='󰌪  Low Power')
+        self.eco_btn.set_hexpand(True)
+        self.eco_btn.set_tooltip_text('Toggle low power mode (pauses rendering & apps without closing; auto-wakes on touch)')
+        self.eco_btn.get_style_context().add_class('power-eco')
+        self.eco_btn.connect('clicked', self.on_toggle_low_power)
+        power_grid.attach(self.eco_btn, 0, 0, 1, 1)
+
         susp_b = Gtk.Button(label='󰤄  Suspend')
         susp_b.set_hexpand(True)
         susp_b.set_tooltip_text('Save session state to disk & shut down Mango (zero RAM/swap)')
         susp_b.get_style_context().add_class('power-suspend')
         susp_b.connect('clicked', self.on_power_action, ['/opt/omamango/mango-suspend'])
-        power_row.pack_start(susp_b, True, True, 0)
+        power_grid.attach(susp_b, 1, 0, 1, 1)
 
         rest_b = Gtk.Button(label='󰜉  Restart')
         rest_b.set_hexpand(True)
         rest_b.set_tooltip_text('Gracefully restart base Mango session')
         rest_b.get_style_context().add_class('power-restart')
         rest_b.connect('clicked', self.on_power_action, ['/opt/omamango/mango-restart'])
-        power_row.pack_start(rest_b, True, True, 0)
+        power_grid.attach(rest_b, 0, 1, 1, 1)
 
         shut_b = Gtk.Button(label='⏻  Shutdown')
         shut_b.set_hexpand(True)
         shut_b.set_tooltip_text('Cleanly shut down Mango without saving snapshot')
         shut_b.get_style_context().add_class('power-close')
         shut_b.connect('clicked', self.on_power_action, ['/opt/omamango/mango-suspend', '--close'])
-        power_row.pack_start(shut_b, True, True, 0)
+        power_grid.attach(shut_b, 1, 1, 1, 1)
 
-        self.power_revealer.add(power_row)
+        self.power_revealer.add(power_grid)
         root.pack_start(self.power_revealer, False, False, 0)
 
         root.pack_start(self.build_tabs(), False, False, 0)
@@ -704,7 +717,7 @@ class Drawer:
         header.pack_end(self.dnd_btn, False, False, 0)
 
         self.power_btn = Gtk.ToggleButton(label='󰐥')
-        self.power_btn.set_tooltip_text('Session controls: Suspend / Restart / Shutdown')
+        self.power_btn.set_tooltip_text('Session controls: Low Power / Suspend / Restart / Shutdown')
         self.power_btn.connect('toggled', self.on_toggle_power_bar)
         header.pack_end(self.power_btn, False, False, 0)
 
@@ -750,9 +763,35 @@ class Drawer:
             self.theme_panel.stop_polling()
             self.stack.set_visible_child_name('search' if self.query() else self.tab)
 
+    def _low_power_is_on(self):
+        sd = os.environ.get('OMA_STATE') or os.path.expanduser('~/.cache/omamango/state')
+        try:
+            return open(os.path.join(sd, 'low-power')).read().strip() == 'on'
+        except OSError:
+            return False
+
+    def _sync_eco_btn(self):
+        if not hasattr(self, 'eco_btn'):
+            return
+        on = self._low_power_is_on()
+        ctx = self.eco_btn.get_style_context()
+        if on:
+            ctx.add_class('eco-on')
+            self.eco_btn.set_label('󰌪  Low Power: ON')
+        else:
+            ctx.remove_class('eco-on')
+            self.eco_btn.set_label('󰌪  Low Power')
+
     def on_toggle_power_bar(self, btn):
         if hasattr(self, 'power_revealer'):
+            if btn.get_active():
+                self._sync_eco_btn()
             self.power_revealer.set_reveal_child(btn.get_active())
+
+    def on_toggle_low_power(self, _btn):
+        on = self._low_power_is_on()
+        cmd = ['/opt/omamango/mango-lowpower', 'off'] if on else ['/opt/omamango/mango-lowpower', 'on', '--delay', '160']
+        self.on_power_action(_btn, cmd)
 
     def on_power_action(self, _btn, cmd):
         if hasattr(self, 'power_btn'):
@@ -1244,6 +1283,15 @@ def run_foreground(use_backdrop):
     if cur and cur != os.getpid():
         print('%s: already open (pid %d)' % (NAME, cur))
         return 0
+    # Top-edge swipe opens the drawer directly from libomagbm-wlr; if Mango was in
+    # Low Power mode, auto-wake it so touch wake works and the drawer renders cleanly.
+    sd = os.environ.get('OMA_STATE') or os.path.expanduser('~/.cache/omamango/state')
+    try:
+        if open(os.path.join(sd, 'low-power')).read().strip() == 'on':
+            subprocess.run(['/opt/omamango/mango-lowpower', 'wake'],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
+    except Exception:
+        pass
     write_pid(os.getpid())
     try:
         app = Drawer(use_backdrop)

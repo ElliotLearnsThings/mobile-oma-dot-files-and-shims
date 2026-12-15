@@ -1,21 +1,21 @@
 #!/bin/sh
-# Waybar mode: top (normal top bar, always visible, reserves space) or compact (the phone-friendly bar
-# at the bottom, hidden until ☰). State: $OMA_STATE (default ~/.cache/omamango/state)/barmode "<mode> <epoch>"; default top.
-# The first run copies the mode chosen under Hyprland (~/.cache/omahypr/barmode) once, so it carries over.
-#   barmode [status]            print the current mode
-#   barmode top|compact|toggle  switch (bar-manager restarts waybar within half a second)
-#   barmode auto on|off|status  whether any keyboard input switches compact -> top (default on)
+# Waybar position mode: compact/bottom (bottom bar, always visible, reserves space; DEFAULT)
+# or top (top bar, always visible, reserves space). Neither mode collapses behind ☰.
+# State: $OMA_STATE (default ~/.cache/omamango/state)/barmode "<mode> <epoch>"; default compact (bottom).
+#   barmode [status]                   print the current mode (compact|top)
+#   barmode top|bottom|compact|toggle  switch (bar-manager restarts waybar within half a second)
+#   barmode auto on|off|status         legacy auto-switch flag
 d="${OMA_STATE:-$HOME/.cache/omamango/state}"; mkdir -p "$d"; f=$d/barmode
-[ -e "$f" ] || [ ! -f "$HOME/.cache/omahypr/barmode" ] || cp "$HOME/.cache/omahypr/barmode" "$f"
-cur() { read m t 2>/dev/null < "$f"; case $m in compact) echo compact;; *) echo top;; esac; }   # (redirect order: no error before the file exists)
+cur() { read m t 2>/dev/null < "$f"; case $m in top) echo top;; *) echo compact;; esac; }
 set_mode() { echo "$1 $(date +%s)" > "$f"; echo "$1"; }
 case $1 in
   ""|status) cur ;;
-  top|compact) set_mode "$1" ;;
+  top) set_mode top ;;
+  compact|bottom) set_mode compact ;;
   toggle) [ "$(cur)" = top ] && set_mode compact || set_mode top ;;
   auto) case $2 in
           on|off) echo "$2" > "$d/barauto" ;;
-          *) cat "$d/barauto" 2>/dev/null || echo on ;;
+          *) cat "$d/barauto" 2>/dev/null || echo off ;;
         esac ;;
-  *) echo "usage: barmode [status|top|compact|toggle|auto on|off]" >&2; exit 1 ;;
+  *) echo "usage: barmode [status|top|bottom|compact|toggle|auto on|off]" >&2; exit 1 ;;
 esac

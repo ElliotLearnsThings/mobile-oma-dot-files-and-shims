@@ -1,0 +1,337 @@
+#!/usr/bin/env python3
+"""Collapsible Waybar pill helper for omamango (battery, CPU+RAM, clock, landscape hole-punch).
+
+Subcommands:
+  bar-pill battery         Output JSON for custom/battery (icon-only until tapped)
+  bar-pill sys             Output JSON for custom/sys (load icon until tapped -> CPU% + RAM)
+  bar-pill clock           Output JSON for custom/clock (HH:MM until tapped -> date + HH:MM)
+  bar-pill punch           Output JSON for custom/punch-r (active in unfolded landscape only)
+  bar-pill toggle <name>   Toggle expanded state for battery|sys|clock and signal waybar
+"""
+import datetime
+import glob
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+from zoneinfo import ZoneInfo
+
+SD = os.environ.get("OMA_STATE") or os.path.expanduser("~/.cache/omamango/state")
+RT = os.environ.get("XDG_RUNTIME_DIR", "/run/user/0")
+TZ = ZoneInfo("Europe/Stockholm")
+NARROW_MAX_W = 760
+BATTERY_CACHE_TTL = 28.0
+
+SIG_MAP = {
+    "battery": 9,
+    "sys": 10,
+    "clock": 11,
+    "punch": 12,
+}
+
+os.makedirs(SD, exist_ok=True)
+
+
+def _state_path(name):
+    return os.path.join(SD, name)
+
+
+def is_expanded(name):
+    try:
+        return open(_state_path(f"pill-{name}")).read().strip() == "1"
+    except OSError:
+        return False
+
+
+def signal_waybar(rt_offset):
+    sig = signal.SIGRTMIN + rt_offset
+    pids = set()
+    try:
+        pid = int(open(_state_path("waybar.pid")).read().strip())
+        if pid > 1:
+            pids.add(pid)
+    except Exception:
+        pass
+    if not pids:
+        try:
+            out = subprocess.check_output(["pgrep", "-x", "waybar"], text=True, timeout=1)
+            for line in out.splitlines():
+                line = line.strip()
+                if line.isdigit():
+                    pids.add(int(line))
+        except Exception:
+            pass
+    for pid in pids:
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+
+
+def cmd_toggle(name):
+    if name not in ("battery", "sys", "clock"):
+        sys.exit(1)
+    p = _state_path(f"pill-{name}")
+    new_val = "0" if is_expanded(name) else "1"
+    tmp = p + ".tmp"
+    try:
+        with open(tmp, "w") as f:
+            f.write(new_val + "\n")
+        os.replace(tmp, p)
+    except OSError:
+        pass
+    signal_waybar(SIG_MAP[name])
+
+
+def _read_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def _write_json(path, obj):
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w") as f:
+            json.dump(obj, f)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _battery_icon(level, charging):
+    if charging:
+        if level >= 98:
+            return "󰂅"
+        if level >= 90:
+            return "󰂋"
+        if level >= 80:
+            return "󰂊"
+        if level >= 70:
+            return "󰢞"
+        if level >= 60:
+            return "󰂉"
+        if level >= 50:
+            return "󰢝"
+        if level >= 40:
+            return "󰂈"
+        if level >= 30:
+            return "󰂇"
+        if level >= 20:
+            return "󰂆"
+        return "󰢜"
+    if level >= 98:
+        return "󰁹"
+    if level >= 90:
+        return "󰂂"
+    if level >= 80:
+        return "󰂁"
+    if level >= 70:
+        return "󰂀"
+    if level >= 60:
+        return "󰁿"
+    if level >= 50:
+        return "󰁾"
+    if level >= 40:
+        return "󰁽"
+    if level >= 30:
+        return "󰁼"
+    if level >= 20:
+        return "󰁻"
+    if level >= 10:
+        return "󰁺"
+    return "󰂃"
+
+
+def cmd_battery():
+    cache_path = _state_path("battery-cache.json")
+    now = time.time()
+    data = _read_json(cache_path)
+    if not data or (now - float(data.get("ts", 0))) >= BATTERY_CACHE_TTL:
+        try:
+            raw = subprocess.check_output(["omalauncher", "battery"], text=True, timeout=3)
+            fresh = json.loads(raw)
+            data = {
+                "ts": now,
+                "level": int(fresh.get("level", 0)),
+                "charging": bool(fresh.get("charging", False)),
+                "saver": bool(fresh.get("saver", False)),
+            }
+            _write_json(cache_path, data)
+        except Exception:
+            pass
+
+    if not data:
+        print(json.dumps({"text": "󰂑", "class": ["unknown", "collapsed"]}, ensure_ascii=False))
+        return
+
+    level = max(0, min(100, int(data.get("level", 0))))
+    charging = bool(data.get("charging", False))
+    icon = _battery_icon(level, charging)
+    expanded = is_expanded("battery")
+
+    if charging:
+        state_cls = "charging"
+    elif level <= 15:
+        state_cls = "critical"
+    elif level <= 30:
+        state_cls = "low"
+    else:
+        state_cls = "good"
+
+    text = f"{icon} {level}%" if expanded else icon
+    classes = [state_cls, "expanded" if expanded else "collapsed"]
+    print(json.dumps({"text": text, "class": classes}, ensure_ascii=False))
+
+
+def _read_cpu_pct():
+    cache_path = _state_path("sys-cache.json")
+    prev = _read_json(cache_path) or {}
+    try:
+        with open("/proc/stat") as f:
+            line = f.readline()
+        parts = [int(x) for x in line.split()[1:]]
+        idle = parts[3] + (parts[4] if len(parts) > 4 else 0)
+        total = sum(parts)
+    except Exception:
+        return int(prev.get("cpu", 0))
+
+    prev_total = prev.get("total")
+    prev_idle = prev.get("idle")
+    if prev_total is not None and prev_idle is not None:
+        dt_total = total - prev_total
+        dt_idle = idle - prev_idle
+        if dt_total >= 50:
+            cpu = max(0, min(100, int(round(100.0 * (dt_total - dt_idle) / dt_total))))
+            _write_json(cache_path, {"ts": time.time(), "total": total, "idle": idle, "cpu": cpu})
+            return cpu
+        return int(prev.get("cpu", 0))
+
+    # First sample: seed cache and estimate from total
+    cpu = max(0, min(100, int(round(100.0 * (total - idle) / total)))) if total > 0 else 0
+    _write_json(cache_path, {"ts": time.time(), "total": total, "idle": idle, "cpu": cpu})
+    return cpu
+
+
+def _read_mem():
+    total_kb = 0
+    avail_kb = 0
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    total_kb = int(line.split()[1])
+                elif line.startswith("MemAvailable:"):
+                    avail_kb = int(line.split()[1])
+                if total_kb and avail_kb:
+                    break
+    except Exception:
+        pass
+    used_kb = max(0, total_kb - avail_kb)
+    ram_pct = int(round(100.0 * used_kb / total_kb)) if total_kb > 0 else 0
+    ram_gb = used_kb / (1024.0 * 1024.0)
+    return ram_pct, ram_gb
+
+
+def cmd_sys():
+    cpu = _read_cpu_pct()
+    ram_pct, ram_gb = _read_mem()
+    expanded = is_expanded("sys")
+
+    if cpu >= 80 or ram_pct >= 88:
+        state_cls = "high"
+        icon = "󰓅"
+    elif cpu >= 50 or ram_pct >= 75:
+        state_cls = "med"
+        icon = "󰾅"
+    else:
+        state_cls = "low"
+        icon = "󰾆"
+
+    text = f" {cpu}%  󰍛 {ram_gb:.1f}G" if expanded else icon
+    classes = [state_cls, "expanded" if expanded else "collapsed"]
+    print(json.dumps({"text": text, "class": classes}, ensure_ascii=False))
+
+
+def cmd_clock():
+    now = datetime.datetime.now(TZ)
+    expanded = is_expanded("clock")
+    text = now.strftime("%a %b %d · %H:%M") if expanded else now.strftime("%H:%M")
+    classes = ["expanded" if expanded else "collapsed"]
+    print(json.dumps({"text": text, "class": classes}, ensure_ascii=False))
+
+
+def _query_mango_orient():
+    sig = os.environ.get("MANGO_INSTANCE_SIGNATURE")
+    sp = sig if (sig and os.path.exists(sig)) else None
+    if not sp:
+        socks = sorted(glob.glob(os.path.join(RT, "mango-*.sock")), key=os.path.getmtime)
+        if socks:
+            sp = socks[-1]
+    if not sp:
+        return None
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(0.8)
+    try:
+        s.connect(sp)
+        s.sendall(b"get all-monitors\n")
+        s.shutdown(socket.SHUT_WR)
+        chunks = []
+        while True:
+            b = s.recv(65536)
+            if not b:
+                break
+            chunks.append(b)
+        data = json.loads(b"".join(chunks).decode("utf-8", errors="replace"))
+        for m in data.get("monitors", []):
+            if m.get("active"):
+                w = int(m.get("width", 0))
+                h = int(m.get("height", 0))
+                if w >= NARROW_MAX_W and w > h:
+                    return "landscape"
+                return "portrait"
+    except Exception:
+        return None
+    finally:
+        s.close()
+    return None
+
+
+def cmd_punch():
+    orient = _query_mango_orient()
+    if orient is None:
+        try:
+            orient = open(_state_path("orient")).read().strip()
+        except OSError:
+            orient = "landscape"
+    if orient == "landscape":
+        print(json.dumps({"text": " ", "class": "active"}, ensure_ascii=False))
+    else:
+        print(json.dumps({"text": "", "class": "inactive"}, ensure_ascii=False))
+
+
+def main():
+    if len(sys.argv) < 2:
+        sys.exit(2)
+    sub = sys.argv[1]
+    if sub == "battery":
+        cmd_battery()
+    elif sub == "sys":
+        cmd_sys()
+    elif sub == "clock":
+        cmd_clock()
+    elif sub == "punch":
+        cmd_punch()
+    elif sub == "toggle" and len(sys.argv) >= 3:
+        cmd_toggle(sys.argv[2])
+    else:
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Detached background worker for a single agy or claude agent thread turn."""
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import agent_store  # noqa: E402
+
+_child_proc = None
+
+
+def _handle_term(_signum, _frame):
+    global _child_proc
+    if _child_proc is not None and _child_proc.poll() is None:
+        try:
+            _child_proc.terminate()
+        except OSError:
+            pass
+    sys.exit(143)
+
+
+def _parse_json_output(stdout_text):
+    text = (stdout_text or "").strip()
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
+    # Scan lines in reverse in case leading non-JSON warnings were printed
+    for line in reversed(text.splitlines()):
+        s = line.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                return json.loads(s)
+            except ValueError:
+                continue
+    return None
+
+
+def _notify(agent, title, preview, is_err=False):
+    app = f"Agent ({agent})"
+    summary = f"{title}" if not is_err else f"Error: {title}"
+    body = agent_store.make_short_desc(preview, 160)
+    try:
+        subprocess.Popen(
+            ["notify-send", "-a", app, summary, body],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except OSError:
+        pass
+
+
+def main():
+    global _child_proc
+    if len(sys.argv) < 2:
+        return 2
+    tid = sys.argv[1]
+    signal.signal(signal.SIGTERM, _handle_term)
+    signal.signal(signal.SIGINT, _handle_term)
+
+    thread = agent_store.get_thread(tid)
+    if not thread:
+        return 1
+
+    agent = thread.get("agent", "agy")
+    session_id = thread.get("session_id")
+    cwd = thread.get("cwd") or agent_store.DEFAULT_CWDS.get(agent, agent_store.HOME)
+    if not os.path.isdir(cwd):
+        cwd = agent_store.HOME
+
+    msgs = thread.get("messages") or []
+    prompt = ""
+    for m in reversed(msgs):
+        if m.get("role") == "user":
+            prompt = m.get("text", "")
+            break
+    if not prompt:
+        agent_store.complete_turn(tid, os.getpid(), session_id, "error", "Empty prompt.", 0.0)
+        return 1
+
+    if agent == "claude":
+        cmd = ["claude", "--permission-mode", "auto", "-p", "--output-format", "json"]
+        if session_id:
+            cmd += ["--resume", session_id]
+        cmd.append(prompt)
+    else:
+        cmd = ["agy", "--output-format", "json", "--dangerously-skip-permissions"]
+        if session_id:
+            cmd += ["-r", session_id]
+        cmd += ["-p", prompt]
+
+    t0 = time.time()
+    try:
+        _child_proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=agent_store._worker_env(),
+        )
+        out, err = _child_proc.communicate()
+        rc = _child_proc.returncode
+    except Exception as e:
+        elapsed = time.time() - t0
+        agent_store.complete_turn(tid, os.getpid(), session_id, "error", f"Failed to launch {agent}: {e}", elapsed)
+        _notify(agent, thread.get("title", "Agent"), f"Failed to launch: {e}", is_err=True)
+        return 1
+
+    elapsed = time.time() - t0
+    parsed = _parse_json_output(out)
+    new_sid = session_id
+    role = "assistant"
+    reply = ""
+
+    if isinstance(parsed, dict):
+        if agent == "claude":
+            new_sid = parsed.get("session_id") or session_id
+            reply = (parsed.get("result") or "").strip()
+            if parsed.get("is_error") or (rc != 0 and not reply):
+                role = "error"
+                if not reply:
+                    reply = (err or out or f"claude exited with code {rc}").strip()
+        else:
+            new_sid = parsed.get("conversation_id") or session_id
+            reply = (parsed.get("response") or "").strip()
+            status = parsed.get("status")
+            if (status and status != "SUCCESS" and not reply) or (rc != 0 and not reply):
+                role = "error"
+                reply = (parsed.get("error") or err or out or f"agy exited with code {rc}").strip()
+    else:
+        if rc == 0 and (out or "").strip():
+            reply = out.strip()
+        else:
+            role = "error"
+            reply = (err or out or f"{agent} exited with code {rc}").strip()
+
+    if not reply:
+        reply = "(No text response)" if role == "assistant" else f"{agent} failed (rc={rc})"
+
+    done = agent_store.complete_turn(tid, os.getpid(), new_sid, role, reply, elapsed)
+    if done is not None:
+        _notify(agent, done.get("title", "Agent"), reply, is_err=(role == "error"))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

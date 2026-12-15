@@ -1,15 +1,13 @@
-// Mango port of /root/.config/waybar/config-portrait.jsonc: the Hyprland workspace/window modules are mango/workspaces and
-// mango/window (waybar's dwl/tags and dwl/window need the dwl protocol, which mangowm does not advertise);
-// the on-click commands are mmsg / the mango bar scripts. Generated from the Hyprland file.
+// Mango bottom bar (narrow/folded cover screen). Always visible, exclusive (non-collapsing).
 {
-  "layer": "overlay",
+  "name": "portrait",
+  "layer": "top",
   "position": "bottom",
   "height": 36,
   "spacing": 0,
-  "start_hidden": true,
-  "exclusive": false,
-  "margin-bottom": 8,
-  "margin-left": 84,
+  "exclusive": true,
+  "margin-bottom": 6,
+  "margin-left": 12,
   "margin-right": 12,
   "modules-left": [
     "custom/launcher",

@@ -162,6 +162,7 @@ fi
 
 # Clean slate for fresh tile session
 for f in kbd bar barvis topvis; do echo hidden > "$sd/$f"; done
+echo off > "$sd/low-power"
 rm -f "$sd/kbd-auto-suppressed" "$dir/stop-reason" "$dir/last-exit"
 [ "$force_fresh" = 1 ] && rm -f "$dir/session-snapshot.json"
 touch "$dir/beat"

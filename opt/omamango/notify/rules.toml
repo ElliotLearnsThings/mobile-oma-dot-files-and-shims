@@ -1,0 +1,51 @@
+# notify-route rules. Read top to bottom: the first [[rule]] whose match fields
+# all hold is used. A rule with no match fields matches everything.
+#
+# Match fields (all optional):
+#   app            exact name, or a list of names; case-insensitive
+#   category       prefix of the category hint, or a list; case-insensitive
+#   urgency        "low" | "normal" | "critical"
+#   desktop_entry  substring of the desktop-entry hint; case-insensitive
+#   summary_re     Python regex searched in the summary
+#   body_re        Python regex searched in the body
+#
+# Actions:
+#   android            true: send to the phone with `omalauncher notify`
+#   prefix             title template; {app}, {category} and {urgency} are filled in
+#   sound              path to a sound for paplay, or "" for none
+#   drop_if_transient  true: a notification with the transient hint is ignored
+#                      entirely (no phone, no sound)
+#
+# Applied after the rule, in the script: progress notifications (a `value` hint)
+# never go to the phone unless value is 100; a notification identical to the
+# previous one doesn't either; and the same (app, summary) goes to the phone at
+# most once every 2 seconds.
+
+[[rule]]
+name = "critical"
+urgency = "critical"
+android = true
+prefix = "[{app}] "
+
+[[rule]]
+name = "mail-im-device-transfer"
+category = ["email", "im.received", "device.error", "transfer.complete"]
+android = true
+prefix = "[{app}] "
+
+[[rule]]
+name = "webapp"
+app = ["Firefox", "zen", "chromium"]
+desktop_entry = "webapp"
+android = true
+prefix = "[{app}] "
+
+[[rule]]
+name = "quiet-presence"
+urgency = "low"
+category = "presence."
+android = false
+
+[[rule]]
+name = "fallback"
+android = false

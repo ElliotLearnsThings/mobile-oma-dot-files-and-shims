@@ -13,8 +13,9 @@ is_same_mango() {
 while is_same_mango; do
   sleep 10
   is_same_mango || break
-  # Respect keep chip (~/.cache/omamango/keep) and standalone window mode
+  # Respect keep chip (~/.cache/omamango/keep), low-power mode, and standalone window mode
   [ -e "$dir/keep" ] && continue
+  [ "$(cat "$dir/state/low-power" 2>/dev/null)" = on ] && continue
   [ "$(cat "$dir/owner" 2>/dev/null)" = window ] && continue
   beat_ts=$(stat -c %Y "$dir/beat" 2>/dev/null || echo 0)
   age=$(( $(date +%s) - beat_ts ))

@@ -1,4 +1,4 @@
-/* moss-shadow (managed by daily-bg) — floating glass pill-island bar */
+/* monolith-slate (managed by daily-bg) — floating glass pill-island bar */
 * {
   font-family: "GeistMono Nerd Font", "Symbols Nerd Font", monospace;
   font-size: 12.5px;
@@ -10,12 +10,12 @@
 
 window#waybar {
   background: transparent;
-  color: #d4dfd4;
+  color: #d8dce0;
 }
 
 #workspaces {
-  background: rgba(13, 19, 16, 0.88);
-  border: 1px solid rgba(135, 184, 146, 0.24);
+  background: rgba(15, 17, 20, 0.88);
+  border: 1px solid rgba(140, 166, 191, 0.24);
   border-radius: 12px;
   padding: 2px 3px;
 }
@@ -23,33 +23,33 @@ window#waybar {
 #workspaces button {
   padding: 0 10px;
   margin: 1px 1px;
-  color: #b7c6b9;
-  background: rgba(135, 184, 146, 0.08);
+  color: #bbc2ca;
+  background: rgba(140, 166, 191, 0.08);
   border-radius: 9px;
   transition: background-color 140ms ease, color 140ms ease;
 }
 
 #workspaces button.empty {
-  color: #6c7f72;
+  color: #727a84;
   background: transparent;
 }
 
 #workspaces button.active {
-  background: #87b892;
-  color: #080c0a;
+  background: #8ca6bf;
+  color: #0a0b0d;
   font-weight: 700;
 }
 
 #workspaces button.urgent {
-  background: #cc6e6b;
-  color: #080c0a;
+  background: #c96c6c;
+  color: #0a0b0d;
 }
 
 #window {
-  background: rgba(13, 19, 16, 0.78);
-  border: 1px solid rgba(212, 223, 212, 0.12);
+  background: rgba(15, 17, 20, 0.78);
+  border: 1px solid rgba(216, 220, 224, 0.12);
   border-radius: 12px;
-  color: #b7c6b9;
+  color: #bbc2ca;
   padding: 0 14px;
   font-weight: 500;
 }
@@ -61,9 +61,9 @@ window#waybar.empty #window {
 }
 
 #custom-launcher {
-  background: rgba(13, 19, 16, 0.92);
-  border: 1px solid rgba(135, 184, 146, 0.55);
-  color: #87b892;
+  background: rgba(15, 17, 20, 0.92);
+  border: 1px solid rgba(140, 166, 191, 0.55);
+  color: #8ca6bf;
   border-radius: 13px;
   padding: 0 14px;
   margin-right: 6px;
@@ -71,11 +71,13 @@ window#waybar.empty #window {
 }
 
 #custom-launcher:hover {
-  background: #87b892;
-  color: #080c0a;
+  background: #8ca6bf;
+  color: #0a0b0d;
 }
 
 #custom-battery,
+#custom-sys,
+#custom-clock,
 #cpu,
 #memory,
 #clock,
@@ -85,86 +87,155 @@ window#waybar.empty #window {
 #custom-kbd,
 #custom-full,
 #custom-close {
-  background: rgba(13, 19, 16, 0.92);
-  border: 1px solid rgba(212, 223, 212, 0.16);
-  color: #d4dfd4;
+  background: rgba(15, 17, 20, 0.92);
+  border: 1px solid rgba(216, 220, 224, 0.16);
+  color: #d8dce0;
   border-radius: 13px;
   padding: 0 13px;
   margin-left: 5px;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
 }
 
 #custom-battery {
-  color: #87b892;
-  border-color: rgba(135, 184, 146, 0.28);
+  color: #85a88d;
+  border-color: rgba(133, 168, 141, 0.28);
+  padding: 0 11px;
+}
+
+#custom-battery.charging {
+  color: #99bca1;
+  border-color: rgba(133, 168, 141, 0.55);
+}
+
+#custom-battery.low {
+  color: #cbb27a;
+  border-color: rgba(203, 178, 122, 0.45);
+}
+
+#custom-battery.critical {
+  color: #c96c6c;
+  border-color: rgba(201, 108, 108, 0.65);
+  background: rgba(201, 108, 108, 0.16);
+  font-weight: 700;
+}
+
+#custom-battery.expanded {
+  padding: 0 12px;
+}
+
+#custom-sys {
+  color: #8ca6bf;
+  border-color: rgba(140, 166, 191, 0.28);
+  padding: 0 11px;
+}
+
+#custom-sys.med {
+  color: #cbb27a;
+  border-color: rgba(203, 178, 122, 0.45);
+}
+
+#custom-sys.high {
+  color: #c96c6c;
+  border-color: rgba(201, 108, 108, 0.6);
+  background: rgba(201, 108, 108, 0.14);
+}
+
+#custom-sys.expanded {
+  padding: 0 12px;
+}
+
+#custom-clock {
+  color: #edf0f3;
+  font-weight: 700;
+  padding: 0 12px;
+}
+
+#custom-clock.expanded {
+  border-color: rgba(140, 166, 191, 0.38);
 }
 
 #cpu {
-  color: #749eb8;
+  color: #8ca6bf;
 }
 
 #memory {
-  color: #ad86ad;
+  color: #a78db5;
 }
 
 #clock {
-  color: #e8f2e8;
+  color: #edf0f3;
   font-weight: 700;
 }
 
 #custom-notif {
-  color: #87b892;
+  color: #8ca6bf;
   padding: 0 14px;
 }
 
 #custom-notif.unread {
-  background: #87b892;
-  color: #080c0a;
-  border-color: #87b892;
+  background: #8ca6bf;
+  color: #0a0b0d;
+  border-color: #8ca6bf;
   font-weight: 700;
 }
 
 #custom-top,
 #custom-compact {
-  color: #566b5e;
+  color: #5d6570;
   padding: 0 10px;
 }
 
 #custom-kbd {
-  color: #87b892;
-  border-color: rgba(135, 184, 146, 0.28);
+  color: #8ca6bf;
+  border-color: rgba(140, 166, 191, 0.28);
   padding: 0 11px;
 }
 
 #custom-full {
-  color: #72b0a6;
+  color: #7da7b0;
   padding: 0 11px;
 }
 
 #custom-close {
-  color: #cc6e6b;
-  border-color: rgba(204, 110, 107, 0.28);
+  color: #c96c6c;
+  border-color: rgba(201, 108, 108, 0.28);
   padding: 0 11px;
 }
 
+#custom-battery:hover,
+#custom-sys:hover,
+#custom-clock:hover,
 #custom-notif:hover,
 #custom-top:hover,
 #custom-compact:hover,
 #custom-kbd:hover,
 #custom-full:hover {
-  background: rgba(30, 41, 35, 0.95);
+  background: rgba(34, 38, 43, 0.95);
 }
 
 #custom-close:hover {
-  background: rgba(204, 110, 107, 0.22);
+  background: rgba(201, 108, 108, 0.22);
 }
 
-/* Fold cover-screen hole-punch spacer + compact portrait bar spacing */
+/* Fold cover-screen hole-punch spacer + unfolded landscape right-half hole-punch spacer */
 #custom-punch {
   min-width: 48px;
   background: transparent;
   border: none;
   padding: 0;
   margin: 0;
+}
+
+#custom-punch-r {
+  min-width: 0;
+  background: transparent;
+  border: none;
+  padding: 0;
+  margin: 0;
+}
+
+#custom-punch-r.active {
+  min-width: 120px;
 }
 
 window#waybar.portrait #custom-launcher {
@@ -183,6 +254,7 @@ window#waybar.portrait #clock {
 
 window#waybar.portrait #custom-battery,
 window#waybar.portrait #custom-notif,
+window#waybar.portrait #custom-top,
 window#waybar.portrait #custom-compact,
 window#waybar.portrait #custom-kbd,
 window#waybar.portrait #custom-full,

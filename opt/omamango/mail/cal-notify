@@ -17,6 +17,8 @@ import glob
 import hashlib
 import json
 import os
+import select
+import signal
 import socket
 import subprocess
 import sys
@@ -361,12 +363,37 @@ def main():
             log(f"check failed: {e}")
             return 1
 
+    lp_path = os.path.join(os.environ.get("OMA_STATE") or os.path.join(H, ".cache", "omamango", "state"), "low-power")
+    r_fd, w_fd = os.pipe()
+    os.set_blocking(r_fd, False)
+    os.set_blocking(w_fd, False)
+    signal.signal(signal.SIGUSR1, lambda *_: None)
+    signal.signal(signal.SIGUSR2, lambda *_: None)
+    signal.set_wakeup_fd(w_fd, warn_on_full_buffer=False)
+
+    def lp_on():
+        try:
+            return open(lp_path).read().strip() == "on"
+        except OSError:
+            return False
+
+    def wait_or_wake(secs):
+        select.select([r_fd], [], [], secs)
+        try:
+            while os.read(r_fd, 64):
+                pass
+        except BlockingIOError:
+            pass
+
     while True:
+        if lp_on():
+            wait_or_wake(60.0)
+            continue
         try:
             run_pass(False)
         except Exception as e:
             log(f"poll error: {e}")
-        time.sleep(max(30, args.poll))
+        wait_or_wake(max(30, args.poll))
 
 
 if __name__ == "__main__":

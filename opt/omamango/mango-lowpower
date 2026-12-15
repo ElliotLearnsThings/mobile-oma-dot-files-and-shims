@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""mango-lowpower [on|off|toggle|status|wake] [--delay MS]
+
+Puts Mango into native Low Power mode without closing the session or any apps:
+  - Compositor marks all XDG clients SUSPENDED, renders one dim "Low Power" frame,
+    hides lower scene layers so client commits never schedule frames, and stops
+    frame_done callbacks & GPU compositing (0 FPS, ~0% CPU/GPU).
+  - Session helpers (oma-touch-regions, burger, mail-notify, cal-notify) pause polling
+    until woken via SIGUSR1.
+  - Any touch, tap, swipe, or keypress on Mango immediately wakes the compositor in C
+    and triggers `mango-lowpower wake` to resume helpers + haptic + pwrtop.
+"""
+import fcntl
+import glob
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+DIR = os.path.join(HOME, ".cache", "omamango")
+SD = os.environ.get("OMA_STATE") or os.path.join(DIR, "state")
+RT = os.environ.get("XDG_RUNTIME_DIR", "/run/user/0")
+STATE_FILE = os.path.join(SD, "low-power")
+LOCK_FILE = os.path.join(DIR, "low-power.lock")
+os.makedirs(SD, exist_ok=True)
+
+HELPER_PATTERNS = (
+    "/opt/omamango/oma-touch-regions",
+    "/root/.config/mango/bar/burger",
+    "/opt/omamango/mail/mail-notify",
+    "/opt/omamango/mail/cal-notify",
+)
+
+
+def find_mango_pid():
+    try:
+        mp = open(os.path.join(DIR, "pid")).read().strip()
+        if mp.isdigit() and open(f"/proc/{mp}/comm").read().strip() == "mango":
+            return int(mp)
+    except OSError:
+        pass
+    return 0
+
+
+def find_mango_sock():
+    sig = os.environ.get("MANGO_INSTANCE_SIGNATURE")
+    if sig and os.path.exists(sig):
+        return sig
+    mp = find_mango_pid()
+    if mp > 0:
+        p = os.path.join(RT, f"mango-{mp}.sock")
+        if os.path.exists(p):
+            return p
+    socks = sorted(glob.glob(os.path.join(RT, "mango-*.sock")), key=os.path.getmtime)
+    return socks[-1] if socks else None
+
+
+def ipc(cmd, timeout=0.6):
+    sp = find_mango_sock()
+    if not sp:
+        return None
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(sp)
+        s.sendall((cmd + "\n").encode("utf-8"))
+        s.shutdown(socket.SHUT_WR)
+        chunks = []
+        while True:
+            b = s.recv(65536)
+            if not b:
+                break
+            chunks.append(b)
+        raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
+        return json.loads(raw) if raw else None
+    except Exception:
+        return None
+    finally:
+        s.close()
+
+
+def read_state_file():
+    try:
+        return open(STATE_FILE).read().strip() == "on"
+    except OSError:
+        return False
+
+
+def write_state_file(on):
+    tmp = f"{STATE_FILE}.tmp.{os.getpid()}"
+    try:
+        with open(tmp, "w") as f:
+            f.write("on\n" if on else "off\n")
+        os.replace(tmp, STATE_FILE)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def is_low_power():
+    res = ipc("get low-power", timeout=0.4)
+    if isinstance(res, dict) and "low_power" in res:
+        return bool(res["low_power"])
+    return read_state_file()
+
+
+def send_haptic(level="0"):
+    try:
+        port = int(open(os.path.join(RT, "haptic.port")).read().strip())
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.sendto(level.encode("ascii"), ("127.0.0.1", port))
+        s.close()
+    except Exception:
+        pass
+
+
+def iter_session_procs(mp):
+    if mp <= 0:
+        return
+    marker = f"OMAMANGO_SESSION={mp}".encode()
+    my_pid = os.getpid()
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == mp or pid == my_pid:
+            continue
+        try:
+            env = open(f"/proc/{pid}/environ", "rb").read()
+            if marker not in env.split(b"\0"):
+                continue
+            cmd = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\0", b" ").decode("utf-8", errors="replace")
+            yield pid, cmd
+        except OSError:
+            continue
+
+
+def signal_helpers_and_renice(on):
+    mp = find_mango_pid()
+    if mp <= 0:
+        return
+    sig = signal.SIGUSR2 if on else signal.SIGUSR1
+    target_nice = 12 if on else 0
+    for pid, cmd in iter_session_procs(mp):
+        for pat in HELPER_PATTERNS:
+            if pat in cmd:
+                try:
+                    os.kill(pid, sig)
+                except OSError:
+                    pass
+                break
+        try:
+            os.setpriority(os.PRIO_PROCESS, pid, target_nice)
+        except OSError:
+            pass
+
+
+def hide_kbd_if_shown():
+    try:
+        if open(os.path.join(SD, "kbd")).read().strip() == "shown":
+            subprocess.run(
+                ["/root/.config/mango/bar/kbd-set", "hide"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=1.5,
+            )
+    except Exception:
+        pass
+
+
+def refresh_widgets():
+    for w in ("30-pwrtop.owl",):
+        try:
+            subprocess.Popen(
+                ["owl-send", w, "refresh"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            )
+        except OSError:
+            pass
+
+
+def log_event(msg):
+    try:
+        with open(os.path.join(DIR, "log"), "a") as f:
+            f.write(f"{time.strftime('%F %T')} low-power: {msg}\n")
+    except OSError:
+        pass
+
+
+def main():
+    args = sys.argv[1:]
+    delay_ms = 0
+    filtered = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--delay" and i + 1 < len(args):
+            try:
+                delay_ms = max(0, min(5000, int(args[i + 1])))
+            except ValueError:
+                delay_ms = 0
+            i += 2
+        else:
+            filtered.append(args[i])
+            i += 1
+
+    action = filtered[0] if filtered else "toggle"
+    if action == "status":
+        print("on" if is_low_power() else "off")
+        return 0
+
+    lock_fd = open(LOCK_FILE, "w")
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    except OSError:
+        pass
+
+    if action == "toggle":
+        action = "off" if is_low_power() else "on"
+
+    if action == "on":
+        if delay_ms > 0:
+            time.sleep(delay_ms / 1000.0)
+        hide_kbd_if_shown()
+        write_state_file(True)
+        res = ipc("set low-power on", timeout=1.0)
+        signal_helpers_and_renice(True)
+        send_haptic("0")
+        refresh_widgets()
+        native = bool(isinstance(res, dict) and res.get("success"))
+        log_event(f"on (native={native})")
+        return 0
+
+    if action in ("off", "wake"):
+        write_state_file(False)
+        res = ipc("set low-power off", timeout=1.0)
+        signal_helpers_and_renice(False)
+        send_haptic("0")
+        refresh_widgets()
+        log_event(action)
+        return 0
+
+    print(f"usage: {os.path.basename(sys.argv[0])} [on|off|toggle|status|wake] [--delay MS]", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

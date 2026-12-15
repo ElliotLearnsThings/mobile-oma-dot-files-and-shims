@@ -1,0 +1,519 @@
+#!/usr/bin/env python3
+"""notify-route: route freedesktop notifications to the phone and to sounds.
+
+A foreground daemon. It watches org.freedesktop.Notifications Notify calls on
+the session bus with dbus-monitor, decides for each one what to do using
+rules.toml (the first matching [[rule]] wins), and runs
+`omalauncher notify <title> [text]` and/or paplay. Notifications still reach
+the desktop notification server (mako) as usual; this only watches them.
+
+  notify-route                    run the daemon (Ctrl-C stops it)
+  notify-route --dry-run          print each decision as a JSON line; run nothing
+  notify-route --test-parse FILE  parse a captured dbus-monitor dump, print JSON
+
+Logs go to stderr.
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import tomllib
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+DEFAULT_RULES = HERE / "rules.toml"
+WATCH = "interface='org.freedesktop.Notifications',member='Notify'"
+DEFAULT_BUS = "unix:path=/run/user/0/bus"
+RATE_SECONDS = 2.0
+URGENCY_NAMES = {0: "low", 1: "normal", 2: "critical"}
+ALLOWED_KEYS = {
+    "name", "app", "category", "urgency", "desktop_entry", "summary_re", "body_re",
+    "android", "prefix", "sound", "drop_if_transient",
+}
+
+
+def log(msg):
+    print(f"{time.strftime('%H:%M:%S')} notify-route: {msg}", file=sys.stderr, flush=True)
+
+
+# ---------------------------------------------------------------------------
+# dbus-monitor parsing
+#
+# dbus-monitor prints each method call as a header line (column 0) followed by
+# one indented line per argument. Strings are not escaped, so a string value
+# may contain quotes and newlines. A string ends at a quote that is followed by
+# the end of its line and then a line that can continue the argument list
+# (another value, a closing ] or ), or the end of the message).
+# ---------------------------------------------------------------------------
+
+HEADER_RE = re.compile(r"(method call|method return|signal|error) ")
+STR_START = re.compile(r'(?:string|object path|signature) "')
+VARIANT = re.compile(r"variant\s+")
+ARRAY = re.compile(r"array\s*\[")
+ENTRY = re.compile(r"dict entry\(")
+BOOL = re.compile(r"boolean[ \t]+(true|false)(?=\s|\Z)")
+NUM = re.compile(r"(u?int(?:16|32|64)|byte|double)[ \t]+([-+]?[0-9][0-9.eE+-]*)(?=\s|\Z)")
+CONT = re.compile(
+    r"[ \t]*(?:(?:string|object path|signature|u?int(?:16|32|64)|byte|boolean|double|array|variant)[ \t]"
+    r"|dict entry\(|[\])])"
+)
+
+
+class Incomplete(Exception):
+    """The text ends before the value does."""
+
+
+class ParseError(Exception):
+    pass
+
+
+class _Parser:
+    def __init__(self, text, final):
+        self.s = text
+        self.i = 0
+        self.final = final  # True: no more text is coming
+
+    def ws(self):
+        s, i, n = self.s, self.i, len(self.s)
+        while i < n and s[i] in " \t\r\n":
+            i += 1
+        self.i = i
+
+    def value(self):
+        self.ws()
+        s, i = self.s, self.i
+        if i >= len(s):
+            raise Incomplete()
+        m = STR_START.match(s, i)
+        if m:
+            return self.quoted(m.end())
+        m = VARIANT.match(s, i)
+        if m:
+            self.i = m.end()
+            return self.value()
+        m = ARRAY.match(s, i)
+        if m:
+            self.i = m.end()
+            items = []
+            while True:
+                self.ws()
+                if self.i >= len(s):
+                    raise Incomplete()
+                if s[self.i] == "]":
+                    self.i += 1
+                    return items
+                items.append(self.value())
+        m = ENTRY.match(s, i)
+        if m:
+            self.i = m.end()
+            key = self.value()
+            val = self.value()
+            self.ws()
+            if self.i >= len(s):
+                raise Incomplete()
+            if s[self.i] != ")":
+                raise ParseError("expected ) to close dict entry")
+            self.i += 1
+            return (key, val)
+        m = BOOL.match(s, i)
+        if m:
+            self.i = m.end()
+            return m.group(1) == "true"
+        m = NUM.match(s, i)
+        if m:
+            self.i = m.end()
+            kind, num = m.groups()
+            try:
+                return float(num) if kind == "double" else int(num)
+            except ValueError:
+                raise ParseError(f"bad number {num!r}") from None
+        if not self.final and "\n" not in s[i:]:
+            raise Incomplete()
+        raise ParseError(f"unexpected text {s[i:i + 40]!r}")
+
+    def quoted(self, start):
+        s = self.s
+        j = s.find('"', start)
+        while j != -1:
+            k = j + 1
+            while k < len(s) and s[k] in " \t":
+                k += 1
+            if k == len(s):
+                if self.final:
+                    return self._take(start, j, k)
+                raise Incomplete()
+            if s[k] == "\n":
+                nl = k + 1
+                e = s.find("\n", nl)
+                if e == -1 and not self.final:
+                    raise Incomplete()
+                nextline = s[nl:e] if e != -1 else s[nl:]
+                if CONT.match(nextline) or (e == -1 and nextline == ""):
+                    return self._take(start, j, k)
+            j = s.find('"', j + 1)
+        if self.final:
+            raise ParseError("unterminated string")
+        raise Incomplete()
+
+    def _take(self, start, j, end):
+        self.i = end
+        return self.s[start:j]
+
+
+def parse_notify(text, final):
+    """Parse one Notify method call (header line plus argument lines).
+
+    Returns the 8 argument values. Raises Incomplete if more text is needed,
+    or ParseError if the text is not a valid argument list.
+    """
+    nl = text.find("\n")
+    if nl == -1:
+        raise Incomplete()
+    p = _Parser(text, final)
+    p.i = nl + 1
+    args = []
+    while len(args) < 8:
+        args.append(p.value())
+    return args
+
+
+def build_notification(args):
+    app, replaces_id, icon, summary, body, actions, hints_list, timeout = args
+    hints = {}
+    for item in hints_list:
+        if isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str):
+            hints[item[0]] = item[1]
+    urg = hints.get("urgency")
+    urgency = URGENCY_NAMES.get(urg, "normal") if isinstance(urg, int) else "normal"
+    return {
+        "app": str(app),
+        "replaces_id": replaces_id,
+        "icon": str(icon),
+        "summary": str(summary),
+        "body": str(body),
+        "actions": actions,
+        "hints": hints,
+        "timeout": timeout,
+        "urgency": urgency,
+        "category": str(hints.get("category", "")),
+        "desktop_entry": str(hints.get("desktop-entry", "")),
+        "transient": hints.get("transient") is True,
+        "value": hints.get("value"),
+    }
+
+
+def notifications(lines):
+    """Yield one notification dict per Notify method call in dbus-monitor lines.
+
+    Each call is yielded as soon as its last argument has been read.
+    """
+    cur = None
+    for line in lines:
+        if HEADER_RE.match(line):
+            if cur is not None:
+                n = _complete(cur)
+                if n:
+                    yield n
+            cur = line if line.startswith("method call") and "member=Notify" in line else None
+            continue
+        if cur is None:
+            continue
+        cur += line
+        try:
+            args = parse_notify(cur, final=False)
+        except Incomplete:
+            continue
+        except ParseError as e:
+            log(f"dropped unparseable Notify call: {e}")
+            cur = None
+            continue
+        cur = None
+        yield build_notification(args)
+    if cur is not None:
+        n = _complete(cur)
+        if n:
+            yield n
+
+
+def _complete(text):
+    try:
+        return build_notification(parse_notify(text, final=True))
+    except Incomplete:
+        log("dropped truncated Notify call")
+    except ParseError as e:
+        log(f"dropped unparseable Notify call: {e}")
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Rules
+# ---------------------------------------------------------------------------
+
+class RuleError(Exception):
+    pass
+
+
+def _typed(raw, where, key, types, default=None):
+    if key not in raw:
+        return default
+    v = raw[key]
+    if not isinstance(v, types):
+        raise RuleError(f"{where}: {key} has the wrong type")
+    return v
+
+
+def _strings(raw, where, key):
+    """A string or a list of strings, lowercased, as a list."""
+    v = _typed(raw, where, key, (str, list))
+    items = [v] if isinstance(v, str) else v
+    if not all(isinstance(x, str) for x in items):
+        raise RuleError(f"{where}: {key} must be a string or a list of strings")
+    return [x.lower() for x in items]
+
+
+def load_rules(path):
+    try:
+        data = tomllib.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as e:
+        raise RuleError(f"{path}: {e}") from None
+    rules = []
+    for idx, raw in enumerate(data.get("rule", []), 1):
+        where = f"{path} rule {idx} ({raw.get('name', '?')})"
+        unknown = set(raw) - ALLOWED_KEYS
+        if unknown:
+            raise RuleError(f"{where}: unknown keys {sorted(unknown)}")
+        rule = {"name": str(raw.get("name", f"rule{idx}"))}
+        if "app" in raw:
+            rule["app"] = _strings(raw, where, "app")
+        if "category" in raw:
+            rule["category"] = _strings(raw, where, "category")
+        if "urgency" in raw:
+            if raw["urgency"] not in ("low", "normal", "critical"):
+                raise RuleError(f"{where}: urgency must be low, normal or critical")
+            rule["urgency"] = raw["urgency"]
+        if "desktop_entry" in raw:
+            rule["desktop_entry"] = _typed(raw, where, "desktop_entry", str).lower()
+        for key in ("summary_re", "body_re"):
+            if key in raw:
+                try:
+                    rule[key] = re.compile(_typed(raw, where, key, str))
+                except re.error as e:
+                    raise RuleError(f"{where}: {key}: {e}") from None
+        rule["android"] = _typed(raw, where, "android", bool, False)
+        rule["prefix"] = _typed(raw, where, "prefix", str, "")
+        rule["sound"] = os.path.expanduser(_typed(raw, where, "sound", str, ""))
+        rule["drop_if_transient"] = _typed(raw, where, "drop_if_transient", bool, False)
+        rules.append(rule)
+    return rules
+
+
+def matches(rule, n):
+    if "app" in rule and n["app"].lower() not in rule["app"]:
+        return False
+    if "category" in rule and not any(n["category"].lower().startswith(p) for p in rule["category"]):
+        return False
+    if "urgency" in rule and n["urgency"] != rule["urgency"]:
+        return False
+    if "desktop_entry" in rule and rule["desktop_entry"] not in n["desktop_entry"].lower():
+        return False
+    if "summary_re" in rule and not rule["summary_re"].search(n["summary"]):
+        return False
+    if "body_re" in rule and not rule["body_re"].search(n["body"]):
+        return False
+    return True
+
+
+def expand(template, n):
+    return (template.replace("{app}", n["app"])
+            .replace("{category}", n["category"])
+            .replace("{urgency}", n["urgency"]))
+
+
+class Router:
+    """Turns notifications into decisions. Keeps the dedupe and rate-limit state."""
+
+    def __init__(self, rules):
+        self.rules = rules
+        self.last_fp = None
+        self.last_sent = {}  # (app, summary) -> monotonic time of last phone send
+
+    def decide(self, n, now=None):
+        now = time.monotonic() if now is None else now
+        fp = (n["app"], n["summary"], n["body"])
+        duplicate = fp == self.last_fp
+        self.last_fp = fp
+
+        d = {"rule": None, "android": False, "title": None, "text": n["body"],
+             "sound": "", "drop": False, "reason": ""}
+        rule = next((r for r in self.rules if matches(r, n)), None)
+        if rule is None:
+            d["reason"] = "no rule matched: desktop only"
+            return d
+        d["rule"] = rule["name"]
+        if rule["drop_if_transient"] and n["transient"]:
+            d["drop"] = True
+            d["reason"] = "transient: dropped"
+            return d
+        d["sound"] = rule["sound"]
+        if not rule["android"]:
+            d["reason"] = "rule: no phone"
+            return d
+        if n["value"] is not None and n["value"] != 100:
+            d["reason"] = "progress notification: no phone"
+            return d
+        if duplicate:
+            d["reason"] = "identical to previous notification: no phone"
+            return d
+        key = (n["app"].lower(), n["summary"])
+        last = self.last_sent.get(key)
+        if last is not None and now - last < RATE_SECONDS:
+            d["reason"] = "rate limit (same app and summary): no phone"
+            return d
+        self.last_sent[key] = now
+        d["android"] = True
+        d["title"] = expand(rule["prefix"], n) + (n["summary"] or n["app"] or "Notification")
+        d["reason"] = "rule: phone"
+        return d
+
+
+# ---------------------------------------------------------------------------
+# Actions
+# ---------------------------------------------------------------------------
+
+def send_android(title, text):
+    argv = ["omalauncher", "notify", title]
+    if text:
+        argv.append(text)
+    log(f"run: {' '.join(json.dumps(a) for a in argv)}")
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log(f"omalauncher notify failed: {e}")
+        return
+    if r.returncode != 0:
+        log(f"omalauncher notify exited {r.returncode}: {r.stderr.strip()}")
+
+
+def play_sound(path):
+    def run():
+        if not os.path.exists(path):
+            log(f"sound not found: {path}")
+            return
+        argv = ["paplay", path]
+        log(f"run: {' '.join(json.dumps(a) for a in argv)}")
+        try:
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            log(f"paplay failed: {e}")
+            return
+        if r.returncode != 0:
+            log(f"paplay exited {r.returncode}: {r.stderr.strip()}")
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+def handle(n, router, dry):
+    d = router.decide(n)
+    log(f"{n['app']!r} {n['urgency']} {n['summary']!r}: rule={d['rule']} "
+        f"android={d['android']} sound={d['sound'] or '-'} ({d['reason']})")
+    if dry:
+        record = {"app": n["app"], "summary": n["summary"], "body": n["body"],
+                  "urgency": n["urgency"], "category": n["category"],
+                  "value": n["value"], "transient": n["transient"], **d}
+        print(json.dumps(record, ensure_ascii=False), flush=True)
+        return
+    if d["android"]:
+        send_android(d["title"], d["text"])
+    if d["sound"] and not d["drop"]:
+        play_sound(d["sound"])
+
+
+# ---------------------------------------------------------------------------
+# Daemon
+# ---------------------------------------------------------------------------
+
+def watch(rules, dry):
+    router = Router(rules)
+    env = dict(os.environ)
+    if not env.get("DBUS_SESSION_BUS_ADDRESS"):
+        env["DBUS_SESSION_BUS_ADDRESS"] = DEFAULT_BUS
+    cmd = ["dbus-monitor", "--session", WATCH]
+    if shutil.which("stdbuf"):
+        cmd = ["stdbuf", "-oL"] + cmd  # line-buffered, so each call arrives at once
+
+    stop = threading.Event()
+    current = {"proc": None}
+
+    def on_signal(signum, _frame):
+        log(f"signal {signum}: stopping")
+        stop.set()
+        proc = current["proc"]
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+
+    signal.signal(signal.SIGINT, on_signal)
+    signal.signal(signal.SIGTERM, on_signal)
+
+    while not stop.is_set():
+        log(f"watching notifications on {env['DBUS_SESSION_BUS_ADDRESS']}"
+            + (" (dry run)" if dry else ""))
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, env=env, text=True,
+                                    encoding="utf-8", errors="replace")
+        except OSError as e:
+            log(f"cannot start dbus-monitor: {e}")
+            return 1
+        current["proc"] = proc
+        for n in notifications(proc.stdout):
+            handle(n, router, dry)
+        rc = proc.wait()
+        current["proc"] = None
+        if stop.is_set():
+            break
+        log(f"dbus-monitor exited with {rc}; retrying in 2 s")
+        stop.wait(2)
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Route desktop notifications to the phone and sounds.")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="print each decision as a JSON line; call neither omalauncher nor paplay")
+    ap.add_argument("--test-parse", metavar="FILE",
+                    help="parse a captured dbus-monitor dump and print the notifications as JSON")
+    ap.add_argument("--rules", default=str(DEFAULT_RULES), help="rules file (default: rules.toml next to this script)")
+    args = ap.parse_args(argv)
+    if args.dry_run and args.test_parse:
+        ap.error("--dry-run and --test-parse cannot be combined")
+
+    if args.test_parse:
+        with open(args.test_parse, encoding="utf-8", errors="replace") as f:
+            notes = list(notifications(f))
+        print(json.dumps(notes, indent=2, ensure_ascii=False))
+        return 0
+
+    try:
+        rules = load_rules(args.rules)
+    except RuleError as e:
+        log(f"bad rules: {e}")
+        return 2
+    log(f"{len(rules)} rules from {args.rules}")
+    if not args.dry_run:
+        for tool in ("omalauncher", "paplay", "dbus-monitor"):
+            if shutil.which(tool) is None:
+                log(f"warning: {tool} not found in PATH")
+    return watch(rules, args.dry_run)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

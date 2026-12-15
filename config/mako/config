@@ -1,4 +1,4 @@
-# moss-shadow (managed by daily-bg) — touch-friendly floating notification banners
+# monolith-slate (managed by daily-bg) — touch-friendly floating notification banners
 font=JetBrains Mono 11.5
 layer=overlay
 anchor=top-center
@@ -8,12 +8,12 @@ outer-margin=58,12,0,12
 margin=8
 padding=14,18,14,18
 
-background-color=#0d1310f5
-text-color=#e8f2e8
-border-color=#25362d
+background-color=#0f1114f5
+text-color=#edf0f3
+border-color=#2a3038
 border-size=2
 border-radius=20
-progress-color=over #1e2923
+progress-color=over #22262b
 
 icons=1
 max-icon-size=44
@@ -31,49 +31,49 @@ on-button-left=dismiss
 on-button-middle=invoke-default-action
 on-button-right=dismiss
 
-format=<span foreground="#87b892" weight="bold" size="small">%a</span>\n<b>%s</b>\n<span foreground="#b7c6b9">%b</span>
+format=<span foreground="#8ca6bf" weight="bold" size="small">%a</span>\n<b>%s</b>\n<span foreground="#bbc2ca">%b</span>
 
 [urgency=low]
-border-color=#25362d
+border-color=#2a3038
 default-timeout=3000
 
 [urgency=normal]
-border-color=#87b892cc
+border-color=#8ca6bfcc
 
 [urgency=critical]
-border-color=#cc6e6b
+border-color=#c96c6c
 default-timeout=15000
 
 [category=email]
-border-color=#749eb8
+border-color=#8ca6bf
 default-timeout=0
-format=<span foreground="#749eb8" weight="bold" size="small">󰇮 %a</span>\n<b>%s</b>\n<span foreground="#b7c6b9">%b</span>
+format=<span foreground="#8ca6bf" weight="bold" size="small">󰇮 %a</span>\n<b>%s</b>\n<span foreground="#bbc2ca">%b</span>
 
 [category=email.arrived]
-border-color=#cc6e6b
+border-color=#c96c6c
 default-timeout=0
-format=<span foreground="#cc6e6b" weight="bold" size="small">󰇮 %a</span>\n<b>%s</b>\n<span foreground="#b7c6b9">%b</span>
+format=<span foreground="#c96c6c" weight="bold" size="small">󰇮 %a</span>\n<b>%s</b>\n<span foreground="#bbc2ca">%b</span>
 
 [category=im.received]
-border-color=#87b892
-format=<span foreground="#87b892" weight="bold" size="small">󰍡 %a</span>\n<b>%s</b>\n<span foreground="#b7c6b9">%b</span>
+border-color=#85a88d
+format=<span foreground="#85a88d" weight="bold" size="small">󰍡 %a</span>\n<b>%s</b>\n<span foreground="#bbc2ca">%b</span>
 
 [category=transfer.complete]
-border-color=#72b0a6
+border-color=#7da7b0
 default-timeout=7000
 
 [category=device.error]
-border-color=#cc6e6b
+border-color=#c96c6c
 default-timeout=15000
 
 [category=presence.online]
 default-timeout=2000
 
 [app-name=Firefox]
-border-color=#ad86ad
+border-color=#a78db5
 
 [app-name=progress]
-progress-color=over #87b892
+progress-color=over #85a88d
 
 [mode=do-not-disturb]
 invisible=1

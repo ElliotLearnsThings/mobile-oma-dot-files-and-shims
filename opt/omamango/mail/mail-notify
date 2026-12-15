@@ -2,7 +2,7 @@
 """mail-notify: freedesktop notifications for new unread mail in the omalauncher inbox cache.
 Modes: once | watch (default: polls inbox mtime every 5 s). --dry-run prints JSON lines only.
 --baseline marks current ids as seen without notifying. Bodies are printed only by --dry-run."""
-import argparse, email.utils, json, math, os, subprocess, sys, tempfile, time
+import argparse, email.utils, json, math, os, select, signal, subprocess, sys, tempfile, time
 from datetime import datetime, timezone
 
 H = os.path.expanduser("~")
@@ -250,9 +250,34 @@ def main():
         if args.mode == "once" and not args.dry_run:
             print(n or 0)
         return 0
+    lp_path = os.path.join(os.environ.get("OMA_STATE") or os.path.join(H, ".cache", "omamango", "state"), "low-power")
+    r_fd, w_fd = os.pipe()
+    os.set_blocking(r_fd, False)
+    os.set_blocking(w_fd, False)
+    signal.signal(signal.SIGUSR1, lambda *_: None)
+    signal.signal(signal.SIGUSR2, lambda *_: None)
+    signal.set_wakeup_fd(w_fd, warn_on_full_buffer=False)
+
+    def lp_on():
+        try:
+            return open(lp_path).read().strip() == "on"
+        except OSError:
+            return False
+
+    def wait_or_wake(secs):
+        select.select([r_fd], [], [], secs)
+        try:
+            while os.read(r_fd, 64):
+                pass
+        except BlockingIOError:
+            pass
+
     force, last = args.baseline, None
     try:
         while True:
+            if lp_on():
+                wait_or_wake(60.0)
+                continue
             maybe_sync(args.sync_every)
             try:
                 mtime = os.stat(INBOX).st_mtime_ns
@@ -265,7 +290,7 @@ def main():
                         force = False
                 except Exception as e:
                     log("pass failed (%s)" % type(e).__name__)
-            time.sleep(POLL)
+            wait_or_wake(POLL)
     except KeyboardInterrupt:
         return 0
 
