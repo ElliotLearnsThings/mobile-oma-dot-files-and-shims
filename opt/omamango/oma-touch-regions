@@ -29,7 +29,7 @@ OVERLAY_COVERING = {"notif-drawer", "nwg-drawer", "launcher", "mango-launcher"}
 PTR_OVERLAYS = {"fuzzel"}
 
 _bar_cache = {}
-bar_hidden_by_us = False
+_last_fs = None
 _last_text = None
 _last_kbd_present = None
 
@@ -116,7 +116,7 @@ def bar_regions(mons, layers):
     if layer_names & OVERLAY_COVERING:
         return []
     mode = bar_mode()
-    if mode != "top" and NS in layer_names:
+    if NS in layer_names:
         return []
     name = "topvis" if mode == "top" else "barvis"
     try:
@@ -140,23 +140,36 @@ def bar_regions(mons, layers):
     return rects
 
 
-def fullscreen_policy():
-    global bar_hidden_by_us
+def bar_visibility_policy(kbd_present):
+    global _last_fs
     fc = ipc("get focusing-client")
-    if fc is None:
-        return
-    fs = bool(fc.get("is_fullscreen"))
+    if fc is not None:
+        fs = bool(fc.get("is_fullscreen"))
+        if fs != _last_fs:
+            _last_fs = fs
+            try:
+                with open(os.path.join(sd, "bar-fs"), "w") as f:
+                    f.write("1\n" if fs else "0\n")
+            except OSError:
+                pass
+    else:
+        try:
+            fs = open(os.path.join(sd, "bar-fs")).read().strip() == "1"
+        except OSError:
+            fs = False
+
     try:
-        vis = open(bar_file()).read().strip()
+        user_bar = open(os.path.join(sd, "bar")).read().strip() or "shown"
     except OSError:
-        vis = "hidden"
-    if fs and vis == "shown":
-        subprocess.run(["/root/.config/mango/bar/ui", "bar"], timeout=5)
-        bar_hidden_by_us = True
-    elif not fs and bar_hidden_by_us:
-        if vis == "hidden":
-            subprocess.run(["/root/.config/mango/bar/ui", "bar"], timeout=5)
-        bar_hidden_by_us = False
+        user_bar = "shown"
+    try:
+        cur_vis = open(os.path.join(sd, "barvis")).read().strip() or "shown"
+    except OSError:
+        cur_vis = "shown"
+
+    want = "hidden" if (kbd_present or fs or user_bar == "hidden") else "shown"
+    if cur_vis != want:
+        subprocess.run(["/root/.config/mango/bar/ui", "bar-sync"], timeout=5)
 
 
 def keyboard_rects(mons, layers):
@@ -179,7 +192,7 @@ def keyboard_rects(mons, layers):
                 f.write("shown\n" if any_present else "hidden\n")
         except OSError:
             pass
-    return rects
+    return rects, any_present
 
 
 def update():
@@ -191,12 +204,13 @@ def update():
     ldata = ipc("get all-layers")
     layers = (ldata or {}).get("layers", [])
     rects = []
+    kbd_present = False
     try:
-        rects = keyboard_rects(mons, layers)
+        rects, kbd_present = keyboard_rects(mons, layers)
     except Exception:
         pass
     try:
-        fullscreen_policy()
+        bar_visibility_policy(kbd_present)
     except Exception:
         pass
     ptrs = []

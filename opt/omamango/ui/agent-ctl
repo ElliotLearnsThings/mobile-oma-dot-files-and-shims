@@ -1,0 +1,566 @@
+#!/usr/bin/env python3
+"""CLI wrapper around /opt/omamango/ui/agent_store.py for omalauncher OWL widgets and scripts.
+
+Subcommands:
+  create [--image <path>...] <agent> [prompt]     Start a new detached agent thread (agy | claude)
+  reply  [--image <path>...] <tid> [prompt]       Send a follow-up turn to an existing thread
+  create-staged <agent> <slot> [prompt]           Start a thread consuming staged images from <slot>
+  reply-staged  <tid> <slot> [prompt]             Reply consuming staged images from <slot>
+  stage-pick <slot>                               Pick image(s) via Android file picker into <slot>
+  stage-clip <slot>                               Grab clipboard image into <slot>
+  stage-add <slot> <path...>                      Stage local image path(s) into <slot>
+  stage-rm <slot> <index>                         Remove staged image at index
+  stage-clear <slot>                              Clear staged images in <slot>
+  settle <tid>                                    Mark an unread/error thread as settled
+  unsettle <tid>                                  Move a settled thread back to unread
+  stop <tid>                                      Stop a currently working thread
+  delete <tid>                                    Permanently delete a thread and its log/images
+  cancel-queue <tid> [qid]                        Cancel a queued message (or all queued messages)
+  push <tid>                                      Ask the thread's agent to push (or ask for repo context if none)
+  set-repo [--tid <tid>] <repo> [--name <n>] [--branch <b>] [--remote <r>] [--clear]
+                                                  Register the repo this thread works under
+  set-push [--tid <tid>] <pushed|unpushed|clean|unknown> [--note <text>]
+                                                  Report push state for this thread
+  report [--tid <tid>] [--repo <r>] [--name <n>] [--branch <b>] [--remote <r>] [--clear-repo] [--push <st>] [--note <text>]
+                                                  Update repo and/or push state together
+  info [tid]                                      Print JSON repo/push metadata for a thread
+  default <agent>                                 Persist default agent (agy | claude)
+  reconcile                                       Reconcile any dead worker processes
+  attach-exec <tid>                               Attach inside existing/new tmux session under agent name (works while working)
+  attach-inner <tid>                              Interactive/live-watch runner executed inside the tmux window
+"""
+import argparse
+import json
+import os
+import select
+import shlex
+import shutil
+import subprocess
+import sys
+import termios
+import time
+import tty
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import agent_store  # noqa: E402
+
+
+def _extract_images_flag(args):
+    images = []
+    rest = []
+    i = 0
+    while i < len(args):
+        if args[i] in ("--image", "-i") and i + 1 < len(args):
+            images.append(args[i + 1])
+            i += 2
+        elif args[i].startswith("--image="):
+            images.append(args[i].split("=", 1)[1])
+            i += 1
+        else:
+            rest.append(args[i])
+            i += 1
+    return images, rest
+
+
+def _exec_agent_interactive(tid):
+    thread = agent_store.get_thread(tid)
+    if not thread:
+        print(f"Thread not found: {tid}", file=sys.stderr)
+        return 1
+
+    if thread.get("status") in ("unread", "error"):
+        agent_store.settle_thread(tid)
+
+    agent = thread.get("agent", "agy")
+    sid = thread.get("session_id")
+    cwd = thread.get("cwd") or agent_store.DEFAULT_CWDS.get(agent, agent_store.HOME)
+    if not os.path.isdir(cwd):
+        cwd = agent_store.HOME
+
+    os.chdir(cwd)
+    env = agent_store._worker_env(tid)
+
+    if agent == "claude":
+        argv = ["claude", "--resume", sid] if sid else ["claude"]
+    else:
+        argv = (
+            ["agy", "-r", sid, "--dangerously-skip-permissions"]
+            if sid
+            else ["agy", "--dangerously-skip-permissions"]
+        )
+
+    try:
+        os.execvpe(argv[0], argv, env)
+    except OSError as e:
+        print(f"Failed to launch {argv[0]}: {e}", file=sys.stderr)
+        return 127
+
+
+def _attach_inner(tid):
+    """Run inside the tmux window: if working, watch live & auto-attach on finish (or [t] to take over now)."""
+    thread = agent_store.get_thread(tid)
+    if not thread:
+        print(f"Thread not found: {tid}", file=sys.stderr)
+        return 1
+
+    if thread.get("status") == "working" and agent_store._pid_is_worker(thread.get("pid")):
+        agent = thread.get("agent", "agy")
+        title = thread.get("title", "Thread")
+        print(f"\033[1;36m╭─ Attached (live) · {agent} · {title}\033[0m")
+        print("\033[90m│ Background turn is running. Will auto-attach interactively when it finishes.\033[0m")
+        print("\033[90m│ Keys:  [t] take over now (stop bg)   [m] queue message   [q] close   [Ctrl-b d] detach\033[0m")
+        print("\033[1;36m╰──────────────────────────────────────────────────────────────────────────────\033[0m")
+
+        stdin_tty = sys.stdin.isatty()
+        old_term = termios.tcgetattr(sys.stdin.fileno()) if stdin_tty else None
+        try:
+            if stdin_tty:
+                tty.setcbreak(sys.stdin.fileno())
+            while True:
+                t = agent_store.get_thread(tid)
+                if not t:
+                    print("\nThread deleted.")
+                    return 0
+                working = t.get("status") == "working" and agent_store._pid_is_worker(t.get("pid"))
+                if not working:
+                    print("\n\033[1;32m✓ Background turn finished — attaching interactively...\033[0m\n")
+                    break
+                started = float(t.get("turn_started_at") or t.get("updated_at") or time.time())
+                el = max(0, int(time.time() - started))
+                qlen = len(t.get("queued_messages") or [])
+                qtxt = f" · {qlen} queued" if qlen else ""
+                sys.stdout.write(f"\r\033[K\033[34m󰔟 {agent} working… {el}s{qtxt}\033[0m  (t=takeover m=queue q=quit) ")
+                sys.stdout.flush()
+
+                if stdin_tty:
+                    rlist, _, _ = select.select([sys.stdin], [], [], 0.35)
+                    if rlist:
+                        ch = sys.stdin.read(1).lower()
+                        if ch == "t":
+                            if old_term is not None:
+                                termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, old_term)
+                                old_term = None
+                            print("\n\033[1;33m⚡ Stopping background worker and taking over interactively...\033[0m\n")
+                            agent_store.stop_thread(tid)
+                            time.sleep(0.25)
+                            break
+                        elif ch == "m":
+                            if old_term is not None:
+                                termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, old_term)
+                            try:
+                                msg = input("\nQueue message> ").strip()
+                            except EOFError:
+                                msg = ""
+                            if msg:
+                                agent_store.send_followup(tid, msg)
+                                print("\033[32m✓ Queued for next turn.\033[0m")
+                            if stdin_tty:
+                                old_term = termios.tcgetattr(sys.stdin.fileno())
+                                tty.setcbreak(sys.stdin.fileno())
+                        elif ch == "q":
+                            print("\nDetaching watcher (agent continues in background).")
+                            return 0
+                else:
+                    time.sleep(0.4)
+        finally:
+            if stdin_tty and old_term is not None:
+                try:
+                    termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, old_term)
+                except Exception:
+                    pass
+
+    return _exec_agent_interactive(tid)
+
+
+def _find_tmux_window_for_tid(tmux_bin, tid):
+    """Return (session_name, window_id) if any tmux window is already tagged with @omamango_tid == tid."""
+    try:
+        res = subprocess.run(
+            [tmux_bin, "list-windows", "-a", "-F", "#{session_name}\t#{window_id}\t#{@omamango_tid}"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=3.0,
+        )
+        if res.returncode != 0:
+            return None, None
+        for line in (res.stdout or "").splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 3 and parts[2].strip() == tid:
+                return parts[0].strip(), parts[1].strip()
+    except Exception:
+        pass
+    return None, None
+
+
+def _attach_exec(tid):
+    """Attach inside an existing or new tmux session named after the agent (e.g. 'agy' or 'claude')."""
+    thread = agent_store.get_thread(tid)
+    if not thread:
+        print(f"Thread not found: {tid}", file=sys.stderr)
+        return 1
+
+    tmux_bin = shutil.which("tmux")
+    if not tmux_bin:
+        return _attach_inner(tid)
+
+    agent = thread.get("agent", "agy")
+    cwd = thread.get("cwd") or agent_store.DEFAULT_CWDS.get(agent, agent_store.HOME)
+    if not os.path.isdir(cwd):
+        cwd = agent_store.HOME
+
+    sess_name = agent_store.tmux_session_name(thread)
+    win_name = agent_store.tmux_window_name(thread)
+    ctl_bin = os.path.realpath(__file__)
+    inner_cmd = f"python3 {shlex.quote(ctl_bin)} attach-inner {shlex.quote(tid)}"
+    env = agent_store._worker_env(tid)
+
+    # 1. Reuse existing tmux window for this exact thread if already open anywhere
+    existing_sess, existing_wid = _find_tmux_window_for_tid(tmux_bin, tid)
+    if existing_sess and existing_wid:
+        subprocess.run([tmux_bin, "select-window", "-t", existing_wid], env=env, stderr=subprocess.DEVNULL)
+        target_sess = existing_sess
+    else:
+        # 2. Attach inside existing tmux session under agent name, or create new tmux session under agent name
+        has_sess = subprocess.run(
+            [tmux_bin, "has-session", "-t", sess_name],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+        ).returncode == 0
+
+        if has_sess:
+            res = subprocess.run(
+                [tmux_bin, "new-window", "-P", "-F", "#{window_id}", "-t", sess_name, "-n", win_name, "-c", cwd, inner_cmd],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+            )
+            wid = (res.stdout or "").strip()
+        else:
+            res = subprocess.run(
+                [tmux_bin, "new-session", "-d", "-P", "-F", "#{window_id}", "-s", sess_name, "-n", win_name, "-c", cwd, inner_cmd],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+            )
+            wid = (res.stdout or "").strip()
+
+        if wid:
+            subprocess.run(
+                [tmux_bin, "set-option", "-w", "-t", wid, "@omamango_tid", tid],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=env,
+            )
+            subprocess.run(
+                [tmux_bin, "select-window", "-t", wid],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=env,
+            )
+        target_sess = sess_name
+
+    # 3. Attach or switch-client into the tmux session
+    in_tmux = bool(os.environ.get("TMUX"))
+    if in_tmux:
+        argv = [tmux_bin, "switch-client", "-t", target_sess]
+    else:
+        argv = [tmux_bin, "attach-session", "-t", target_sess]
+    try:
+        os.execvpe(argv[0], argv, env)
+    except OSError as e:
+        print(f"Failed to attach tmux session {target_sess}: {e}", file=sys.stderr)
+        return _attach_inner(tid)
+
+
+def _resolve_tid(explicit_tid, positional_args):
+    """Resolve thread ID from --tid, optional leading thread ID positional arg, or $OMAMANGO_THREAD_ID."""
+    rest = list(positional_args)
+    if explicit_tid:
+        return explicit_tid, rest
+    if rest and rest[0].startswith("t_") and agent_store.get_thread(rest[0]) is not None:
+        return rest[0], rest[1:]
+    env_tid = os.environ.get("OMAMANGO_THREAD_ID", "").strip()
+    if env_tid:
+        return env_tid, rest
+    return None, rest
+
+
+def _cmd_set_repo(argv):
+    p = argparse.ArgumentParser(prog="agent-ctl set-repo")
+    p.add_argument("--tid", default=None)
+    p.add_argument("--name", default=None)
+    p.add_argument("--branch", default=None)
+    p.add_argument("--remote", default=None)
+    p.add_argument("--clear", action="store_true")
+    p.add_argument("rest", nargs="*")
+    ns = p.parse_args(argv)
+    tid, rest = _resolve_tid(ns.tid, ns.rest)
+    if not tid:
+        print("Missing thread ID (pass --tid <tid> or set OMAMANGO_THREAD_ID)", file=sys.stderr)
+        return 2
+    if ns.clear:
+        t = agent_store.set_thread_repo(tid, None, clear=True)
+    else:
+        if not rest:
+            print("Usage: agent-ctl set-repo [--tid <tid>] <repo> [--name <n>] [--branch <b>] [--remote <r>]", file=sys.stderr)
+            return 2
+        repo = " ".join(rest).strip()
+        t = agent_store.set_thread_repo(tid, repo, name=ns.name, branch=ns.branch, remote=ns.remote)
+    if not t:
+        print(f"Thread not found: {tid}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _cmd_set_push(argv):
+    p = argparse.ArgumentParser(prog="agent-ctl set-push")
+    p.add_argument("--tid", default=None)
+    p.add_argument("--note", default=None)
+    p.add_argument("rest", nargs="*")
+    ns = p.parse_args(argv)
+    tid, rest = _resolve_tid(ns.tid, ns.rest)
+    if not tid:
+        print("Missing thread ID (pass --tid <tid> or set OMAMANGO_THREAD_ID)", file=sys.stderr)
+        return 2
+    if not rest:
+        print("Usage: agent-ctl set-push [--tid <tid>] <pushed|unpushed|clean|unknown> [--note <text>]", file=sys.stderr)
+        return 2
+    state = rest[0]
+    note = ns.note if ns.note is not None else (" ".join(rest[1:]).strip() or None)
+    try:
+        t = agent_store.set_thread_push_state(tid, state, note=note)
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        return 2
+    if not t:
+        print(f"Thread not found: {tid}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _cmd_report(argv):
+    p = argparse.ArgumentParser(prog="agent-ctl report")
+    p.add_argument("--tid", default=None)
+    p.add_argument("--repo", default=None)
+    p.add_argument("--name", default=None)
+    p.add_argument("--branch", default=None)
+    p.add_argument("--remote", default=None)
+    p.add_argument("--clear-repo", action="store_true")
+    p.add_argument("--push", dest="push_state", default=None)
+    p.add_argument("--note", default=None)
+    p.add_argument("rest", nargs="*")
+    ns = p.parse_args(argv)
+    tid, _ = _resolve_tid(ns.tid, ns.rest)
+    if not tid:
+        print("Missing thread ID (pass --tid <tid> or set OMAMANGO_THREAD_ID)", file=sys.stderr)
+        return 2
+    try:
+        t = agent_store.report_thread_state(
+            tid,
+            repo=ns.repo,
+            name=ns.name,
+            branch=ns.branch,
+            remote=ns.remote,
+            clear_repo=ns.clear_repo,
+            push_state=ns.push_state,
+            note=ns.note,
+        )
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        return 2
+    if not t:
+        print(f"Thread not found: {tid}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _cmd_info(argv):
+    p = argparse.ArgumentParser(prog="agent-ctl info")
+    p.add_argument("--tid", default=None)
+    p.add_argument("rest", nargs="*")
+    ns = p.parse_args(argv)
+    tid, _ = _resolve_tid(ns.tid, ns.rest)
+    if not tid:
+        print("Missing thread ID (pass [tid] or set OMAMANGO_THREAD_ID)", file=sys.stderr)
+        return 2
+    t = agent_store.get_thread(tid)
+    if not t:
+        print(f"Thread not found: {tid}", file=sys.stderr)
+        return 1
+    out = {
+        "id": t.get("id"),
+        "agent": t.get("agent"),
+        "status": t.get("status"),
+        "cwd": t.get("cwd"),
+        "repo": t.get("repo"),
+        "repo_name": t.get("repo_name"),
+        "repo_branch": t.get("repo_branch"),
+        "repo_remote": t.get("repo_remote"),
+        "push_state": t.get("push_state", "unknown"),
+        "push_note": t.get("push_note"),
+        "push_done": agent_store.is_push_done(t),
+    }
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
+def main():
+    args = sys.argv[1:]
+    if not args:
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+
+    cmd = args[0]
+    if cmd == "create":
+        images, rest = _extract_images_flag(args[1:])
+        if len(rest) < 1:
+            return 2
+        agent = rest[0]
+        prompt = " ".join(rest[1:]).strip()
+        if not prompt and not images:
+            return 2
+        t = agent_store.create_thread(agent, prompt, images=images)
+        if t:
+            print(t["id"])
+            return 0
+        return 1
+
+    if cmd == "reply":
+        images, rest = _extract_images_flag(args[1:])
+        if len(rest) < 1:
+            return 2
+        tid = rest[0]
+        prompt = " ".join(rest[1:]).strip()
+        if not prompt and not images:
+            return 2
+        t = agent_store.send_followup(tid, prompt, images=images)
+        return 0 if t else 1
+
+    if cmd == "create-staged":
+        if len(args) < 3:
+            return 2
+        agent = args[1]
+        slot = args[2]
+        prompt = " ".join(args[3:]).strip()
+        images = agent_store.stage_pop(slot)
+        if not prompt and not images:
+            return 2
+        t = agent_store.create_thread(agent, prompt, images=images)
+        if t:
+            print(t["id"])
+            return 0
+        return 1
+
+    if cmd == "reply-staged":
+        if len(args) < 3:
+            return 2
+        tid = args[1]
+        slot = args[2]
+        prompt = " ".join(args[3:]).strip()
+        images = agent_store.stage_pop(slot)
+        if not prompt and not images:
+            return 2
+        t = agent_store.send_followup(tid, prompt, images=images)
+        return 0 if t else 1
+
+    if cmd == "stage-pick" and len(args) >= 2:
+        slot = args[1]
+        picked = agent_store.pick_phone_images()
+        if picked:
+            agent_store.stage_add(slot, picked)
+            for p in picked:
+                print(p)
+        return 0
+
+    if cmd == "stage-clip" and len(args) >= 2:
+        slot = args[1]
+        p = agent_store.grab_clipboard_image()
+        if p:
+            agent_store.stage_add(slot, [p])
+            print(p)
+            return 0
+        return 1
+
+    if cmd == "stage-add" and len(args) >= 3:
+        agent_store.stage_add(args[1], args[2:])
+        return 0
+
+    if cmd == "stage-rm" and len(args) >= 3:
+        try:
+            idx = int(args[2])
+        except ValueError:
+            return 2
+        agent_store.stage_remove(args[1], idx)
+        return 0
+
+    if cmd == "stage-clear" and len(args) >= 2:
+        agent_store.stage_clear(args[1])
+        return 0
+
+    if cmd == "settle" and len(args) >= 2:
+        agent_store.settle_thread(args[1])
+        return 0
+
+    if cmd == "unsettle" and len(args) >= 2:
+        agent_store.unsettle_thread(args[1])
+        return 0
+
+    if cmd == "stop" and len(args) >= 2:
+        agent_store.stop_thread(args[1])
+        return 0
+
+    if cmd == "delete" and len(args) >= 2:
+        agent_store.delete_thread(args[1])
+        return 0
+
+    if cmd == "cancel-queue" and len(args) >= 2:
+        qid = args[2] if len(args) >= 3 else None
+        agent_store.cancel_queued(args[1], qid)
+        return 0
+
+    if cmd == "push" and len(args) >= 2:
+        t = agent_store.push_thread(args[1])
+        return 0 if t else 1
+
+    if cmd == "set-repo":
+        return _cmd_set_repo(args[1:])
+
+    if cmd == "set-push":
+        return _cmd_set_push(args[1:])
+
+    if cmd == "report":
+        return _cmd_report(args[1:])
+
+    if cmd == "info":
+        return _cmd_info(args[1:])
+
+    if cmd == "default" and len(args) >= 2:
+        agent_store.set_default_agent(args[1])
+        return 0
+
+    if cmd == "reconcile":
+        agent_store.load_state(reconcile=True)
+        return 0
+
+    if cmd == "attach-exec" and len(args) >= 2:
+        return _attach_exec(args[1])
+
+    if cmd == "attach-inner" and len(args) >= 2:
+        return _attach_inner(args[1])
+
+    print(f"Unknown command: {cmd}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

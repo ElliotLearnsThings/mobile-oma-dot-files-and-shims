@@ -1,0 +1,2677 @@
+widget "hub" {
+  // Unified multi-page home hub:
+  //   clock   - digital clock, panoramic day/night OSS ASCII sky & pendulum, next alarm, launches Samsung Clock
+  //   notifs  - Linux notification history (synced with mango's notif_store), ASCII signal wave
+  //   agents  - detached agents (synced with omamango-agents/threads.json), ASCII bot + full screen
+  //   pwrtop  - real battery draw, power graph, top Linux procs, ASCII power core
+  //   mango   - mango & session power states (hypr, tmux, zen), ASCII tiling/eco-bonsai/sleep art
+  //   wallet  - Swedbank shimmering ASCII card, launches Google Wallet
+  meta { owl: 29 }
+  page: 1
+  order: 1
+  size: 6x7
+  minSize: 5x5
+  fps: modes.saver ? 2 : 6
+
+  requires { pacman: ["python", "procps-ng", "btop"] }
+
+  // ---- Sources ----
+  source now = clock every 1s
+  source alarm = android.alarm
+  source modes = android.modes
+  source pw = android.power every 3s
+  source bat = android.battery every 30s
+  source sys = android.system every 300s
+  source store = file("~/.local/share/omamango-agents/threads.json") json
+  source snap = file("~/.cache/omamango/session-snapshot.json") json
+
+  state nfTick = 0
+  source notifData = cmd("python3 ~/.config/omalauncher/kit/notif-ctl.py dump # ${nfTick}") every 5s json
+
+  state stTick = 0
+  source sess = cmd("""dm=~/.cache/omamango
+dh=~/.cache/omahypr
+ms=$(/opt/omamango/mango-window status 2>/dev/null)
+case "$ms" in running) m=up;; "running, no window") m=nowin;; hung) m=hung;; *) m=down;; esac
+echo "mango $m $(test -e $dm/keep && echo keep || echo -) $(test -e $dm/closed && echo closed || echo -) $(cat $dm/launch 2>/dev/null || echo new) $(cat $dm/state/low-power 2>/dev/null || echo off)"
+h=$(pgrep -x Hyprland >/dev/null && echo up || echo down)
+echo "hypr $h $(test -e $dh/keep && echo keep || echo -) $(test -e $dh/closed && echo closed || echo -)"
+echo "tmux $(tmux has-session -t workspace 2>/dev/null && echo up || echo down)"
+echo "zen $(pgrep -f '^/opt/zen/zen( |$)' >/dev/null && echo up || echo down) $(test -e ~/.cache/omazen/keep && echo keep || echo -)"
+# ${stTick}""") every 20s
+
+  source top = cmd("""top -b -n2 -d0.8 -w 200 -e k -o %CPU | awk '/^top -/{n++} n==2 && $1 ~ /^[0-9]+$/ && $12 !~ /^(libproot.so|top|awk|bash|zsh|sh|sleep|head|timeout|owl-check|owl-send)$/ {print $1, $9, $6, $12}' | head -7""") every 4s
+
+  // ---- Shared & Navigation State ----
+  state tab = "clock" persist          // "clock" | "notifs" | "agents" | "pwrtop" | "mango" | "wallet"
+  state screenMode = "agents"          // "agents" | "notifs"
+
+  // ---- Notifications State ----
+  state nfFilter = "open" persist      // "open" | "current" | "handled"
+  state nfCopiedId = ""
+
+  // ---- Agents State ----
+  state ag = "agy" persist
+  state tileDraft = ""
+  state screenDraft = ""
+  state replyDraft = ""
+  state viewTid = ""
+  state tookAction = false
+  state settledOpen = true persist
+  state dragId = ""
+  state dragX = 0
+  state delArmed = ""
+  state copiedIdx = -1
+
+  // ---- pwrtop State ----
+  state armed = null
+  state msg = ""
+
+  // Keep selected agent synced with mango's default_agent
+  on store first {
+    if value.default_agent == "agy" || value.default_agent == "claude" {
+      ag = value.default_agent
+    }
+  }
+
+  // Reconcile dead agent workers only while something is running
+  every 15s {
+    if workingCount > 0 {
+      run("python3 /opt/omamango/ui/agent-ctl reconcile")
+    }
+  }
+
+  // ---- Common Theme & Layout Values ----
+  let dim = mix(foreground, background, 0.48)
+  let wideTile = (tileWidth ?? 360) >= 340
+  let scrW = screenWidth ?? 400
+  let f2 = floor(time * 2)
+  let f3 = floor(time * 3)
+  let f4 = floor(time * 4)
+  let f6 = floor(time * 6)
+
+  // ---- Clock Values ----
+  let hhmm = fmtTime(now, "HH:mm")
+  let secStr = fmtTime(now, "ss")
+  let dateStr = fmtTime(now, "EEE, d MMM yyyy")
+  let hourNum = num(fmtTime(now, "H"), 12)
+  let minNum = num(fmtTime(now, "m"), 0)
+  let isNight = hourNum >= 20 || hourNum < 6
+  let dayPct = clamp(round((hourNum * 60 + minNum) / 1440 * 100), 0, 100)
+  let dayBars = clamp(round(dayPct / 10), 0, 10)
+  let alarmSet = alarm != null && alarm.set == true && alarm.time != null
+  let alarmStr = alarmSet ? fmtTime(alarm.time, "EEE HH:mm") : "none"
+
+  // Clock OSS ASCII Sky & Pendulum Animation (pure crisp monochrome ASCII, no emojis)
+  let skyDrift = f2 % 10
+  let skyDrift2 = (f2 + 5) % 10
+  let sunRayA = ["   \\  |  /   ", "    | / -    ", "   /  -  \\   ", "    - \\ |    "][f2 % 4]
+  let sunRayB = [" -- ( ❂ ) -- ", "  - ( ✺ ) -  ", " -- ( ✹ ) -- ", "  - ( ✸ ) -  "][f2 % 4]
+  let sunRayC = ["   /  |  \\   ", "    - / |    ", "   \\  -  /   ", "    | \\ -    "][f2 % 4]
+  let birdGlyph = ["^v^", "-v-", "_v_", "-v-"][f3 % 4]
+  let starA = ["✦", "·", "*", "·"][f2 % 4]
+  let starB = ["·", "*", "·", "✦"][(f2 + 1) % 4]
+  let starC = ["*", "·", "✦", "·"][(f2 + 2) % 4]
+  let waterA = ["~˜~˜~˜~˜~˜~˜~˜~˜~˜~˜~˜~˜~˜~˜~˜~˜~˜~˜~˜~˜", "˜~˜~˜~˜~˜~˜~˜~˜~˜~˜~˜~˜~˜~˜~˜~˜~˜~˜~˜~˜~"][f2 % 2]
+  let waterB = ["  ≈   ~   ≈   ~   ≈   ~   ≈   ~   ≈   ~ ", " ~   ≈   ~   ≈   ~   ≈   ~   ≈   ~   ≈  "][f2 % 2]
+  let pendPos = [0, 1, 2, 3, 4, 3, 2, 1][f4 % 8]
+  let pendRow1 = ["    /    ", "   /     ", "    |    ", "     \\   ", "      \\  "][pendPos]
+  let pendRow2 = ["   (●)   ", "  (●)    ", "   (●)   ", "    (●)  ", "     (●) "][pendPos]
+
+  // ---- Linux Notifications Values ----
+  let nfCounts = notifData.counts ?? {open: 0, current: 0, handled: 0}
+  let nfOpenCount = nfCounts.open ?? 0
+  let nfCurCount = nfCounts.current ?? 0
+  let nfHandCount = nfCounts.handled ?? 0
+  let nfOpenList = notifData.open ?? []
+  let nfCurList = notifData.current ?? []
+  let nfHandList = notifData.handled ?? []
+  let nfActiveList = nfFilter == "current" ? nfCurList : nfFilter == "handled" ? nfHandList : nfOpenList
+
+  // Notifications OSS ASCII Signal Animation
+  let sigL = ["   ", "  (", " ((", "((("][f3 % 4]
+  let sigR = ["   ", ")  ", ")) ", ")))"][f3 % 4]
+  let bellCh = nfOpenCount > 0 ? ["[✉]", "[!]", "[✉]", "[•]"][f3 % 4] : "[✓]"
+  let eqBars = nfOpenCount > 0
+    ? ["▁▃▆█▅▂", "▃▆█▅▂▄", "▆█▅▂▄▇", "█▅▂▄▇▃", "▅▂▄▇▃▁", "▂▄▇▃▁▅"][f4 % 6]
+    : ["·.oO°.", ".oO°.·", "oO°.·.", "O°.·.o", "°.·.oO", ".·.oO°"][f2 % 6]
+
+  // ---- Agents Values ----
+  let allThreads = store.threads ?? []
+  let workingList = allThreads.filter(t => t.status == "working").sortBy(t => -(t.updated_at ?? 0))
+  let unreadList = allThreads.filter(t => t.status == "unread").sortBy(t => -(t.updated_at ?? 0))
+  let errorList = allThreads.filter(t => t.status == "error").sortBy(t => -(t.updated_at ?? 0))
+  let activeList = workingList + unreadList + errorList
+  let settledList = allThreads
+    .filter(t => t.status == "settled")
+    .sortBy(t => -((t.settled_at ?? 0) > 0 ? t.settled_at : (t.updated_at ?? 0)))
+    .take(20)
+  let workingCount = len(workingList)
+  let unreadCount = len(unreadList)
+  let errorCount = len(errorList)
+  let settledCount = len(settledList)
+  let tileSettled = settledList.take(len(activeList) == 0 ? 4 : 2)
+  let curThread = viewTid != "" ? allThreads.find(t => t.id == viewTid) : null
+  let curMsgs = curThread != null ? (curThread.messages ?? []) : []
+  let curQueued = curThread != null ? (curThread.queued_messages ?? []) : []
+  let curWorking = curThread != null && curThread.status == "working"
+  let curElapsed = curThread != null ? max(0, floor(now - (curThread.turn_started_at ?? curThread.updated_at ?? now))) : 0
+  let agColor = ag == "claude" ? orange : accent
+  let summaryText = join(
+    (workingCount > 0 ? ["${workingCount} working"] : [])
+    + (unreadCount > 0 ? ["${unreadCount} new"] : [])
+    + (errorCount > 0 ? ["${errorCount} err"] : []),
+    " · "
+  )
+  let headerSummary = summaryText != "" ? summaryText : (settledCount > 0 ? "${settledCount} settled" : "idle")
+
+  // Agents OSS ASCII Bot Animation (perfectly aligned 3-line robot)
+  let spinCh = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][f6 % 10]
+  let botAnt = workingCount > 0 ? "  (${spinCh})  "
+    : errorCount > 0 ? ["  (!)  ", "  ( )  "][f4 % 2]
+    : unreadCount > 0 ? [" ((✦)) ", "  (✦)  "][f3 % 2]
+    : ["   |   ", "   ·   "][f2 % 2]
+  let botFace = workingCount > 0 ? ["│=●  │", "│ =● │", "│  ●=│", "│ ●= │"][f4 % 4]
+    : errorCount > 0 ? ["│x__x│", "│X__X│"][f4 % 2]
+    : unreadCount > 0 ? ["│^__^│", "│o__o│"][f2 % 2]
+    : f2 % 7 == 0 ? "│-__-│" : "│o__o│"
+  let botCol = workingCount > 0 ? blue : errorCount > 0 ? red : unreadCount > 0 ? green : agColor
+
+  // ---- pwrtop Values ----
+  let watts = pw.watts != null ? abs(pw.watts) : null
+  let charging = pw.watts != null && pw.watts > 0
+  let hist = history(watts, 60) persist
+  let procs = lines(top ?? "").filter(l => len(words(l)) >= 4).map(l => { pid: words(l)[0], cpu: num(words(l)[1], 0), mem: num(words(l)[2], 0) * 1024, name: words(l)[3] })
+  let cores = sys.cpu.cores ?? 8
+  let lvl = bat.level ?? 0
+  let cells = round(lvl / 10)
+  let hot = (watts ?? 0) > 4
+  let cpuSum = max(sum(procs, x => x.cpu), 0.01)
+  let cpuTop = max(max(procs.map(x => x.cpu)), 0.01)
+  let batc = lvl < 20 ? red : charging ? green : accent
+  let peak = len(hist) > 0 ? max(max(hist), 0.1) : 1
+  let lv = hist.map(v => clamp(round(v / peak * 16), 1, 16))
+  let blk = " ▁▂▃▄▅▆▇█"
+  let gTop = lv.map(l => {text: l > 8 ? sub(blk, l - 8, l - 7) : " ", color: l > 12 ? red : yellow})
+  let gBot = lv.map(l => {text: l >= 8 ? "█" : sub(blk, l, l + 1), color: l > 12 ? red : l > 8 ? yellow : green})
+  let cellsSpans = range(10).map(k => {text: k < cells ? "█" : "░", color: k < cells ? (lvl < 20 ? red : lvl < 50 ? yellow : green) : dim})
+  let pwrFlow = charging
+    ? ["» ⚡ »  ", " » ⚡ » ", "  » ⚡ »", "»  » ⚡"][f4 % 4]
+    : hot
+    ? ["≈~▲~≈ ", "~▲~≈~ ", "▲~≈~▲ ", "~≈~▲~ "][f4 % 4]
+    : ["▸·····", "·▸····", "··▸···", "···▸··", "····▸·", "·····▸"][f4 % 6]
+
+  // ---- Sessions / Mango Power States Values ----
+  let sl = lines(sess ?? "").map(l => words(l))
+  let ms = sl.find(x => x[0] == "mango") ?? ["mango", "down", "-", "-", "new", "off"]
+  let mUp = ms[1] == "up" || ms[1] == "nowin" || ms[1] == "hung"
+  let mKeep = ms[2] == "keep"
+  let mClosed = ms[3] == "closed"
+  let mResume = ms[4] == "resume"
+  let mEco = ms[5] == "on"
+  let hs = sl.find(x => x[0] == "hypr") ?? ["hypr", "down", "-", "-"]
+  let hUp = hs[1] == "up"
+  let hKeep = hs[2] == "keep"
+  let hClosed = hs[3] == "closed"
+  let ts = sl.find(x => x[0] == "tmux") ?? ["tmux", "down"]
+  let zs = sl.find(x => x[0] == "zen") ?? ["zen", "down", "-"]
+  let snapClients = (snap != null && snap.clients != null) ? snap.clients : []
+  let snapCount = len(snapClients)
+  let snapTime = (snap != null && snap.saved_at != null) ? fmtTime(snap.saved_at, "HH:mm") : ""
+
+  // Mango Power State OSS ASCII Art Animation (exact aligned widths + panoramic state visual)
+  let mPane = f2 % 3
+  let mSleep = ["   z    ", "  z Z   ", " z Z z  ", "  Z z   "][f2 % 4]
+  let mEcoTop = ["╭──≈≈──╮", "╭──~~──╮"][f2 % 2]
+  let mEcoMid = ["│ ~eco │", "│ eco~ │"][f2 % 2]
+  let mStateCol = ms[1] == "hung" ? red : mEco ? green : mUp ? accent : dim
+  let bonsaiSway = ["  ", " ", "", " "][f2 % 4]
+  let ecoPulse = ["·  ∘  °  ∘  ·", "∘  °  ∘  ·  ∘", "°  ∘  ·  ∘  °"][f2 % 3]
+
+  // ---- Active Tab Badge Counts ----
+  let agBadge = workingCount > 0 ? workingCount : unreadCount > 0 ? unreadCount : errorCount
+  let agBadgeCol = workingCount > 0 ? blue : unreadCount > 0 ? green : red
+
+  // ==================== TILE VIEW ====================
+  Column {
+    fill: true
+    gap: 5
+
+    // ---- Top Page Switcher Bar (6 dedicated pages) ----
+    Row {
+      fill: width
+      align: center
+      gap: 3
+
+      // 1: Clock
+      Row {
+        weight: 1
+        align: center
+        padding: [4, 5]
+        radius: 8 * corners
+        background: tab == "clock" ? alpha(accent, 0.22) : alpha(foreground, 0.04)
+        border: 1
+        borderColor: tab == "clock" ? alpha(accent, 0.60) : alpha(foreground, 0.08)
+        onTap: { tab = "clock"; haptic("light") }
+        Text {
+          text: hhmm
+          font: mono
+          fontSize: 10
+          bold: tab == "clock"
+          color: tab == "clock" ? accent : muted
+          align: center
+          weight: 1
+          maxLines: 1
+        }
+      }
+
+      // 2: Linux Notifications
+      Row {
+        weight: 1
+        align: center
+        padding: [4, 5]
+        radius: 8 * corners
+        background: tab == "notifs" ? alpha(green, 0.20) : alpha(foreground, 0.04)
+        border: 1
+        borderColor: tab == "notifs" ? alpha(green, 0.60) : nfOpenCount > 0 ? alpha(accent, 0.28) : alpha(foreground, 0.08)
+        onTap: { tab = "notifs"; nfTick = nfTick + 1; haptic("light") }
+        Text {
+          text: nfOpenCount > 0 ? "ntf·${nfOpenCount}" : "ntf"
+          font: mono
+          fontSize: 10
+          bold: tab == "notifs" || nfOpenCount > 0
+          color: tab == "notifs" ? green : nfOpenCount > 0 ? foreground : muted
+          align: center
+          weight: 1
+          maxLines: 1
+        }
+      }
+
+      // 3: Agents
+      Row {
+        weight: 1
+        align: center
+        padding: [4, 5]
+        radius: 8 * corners
+        background: tab == "agents" ? alpha(agColor, 0.22) : alpha(foreground, 0.04)
+        border: 1
+        borderColor: tab == "agents" ? alpha(agColor, 0.60) : agBadge > 0 ? alpha(agBadgeCol, 0.35) : alpha(foreground, 0.08)
+        onTap: { tab = "agents"; haptic("light") }
+        Text {
+          text: agBadge > 0 ? "agt·${agBadge}" : "agt"
+          font: mono
+          fontSize: 10
+          bold: tab == "agents" || agBadge > 0
+          color: tab == "agents" ? agColor : agBadge > 0 ? agBadgeCol : muted
+          align: center
+          weight: 1
+          maxLines: 1
+        }
+      }
+
+      // 4: pwrtop
+      Row {
+        weight: 1
+        align: center
+        padding: [4, 5]
+        radius: 8 * corners
+        background: tab == "pwrtop" ? alpha(yellow, 0.20) : alpha(foreground, 0.04)
+        border: 1
+        borderColor: tab == "pwrtop" ? alpha(yellow, 0.60) : alpha(foreground, 0.08)
+        onTap: { tab = "pwrtop"; haptic("light") }
+        Text {
+          text: watts != null ? "${fixed(watts, 1)}W" : "pwr"
+          font: mono
+          fontSize: 10
+          bold: tab == "pwrtop"
+          color: tab == "pwrtop" ? yellow : charging ? green : hot ? red : muted
+          align: center
+          weight: 1
+          maxLines: 1
+        }
+      }
+
+      // 5: Mango / Power States
+      Row {
+        weight: 1
+        align: center
+        padding: [4, 5]
+        radius: 8 * corners
+        background: tab == "mango" ? alpha(mStateCol, 0.20) : alpha(foreground, 0.04)
+        border: 1
+        borderColor: tab == "mango" ? alpha(mStateCol, 0.60) : alpha(foreground, 0.08)
+        onTap: { tab = "mango"; stTick = stTick + 1; haptic("light") }
+        Text {
+          text: mUp ? "●mgo" : "○mgo"
+          font: mono
+          fontSize: 10
+          bold: tab == "mango"
+          color: tab == "mango" ? mStateCol : mUp ? green : muted
+          align: center
+          weight: 1
+          maxLines: 1
+        }
+      }
+
+      // 6: Wallet
+      Row {
+        weight: 1
+        align: center
+        padding: [4, 5]
+        radius: 8 * corners
+        background: tab == "wallet" ? alpha("#ff6a2e", 0.22) : alpha(foreground, 0.04)
+        border: 1
+        borderColor: tab == "wallet" ? alpha("#ff6a2e", 0.65) : alpha(foreground, 0.08)
+        onTap: { tab = "wallet"; haptic("light") }
+        Text {
+          text: "pay"
+          font: mono
+          fontSize: 10
+          bold: tab == "wallet"
+          color: tab == "wallet" ? "#ff6a2e" : muted
+          align: center
+          weight: 1
+          maxLines: 1
+        }
+      }
+    }
+
+    // ==================== PAGE 1: CLOCK (Samsung Clock) ====================
+    if tab == "clock" {
+      Column {
+        weight: 1
+        fill: width
+        gap: 6
+
+        // Big Clock + Animated OSS ASCII Horizon Scene (tap opens Samsung Clock)
+        Column {
+          fill: width
+          gap: 3
+          padding: [12, 10]
+          radius: 10 * corners
+          background: alpha(foreground, 0.05)
+          border: 1
+          borderColor: alpha(accent, 0.30)
+          onTap: {
+            haptic("light")
+            androidApp("com.sec.android.app.clockpackage")
+          }
+
+          Row {
+            fill: width
+            align: center
+            Text {
+              font: mono; fontSize: 10
+              spans: [
+                {text: "▌", color: accent},
+                {text: "clock", color: foreground, bold: true},
+                {text: isNight ? " · night sky" : " · daylight", color: dim}
+              ]
+              weight: 1
+            }
+            Text {
+              text: "samsung clock ↗"
+              font: mono; fontSize: 10; color: accent
+            }
+          }
+
+          // Big live clock readout + ticking ASCII pendulum
+          Row {
+            fill: width
+            align: center
+            gap: 8
+            padding: [0, 4]
+            Column {
+              weight: 1
+              gap: 2
+              Row {
+                align: center
+                gap: 6
+                Text {
+                  text: hhmm
+                  font: mono
+                  fontSize: 46
+                  bold: true
+                  color: foreground
+                }
+                Text {
+                  text: ":${secStr}"
+                  font: mono
+                  fontSize: 18
+                  bold: true
+                  color: accent
+                }
+              }
+              Text {
+                text: dateStr
+                font: mono
+                fontSize: 11
+                color: muted
+                maxLines: 1
+              }
+            }
+            Column {
+              width: 74
+              gap: 0
+              align: center
+              Text { text: "╭───────╮"; font: mono; fontSize: 10; color: dim; align: center }
+              Text { text: pendRow1; font: mono; fontSize: 10; color: muted; align: center }
+              Text { text: pendRow2; font: mono; fontSize: 10; color: accent; bold: true; align: center }
+              Text { text: "╰───────╯"; font: mono; fontSize: 10; color: dim; align: center }
+            }
+          }
+
+          // Panoramic OSS ASCII Sky + Mountain + Water Animation
+          if isNight {
+            Column {
+              fill: width
+              gap: 0
+              padding: [0, 4]
+              Text {
+                font: mono; fontSize: 11; maxLines: 1
+                spans: [
+                  {text: "  ", color: dim},
+                  {text: starA, color: yellow},
+                  {text: "    _..._    ", color: accent},
+                  {text: pad("", skyDrift, " "), color: dim},
+                  {text: starB, color: foreground},
+                  {text: "   .---.   ", color: dim},
+                  {text: starC, color: blue}
+                ]
+              }
+              Text {
+                font: mono; fontSize: 11; maxLines: 1
+                spans: [
+                  {text: "    .'  _)   ", color: accent},
+                  {text: starC, color: blue},
+                  {text: pad("", skyDrift, " "), color: dim},
+                  {text: ".(     ).  ", color: dim},
+                  {text: starA, color: yellow}
+                ]
+              }
+              Text {
+                font: mono; fontSize: 11; maxLines: 1
+                spans: [
+                  {text: "   (   (_    ", color: accent},
+                  {text: " ", color: dim},
+                  {text: starA, color: yellow},
+                  {text: pad("", skyDrift, " "), color: dim},
+                  {text: "(_______)", color: dim}
+                ]
+              }
+              Text {
+                font: mono; fontSize: 11; maxLines: 1
+                spans: [
+                  {text: "    `---'      /\\       /\\      /\\   ", color: muted}
+                ]
+              }
+              Text {
+                font: mono; fontSize: 11; maxLines: 1
+                spans: [
+                  {text: "        /\\    /  \\  /\\ /  \\    /  \\  ", color: dim}
+                ]
+              }
+              Text {
+                font: mono; fontSize: 11; maxLines: 1
+                spans: [
+                  {text: waterA, color: alpha(blue, 0.55)}
+                ]
+              }
+              Text {
+                font: mono; fontSize: 11; maxLines: 1
+                spans: [
+                  {text: waterB, color: alpha(accent, 0.35)}
+                ]
+              }
+            }
+          } else {
+            Column {
+              fill: width
+              gap: 0
+              padding: [0, 4]
+              Text {
+                font: mono; fontSize: 11; maxLines: 1
+                spans: [
+                  {text: sunRayA, color: yellow},
+                  {text: pad("", skyDrift, " "), color: dim},
+                  {text: "  .---.", color: muted}
+                ]
+              }
+              Text {
+                font: mono; fontSize: 11; maxLines: 1
+                spans: [
+                  {text: sunRayB, color: orange, bold: true},
+                  {text: pad("", skyDrift, " "), color: dim},
+                  {text: ".(     ).", color: muted}
+                ]
+              }
+              Text {
+                font: mono; fontSize: 11; maxLines: 1
+                spans: [
+                  {text: sunRayC, color: yellow},
+                  {text: pad("", skyDrift, " "), color: dim},
+                  {text: "(_______)", color: muted}
+                ]
+              }
+              Text {
+                font: mono; fontSize: 11; maxLines: 1
+                spans: [
+                  {text: "  " + pad("", skyDrift2, " "), color: dim},
+                  {text: birdGlyph, color: foreground},
+                  {text: "       /\\        /\\      /\\ ", color: muted}
+                ]
+              }
+              Text {
+                font: mono; fontSize: 11; maxLines: 1
+                spans: [
+                  {text: "      /\\     /  \\   /\\ /  \\    /  \\", color: dim}
+                ]
+              }
+              Text {
+                font: mono; fontSize: 11; maxLines: 1
+                spans: [
+                  {text: waterA, color: alpha(accent, 0.55)}
+                ]
+              }
+              Text {
+                font: mono; fontSize: 11; maxLines: 1
+                spans: [
+                  {text: waterB, color: alpha(blue, 0.35)}
+                ]
+              }
+            }
+          }
+        }
+
+        // Day progress & Alarm strip
+        Row {
+          fill: width
+          gap: 6
+
+          Column {
+            weight: 1
+            gap: 3
+            padding: [10, 8]
+            radius: 10 * corners
+            background: alpha(foreground, 0.04)
+            border: 1
+            borderColor: alarmSet ? alpha(green, 0.35) : alpha(foreground, 0.10)
+            onTap: {
+              haptic("light")
+              androidApp("com.sec.android.app.clockpackage")
+            }
+            Text { text: "next alarm"; font: mono; fontSize: 10; color: dim }
+            Text {
+              text: alarmSet ? "● ${alarmStr}" : "○ no alarm"
+              font: mono; fontSize: 12; bold: alarmSet
+              color: alarmSet ? green : muted
+              maxLines: 1
+            }
+          }
+
+          Column {
+            weight: 1
+            gap: 3
+            padding: [10, 8]
+            radius: 10 * corners
+            background: alpha(foreground, 0.04)
+            border: 1
+            borderColor: alpha(foreground, 0.10)
+            Text { text: "day elapsed · ${dayPct}%"; font: mono; fontSize: 10; color: dim }
+            Text {
+              font: mono; fontSize: 11; maxLines: 1
+              spans: [
+                {text: "[", color: dim},
+                {text: pad("", -dayBars, "█"), color: accent},
+                {text: pad("", -(10 - dayBars), "░"), color: alpha(dim, 0.5)},
+                {text: "]", color: dim}
+              ]
+            }
+          }
+        }
+
+        // Live System & Inbox Summary Card (quick jumps to other pages!)
+        Column {
+          weight: 1
+          fill: width
+          gap: 5
+          padding: [10, 8]
+          radius: 10 * corners
+          background: alpha(foreground, 0.04)
+          border: 1
+          borderColor: alpha(foreground, 0.08)
+
+          Text { text: "──┤ pulse ├" + pad("", -60, "─"); font: mono; fontSize: 10; color: dim; maxLines: 1 }
+
+          Row {
+            fill: width; align: center; gap: 6
+            onTap: { tab = "notifs"; nfTick = nfTick + 1; haptic("light") }
+            Text { text: "●"; font: mono; fontSize: 10; color: nfOpenCount > 0 ? green : dim }
+            Text { text: "linux notifs"; font: mono; fontSize: 11; color: foreground; width: 96 }
+            Text {
+              text: nfOpenCount > 0 ? "${nfOpenCount} open (${nfCurCount} pinned)" : "all clear"
+              font: mono; fontSize: 11; color: nfOpenCount > 0 ? green : dim; weight: 1; maxLines: 1
+            }
+            Text { text: "▸"; font: mono; fontSize: 11; color: dim }
+          }
+
+          Row {
+            fill: width; align: center; gap: 6
+            onTap: { tab = "agents"; haptic("light") }
+            Text { text: "●"; font: mono; fontSize: 10; color: workingCount > 0 ? blue : unreadCount > 0 ? green : dim }
+            Text { text: "agents"; font: mono; fontSize: 11; color: foreground; width: 96 }
+            Text {
+              text: headerSummary
+              font: mono; fontSize: 11; color: workingCount > 0 ? blue : unreadCount > 0 ? green : dim; weight: 1; maxLines: 1
+            }
+            Text { text: "▸"; font: mono; fontSize: 11; color: dim }
+          }
+
+          Row {
+            fill: width; align: center; gap: 6
+            onTap: { tab = "pwrtop"; haptic("light") }
+            Text { text: "●"; font: mono; fontSize: 10; color: charging ? green : hot ? red : accent }
+            Text { text: "power"; font: mono; fontSize: 11; color: foreground; width: 96 }
+            Text {
+              text: "${lvl}% · ${watts != null ? fixed(watts, 1) + 'W' : '…W'} · ${bat.temp ?? '…'}°C"
+              font: mono; fontSize: 11; color: charging ? green : hot ? red : muted; weight: 1; maxLines: 1
+            }
+            Text { text: "▸"; font: mono; fontSize: 11; color: dim }
+          }
+
+          Row {
+            fill: width; align: center; gap: 6
+            onTap: { tab = "mango"; stTick = stTick + 1; haptic("light") }
+            Text { text: "●"; font: mono; fontSize: 10; color: mStateCol }
+            Text { text: "mango"; font: mono; fontSize: 11; color: foreground; width: 96 }
+            Text {
+              text: ms[1] == "up" ? (mEco ? "eco low-pwr" : "active") : ms[1] == "hung" ? "hung!" : mClosed ? "closed" : "off"
+              font: mono; fontSize: 11; color: mStateCol; weight: 1; maxLines: 1
+            }
+            Text { text: "▸"; font: mono; fontSize: 11; color: dim }
+          }
+        }
+
+        // Footer launch button
+        Row {
+          fill: width
+          align: center
+          Text {
+            text: "> tap clock for samsung clock"
+            font: mono; fontSize: 10; color: dim; weight: 1; maxLines: 1
+          }
+          Text {
+            text: "[ samsung clock ▸ ]"
+            font: mono; fontSize: 10; bold: true; color: accent
+            padding: [4, 2]
+            onTap: {
+              haptic("light")
+              androidApp("com.sec.android.app.clockpackage")
+            }
+          }
+        }
+      }
+    }
+
+    // ==================== PAGE 2: LINUX NOTIFICATIONS ====================
+    else if tab == "notifs" {
+      Column {
+        weight: 1
+        fill: width
+        gap: 6
+
+        // Header + OSS ASCII Signal Animation
+        Row {
+          fill: width
+          align: center
+          gap: 10
+          padding: [10, 7]
+          radius: 10 * corners
+          background: alpha(foreground, 0.05)
+          border: 1
+          borderColor: nfOpenCount > 0 ? alpha(green, 0.35) : alpha(foreground, 0.10)
+
+          Column {
+            gap: 0
+            Text {
+              font: mono; fontSize: 11; maxLines: 1
+              spans: [
+                {text: sigL, color: nfOpenCount > 0 ? green : dim},
+                {text: bellCh, color: nfOpenCount > 0 ? accent : green, bold: true},
+                {text: sigR, color: nfOpenCount > 0 ? green : dim}
+              ]
+            }
+            Text {
+              text: "  ${eqBars}"
+              font: mono; fontSize: 10
+              color: nfOpenCount > 0 ? accent : dim
+              maxLines: 1
+            }
+          }
+
+          Column {
+            weight: 1
+            gap: 2
+            Row {
+              fill: width
+              align: center
+              gap: 6
+              Text {
+                font: mono; fontSize: 12; bold: true
+                spans: [
+                  {text: "▌", color: green},
+                  {text: "linux ", color: foreground},
+                  {text: "notifs", color: green}
+                ]
+              }
+              Spacer { weight: 1 }
+              if nfOpenCount > 0 && nfFilter == "open" {
+                Text {
+                  text: "[ ✓ all ]"
+                  font: mono; fontSize: 10; bold: true; color: green
+                  onTap: {
+                    haptic()
+                    run("python3 ~/.config/omalauncher/kit/notif-ctl.py handle-all")
+                    nfTick = nfTick + 1
+                  }
+                }
+              }
+              Text {
+                text: "↗"
+                font: mono; fontSize: 12; bold: true; color: muted
+                padding: [6, 2]
+                radius: 6 * corners
+                background: alpha(foreground, 0.08)
+                onTap: {
+                  haptic("light")
+                  screenMode = "notifs"
+                  nfCopiedId = ""
+                  screen()
+                }
+              }
+            }
+            Row {
+              gap: 5
+              align: center
+              Text {
+                text: "open ${nfOpenCount}"
+                font: mono; fontSize: 10; bold: nfFilter == "open"
+                color: nfFilter == "open" ? background : foreground
+                padding: [6, 2]
+                radius: 6 * corners
+                background: nfFilter == "open" ? green : alpha(foreground, 0.08)
+                onTap: { nfFilter = "open"; haptic("light") }
+              }
+              Text {
+                text: "cur ${nfCurCount}"
+                font: mono; fontSize: 10; bold: nfFilter == "current"
+                color: nfFilter == "current" ? background : blue
+                padding: [6, 2]
+                radius: 6 * corners
+                background: nfFilter == "current" ? blue : alpha(blue, 0.14)
+                onTap: { nfFilter = "current"; haptic("light") }
+              }
+              Text {
+                text: "done ${nfHandCount}"
+                font: mono; fontSize: 10; bold: nfFilter == "handled"
+                color: nfFilter == "handled" ? background : muted
+                padding: [6, 2]
+                radius: 6 * corners
+                background: nfFilter == "handled" ? muted : alpha(foreground, 0.08)
+                onTap: { nfFilter = "handled"; haptic("light") }
+              }
+            }
+          }
+        }
+
+        // Scrollable Linux Notifications List
+        Column {
+          weight: 1
+          fill: width
+          scroll: true
+          gap: 5
+
+          if len(nfActiveList) == 0 {
+            Box {
+              fill: width
+              padding: [10, 22]
+              align: center
+              Text {
+                text: nfFilter == "open" ? "inbox zero · no open linux notifications"
+                  : nfFilter == "current" ? "no pinned current notifications"
+                  : "no handled notifications yet"
+                font: mono; fontSize: 11; color: dim; align: center
+              }
+            }
+          }
+
+          for n in take(nfActiveList, 18) key n.id {
+            let isCur = n.current == true
+            let isHand = n.handled == true
+            let nCol = isCur ? blue : isHand ? dim : accent
+            let nAge = fmtAgo(n.t ?? now, now)
+
+            Row {
+              fill: width
+              align: center
+              gap: 7
+              padding: [8, 6]
+              radius: 9 * corners
+              background: isCur ? alpha(blue, 0.12) : isHand ? alpha(foreground, 0.03) : alpha(foreground, 0.05)
+              border: 1
+              borderColor: isCur ? alpha(blue, 0.45) : isHand ? alpha(foreground, 0.08) : alpha(foreground, 0.14)
+              onTap: {
+                haptic("light")
+                screenMode = "notifs"
+                nfCopiedId = ""
+                screen()
+              }
+
+              Box {
+                width: 3
+                height: 28
+                radius: 2
+                background: nCol
+              }
+
+              Column {
+                weight: 1
+                gap: 2
+                Row {
+                  fill: width
+                  align: center
+                  gap: 5
+                  Text {
+                    text: n.app ?? "Linux"
+                    font: mono; fontSize: 9; bold: true
+                    color: nCol
+                    padding: [5, 1]
+                    radius: 4 * corners
+                    background: alpha(nCol, 0.18)
+                    maxLines: 1
+                  }
+                  Text {
+                    text: n.title != "" ? n.title : (n.text ?? "")
+                    fontSize: 11; bold: !isHand
+                    color: isHand ? muted : foreground
+                    maxLines: 1; weight: 1
+                  }
+                  Text {
+                    text: nAge
+                    font: mono; fontSize: 9; color: dim
+                  }
+                }
+                if n.text != "" && n.title != "" {
+                  Text {
+                    text: n.text
+                    fontSize: 10
+                    color: muted
+                    maxLines: 1
+                  }
+                }
+              }
+
+              if !isHand {
+                Text {
+                  text: isCur ? "★" : "☆"
+                  font: mono; fontSize: 12; bold: true
+                  color: isCur ? blue : dim
+                  padding: [5, 3]
+                  radius: 6 * corners
+                  background: isCur ? alpha(blue, 0.18) : alpha(foreground, 0.06)
+                  onTap: {
+                    haptic("light")
+                    run("python3 ~/.config/omalauncher/kit/notif-ctl.py ${isCur ? 'uncurrent' : 'current'} ${sh(n.id)}")
+                    nfTick = nfTick + 1
+                  }
+                }
+                Text {
+                  text: "✓"
+                  font: mono; fontSize: 12; bold: true; color: green
+                  padding: [6, 3]
+                  radius: 6 * corners
+                  background: alpha(green, 0.14)
+                  onTap: {
+                    haptic()
+                    run("python3 ~/.config/omalauncher/kit/notif-ctl.py handle ${sh(n.id)}")
+                    nfTick = nfTick + 1
+                  }
+                }
+              } else {
+                Text {
+                  text: "↺"
+                  font: mono; fontSize: 12; bold: true; color: blue
+                  padding: [6, 3]
+                  radius: 6 * corners
+                  background: alpha(blue, 0.14)
+                  onTap: {
+                    haptic("light")
+                    run("python3 ~/.config/omalauncher/kit/notif-ctl.py unhandle ${sh(n.id)}")
+                    nfTick = nfTick + 1
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // ==================== PAGE 3: DETACHED AGENTS ====================
+    else if tab == "agents" {
+      Column {
+        weight: 1
+        fill: width
+        gap: 6
+
+        // Header + OSS ASCII Bot Animation
+        Row {
+          fill: width
+          align: center
+          gap: 8
+          padding: [8, 6]
+          radius: 10 * corners
+          background: alpha(foreground, 0.05)
+          border: 1
+          borderColor: alpha(botCol, 0.35)
+
+          Column {
+            gap: 0
+            Text { text: botAnt; font: mono; fontSize: 9; color: botCol; bold: true; maxLines: 1 }
+            Text { text: "╭────╮"; font: mono; fontSize: 10; color: botCol; maxLines: 1 }
+            Text { text: botFace; font: mono; fontSize: 10; color: foreground; bold: true; maxLines: 1 }
+            Text { text: "╰────╯"; font: mono; fontSize: 10; color: botCol; maxLines: 1 }
+          }
+
+          Column {
+            weight: 1
+            gap: 2
+            onTap: {
+              haptic("light")
+              screenMode = "agents"
+              viewTid = ""
+              tookAction = false
+              delArmed = ""
+              screen()
+            }
+            Row {
+              align: center
+              gap: 5
+              Text {
+                text: "agents"
+                font: mono; fontSize: 12; bold: true; color: foreground
+              }
+              if workingCount > 0 {
+                Text {
+                  text: "${workingCount} run"
+                  font: mono; fontSize: 9; bold: true; color: blue
+                  padding: [5, 1]; radius: 5 * corners; background: alpha(blue, 0.18)
+                }
+              }
+              if unreadCount > 0 {
+                Text {
+                  text: "${unreadCount} new"
+                  font: mono; fontSize: 9; bold: true; color: green
+                  padding: [5, 1]; radius: 5 * corners; background: alpha(green, 0.18)
+                }
+              }
+              if errorCount > 0 {
+                Text {
+                  text: "${errorCount} err"
+                  font: mono; fontSize: 9; bold: true; color: red
+                  padding: [5, 1]; radius: 5 * corners; background: alpha(red, 0.18)
+                }
+              }
+            }
+            Text {
+              text: workingCount > 0 ? "working in background…" : settledCount > 0 ? "${settledCount} settled · tap ↗ for all" : "idle · detached threads"
+              font: mono; fontSize: 10; color: dim; maxLines: 1
+            }
+          }
+
+          // 1-tap agy / claude toggle
+          Text {
+            text: ag
+            font: mono; fontSize: 10; bold: true; color: background
+            padding: [8, 4]; radius: 8 * corners; background: agColor
+            onTap: {
+              let nextAg = ag == "agy" ? "claude" : "agy"
+              ag = nextAg
+              haptic("light")
+              run("python3 /opt/omamango/ui/agent-ctl default ${sh(nextAg)}")
+            }
+          }
+
+          // Expand to full screen
+          Text {
+            text: "↗"
+            font: mono; fontSize: 13; bold: true; color: muted
+            padding: [6, 3]; radius: 6 * corners; background: alpha(foreground, 0.08)
+            onTap: {
+              haptic("light")
+              screenMode = "agents"
+              viewTid = ""
+              tookAction = false
+              delArmed = ""
+              screen()
+            }
+          }
+        }
+
+        // Quick Ask input right on the tile
+        Row {
+          fill: width
+          align: center
+          gap: 6
+          padding: [8, 3]
+          radius: 10 * corners
+          background: alpha(foreground, 0.06)
+          border: 1
+          borderColor: alpha(agColor, 0.35)
+
+          Input {
+            weight: 1
+            placeholder: "Ask ${ag} (detached)…"
+            text: tileDraft
+            fontSize: 12
+            underline: false
+            clear: true
+            onChange: tileDraft = value
+            onSubmit: {
+              let p = trim(value)
+              if p != "" {
+                tileDraft = ""
+                haptic()
+                run("python3 /opt/omamango/ui/agent-ctl create ${sh(ag)} ${sh(p)}")
+              }
+            }
+          }
+
+          Text {
+            text: "Ask"
+            font: mono; fontSize: 11; bold: true
+            color: trim(tileDraft) != "" ? background : dim
+            padding: [10, 5]; radius: 8 * corners
+            background: trim(tileDraft) != "" ? agColor : alpha(foreground, 0.08)
+            onTap: {
+              let p = trim(tileDraft)
+              if p != "" {
+                tileDraft = ""
+                haptic()
+                run("python3 /opt/omamango/ui/agent-ctl create ${sh(ag)} ${sh(p)}")
+              }
+            }
+          }
+        }
+
+        // Thread list (active first; then recent settled)
+        Column {
+          weight: 1
+          fill: width
+          scroll: true
+          gap: 5
+
+          if len(activeList) == 0 && len(tileSettled) == 0 {
+            Box {
+              fill: width; padding: [6, 16]; align: center
+              Text {
+                text: "no threads yet · ask above or tap ↗"
+                font: mono; fontSize: 11; color: dim; align: center
+              }
+            }
+          }
+
+          for t in activeList key t.id {
+            let st = t.status ?? "unread"
+            let tAg = t.agent ?? "agy"
+            let stripeCol = st == "working" ? blue : st == "unread" ? green : red
+            let tAgCol = tAg == "claude" ? orange : accent
+            let msgs = t.messages ?? []
+            let lastRep = last(msgs.filter(m => m.role == "assistant" || m.role == "error"))
+            let lastUsr = last(msgs.filter(m => m.role == "user"))
+            let prevTxt = st == "working"
+              ? (lastUsr != null ? replace(trim(lastUsr.text ?? ""), "\n", " ") : "Working…")
+              : (lastRep != null ? replace(trim(lastRep.text ?? ""), "\n", " ") : "")
+            let el = max(0, floor(now - (t.turn_started_at ?? t.updated_at ?? now)))
+            let elStr = el >= 60 ? fmtDuration(el) : "${el}s"
+            let ageStr = st == "working" ? elStr : fmtAgo(t.updated_at ?? now, now)
+            let tRepo = t.repo ?? ""
+            let tRepoName = t.repo_name ?? tRepo
+            let hasRepo = tRepo != ""
+            let tPushSt = t.push_state ?? "unknown"
+            let tPushDone = tPushSt == "pushed" || tPushSt == "clean"
+            let tAct = t.pending_action ?? ""
+            let workBadge = tAct == "push" ? "↑ ${elStr}" : tAct == "context" ? "? ${elStr}" : "󰔟 ${elStr}"
+
+            Row {
+              fill: width
+              align: center
+              gap: 6
+              padding: [8, 6]
+              radius: 10 * corners
+              background: st == "working" ? alpha(blue, 0.12) : st == "unread" ? alpha(green, 0.10) : alpha(red, 0.10)
+              border: 1
+              borderColor: alpha(stripeCol, 0.42)
+              onTap: {
+                haptic("light")
+                screenMode = "agents"
+                viewTid = t.id
+                tookAction = false
+                delArmed = ""
+                replyDraft = ""
+                copiedIdx = -1
+                screen()
+              }
+
+              Box { width: 3; height: wideTile ? (hasRepo ? 38 : 28) : 20; radius: 2; background: stripeCol }
+
+              Column {
+                weight: 1; gap: 2
+                if hasRepo || tPushDone {
+                  Row {
+                    fill: width; align: center; gap: 5
+                    if hasRepo {
+                      Text {
+                        text: "󰊢 ${tRepoName}"; font: mono; fontSize: 9; bold: true; color: cyan
+                        padding: [5, 1]; radius: 4 * corners; background: alpha(cyan, 0.16); maxLines: 1
+                      }
+                    }
+                    if tPushSt == "pushed" {
+                      Text {
+                        text: "✓ pushed"; font: mono; fontSize: 8; bold: true; color: green
+                        padding: [4, 1]; radius: 4 * corners; background: alpha(green, 0.16)
+                      }
+                    } else if tPushSt == "clean" {
+                      Text {
+                        text: "✓ clean"; font: mono; fontSize: 8; bold: true; color: muted
+                        padding: [4, 1]; radius: 4 * corners; background: alpha(foreground, 0.08)
+                      }
+                    }
+                  }
+                }
+                Row {
+                  fill: width; align: center; gap: 5
+                  Text {
+                    text: tAg; font: mono; fontSize: 9; bold: true; color: tAgCol
+                    padding: [5, 1]; radius: 4 * corners; background: alpha(tAgCol, 0.18)
+                  }
+                  Text {
+                    text: t.title ?? "Untitled"; fontSize: 12; bold: true; color: foreground; maxLines: 1; weight: 1
+                  }
+                  Text {
+                    text: st == "working" ? workBadge : st == "unread" ? "● ${ageStr}" : "err ${ageStr}"
+                    font: mono; fontSize: 9; bold: true; color: stripeCol
+                  }
+                }
+                if wideTile && prevTxt != "" {
+                  Text { text: prevTxt; fontSize: 11; color: muted; maxLines: 1 }
+                }
+              }
+
+              if st == "working" {
+                Row {
+                  gap: 4
+                  Text {
+                    text: "󰆍"; font: mono; fontSize: 11; bold: true; color: blue
+                    padding: [6, 4]; radius: 7 * corners; background: alpha(blue, 0.14)
+                    onTap: {
+                      haptic()
+                      terminal("python3 /opt/omamango/ui/agent-ctl attach-exec ${sh(t.id)}", "${tAg}: ${t.title ?? 'agent'}")
+                    }
+                  }
+                  Text {
+                    text: "■"; font: mono; fontSize: 11; bold: true; color: red
+                    padding: [7, 4]; radius: 7 * corners; background: alpha(red, 0.14)
+                    onTap: {
+                      haptic("strong")
+                      run("python3 /opt/omamango/ui/agent-ctl stop ${sh(t.id)}")
+                    }
+                  }
+                }
+              } else {
+                Row {
+                  gap: 4
+                  if !tPushDone {
+                    Text {
+                      text: hasRepo ? "↑" : "↑?"; font: mono; fontSize: 11; bold: true
+                      color: hasRepo ? yellow : orange
+                      padding: [6, 4]; radius: 7 * corners
+                      background: hasRepo ? alpha(yellow, 0.16) : alpha(orange, 0.14)
+                      onTap: {
+                        haptic()
+                        run("python3 /opt/omamango/ui/agent-ctl push ${sh(t.id)}")
+                      }
+                    }
+                  }
+                  Text {
+                    text: "✓"; font: mono; fontSize: 12; bold: true; color: green
+                    padding: [7, 4]; radius: 7 * corners; background: alpha(green, 0.14)
+                    onTap: {
+                      haptic()
+                      run("python3 /opt/omamango/ui/agent-ctl settle ${sh(t.id)}")
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          if len(tileSettled) > 0 {
+            Text { text: "recent"; font: mono; fontSize: 9; color: dim; padding: [2, 2, 0, 0] }
+            for t in tileSettled key t.id {
+              let tAg = t.agent ?? "agy"
+              let tAgCol = tAg == "claude" ? orange : accent
+              let sAge = fmtAgo((t.settled_at ?? 0) > 0 ? t.settled_at : (t.updated_at ?? now), now)
+              let tRepo = t.repo ?? ""
+              let tRepoName = t.repo_name ?? tRepo
+              let hasRepo = tRepo != ""
+              let tPushSt = t.push_state ?? "unknown"
+              let tPushDone = tPushSt == "pushed" || tPushSt == "clean"
+              Row {
+                fill: width; align: center; gap: 5; padding: [8, 5]; radius: 8 * corners
+                background: alpha(foreground, 0.04); border: 1; borderColor: alpha(foreground, 0.08)
+                onTap: {
+                  haptic("light")
+                  screenMode = "agents"
+                  viewTid = t.id
+                  tookAction = false
+                  delArmed = ""
+                  replyDraft = ""
+                  copiedIdx = -1
+                  screen()
+                }
+                Text {
+                  text: tAg; font: mono; fontSize: 9; bold: true; color: tAgCol
+                  padding: [5, 1]; radius: 4 * corners; background: alpha(tAgCol, 0.16)
+                }
+                if hasRepo {
+                  Text {
+                    text: "󰊢 ${tRepoName}"; font: mono; fontSize: 8; bold: true; color: cyan
+                    padding: [4, 1]; radius: 4 * corners; background: alpha(cyan, 0.14); maxLines: 1
+                  }
+                }
+                Text { text: t.title ?? "Untitled"; fontSize: 11; color: muted; maxLines: 1; weight: 1 }
+                if !tPushDone {
+                  Text {
+                    text: hasRepo ? "↑" : "↑?"; font: mono; fontSize: 10; bold: true
+                    color: hasRepo ? yellow : orange
+                    padding: [5, 2]; radius: 5 * corners
+                    background: hasRepo ? alpha(yellow, 0.15) : alpha(orange, 0.12)
+                    onTap: {
+                      haptic()
+                      run("python3 /opt/omamango/ui/agent-ctl push ${sh(t.id)}")
+                    }
+                  }
+                } else if tPushSt == "pushed" {
+                  Text { text: "✓"; font: mono; fontSize: 9; bold: true; color: green }
+                }
+                Text { text: sAge; font: mono; fontSize: 9; color: dim }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // ==================== PAGE 4: PWRTOP (Power & Processes) ====================
+    else if tab == "pwrtop" {
+      Column {
+        weight: 1
+        fill: width
+        gap: 4
+
+        // Header: animated ASCII battery + live watts + energy flow animation
+        Row {
+          fill: width
+          gap: 10
+          align: center
+          Column {
+            gap: 0
+            Text { text: "╭──────────╮"; font: mono; fontSize: 12; color: dim }
+            Text { font: mono; fontSize: 12; spans: [{text: "│", color: dim}] + cellsSpans + [{text: "│█", color: dim}] }
+            Text { font: mono; fontSize: 12; spans: [{text: "│", color: dim}] + cellsSpans + [{text: "│█", color: dim}] }
+            Text { text: "╰──────────╯"; font: mono; fontSize: 12; color: dim }
+          }
+          Column {
+            weight: 1
+            gap: 0
+            Row {
+              fill: width
+              align: center
+              Text {
+                font: mono; fontSize: 11; weight: 1
+                spans: [
+                  {text: "▌", color: accent},
+                  {text: "pwr", color: foreground, bold: true},
+                  {text: "top", color: accent, bold: true},
+                  {text: charging ? "  ⚡ chg" : "  ▼ drn", color: charging ? green : dim}
+                ]
+              }
+              Text {
+                text: pwrFlow
+                font: mono; fontSize: 11; bold: true
+                color: charging ? green : hot ? red : accent
+              }
+            }
+            Text {
+              text: watts != null ? "${fixed(watts, 2)} W" : "… W"
+              font: mono; style: title
+              color: charging ? green : hot ? red : foreground
+            }
+            Text {
+              font: mono; fontSize: 11
+              spans: [
+                {text: "${lvl}%", color: batc, bold: true},
+                {text: " · ", color: dim},
+                {text: "${pw.current ?? '…'}mA", color: foreground},
+                {text: " · ", color: dim},
+                {text: "${bat.temp ?? '…'}°C", color: (bat.temp ?? 0) > 40 ? red : foreground}
+              ]
+            }
+          }
+        }
+
+        // Two-line block draw graph
+        Text { text: "──┤ draw ├" + pad("", -26, "─") + "┤ peak ${fixed(peak, 1)}W ├" + pad("", -40, "─"); font: mono; fontSize: 10; color: dim; maxLines: 1 }
+        Column {
+          gap: 0
+          Text { font: mono; fontSize: 11; maxLines: 1; spans: [{text: pad("", len(hist) < 60 ? len(hist) - 60 : 0, " ")}] + gTop }
+          Text { font: mono; fontSize: 11; maxLines: 1; spans: [{text: pad("", len(hist) < 60 ? len(hist) - 60 : 0, "▁"), color: dim}] + gBot }
+        }
+
+        // htop-style process table
+        Text { text: "──┤ procs ├──┤ cpu ${fixed(cpuSum, 1)}% total ├" + pad("", -80, "─"); font: mono; fontSize: 10; color: dim; maxLines: 1 }
+        Row {
+          fill: width
+          gap: 5
+          background: accent
+          Text { text: "  PID"; font: mono; fontSize: 10; bold: true; color: background; width: 42 }
+          Text { text: "COMMAND"; font: mono; fontSize: 10; bold: true; color: background; weight: 1 }
+          Text { text: "MEM"; font: mono; fontSize: 10; bold: true; color: background; width: 38; align: end }
+          Text { text: "CPU rel%"; font: mono; fontSize: 10; bold: true; color: background; width: 96 }
+          Text { text: "~W"; font: mono; fontSize: 10; bold: true; color: background; width: 32; align: end }
+          Text { text: "  "; font: mono; fontSize: 10; width: 26 }
+        }
+
+        Column {
+          weight: 1
+          fill: width
+          scroll: true
+          gap: 1
+
+          if len(procs) == 0 {
+            Box {
+              fill: width; padding: [8, 18]; align: center
+              Text { text: "sampling linux processes…"; font: mono; fontSize: 11; color: dim }
+            }
+          }
+
+          for p in take(procs, 7) key p.pid {
+            let rel = p.cpu * 100 / cpuSum
+            let bars = p.cpu < 0.05 ? 0 : clamp(ceil(p.cpu / cpuTop * 10), 1, 10)
+            let share = watts != null ? watts * p.cpu / (cores * 100) : null
+            let isArmed = armed == p.pid
+            Row {
+              fill: width
+              gap: 5
+              align: center
+              height: 22
+              background: isArmed ? alpha(red, 0.25) : transparent
+              Text { text: pad(p.pid, 5, " "); font: mono; fontSize: 10; color: dim; width: 42; maxLines: 1 }
+              Text { text: p.name; font: mono; fontSize: 10; maxLines: 1; weight: 1; bold: bars >= 5; color: bars > 0 ? foreground : dim }
+              Text { text: fmtBytes(p.mem); font: mono; fontSize: 10; color: dim; width: 38; align: end; maxLines: 1 }
+              Text {
+                font: mono; fontSize: 10; width: 96; maxLines: 1
+                spans: [
+                  {text: "[", color: dim},
+                  {text: pad("", -min(bars, 4), "|"), color: green},
+                  {text: pad("", -clamp(bars - 4, 0, 3), "|"), color: yellow},
+                  {text: pad("", -clamp(bars - 7, 0, 3), "|"), color: red},
+                  {text: pad("", -(10 - bars), "·"), color: alpha(dim, 0.5)},
+                  {text: "]", color: dim},
+                  {text: pad(round(rel), 3, " "), color: bars >= 8 ? red : bars >= 5 ? yellow : bars > 0 ? foreground : dim}
+                ]
+              }
+              Text { text: share != null ? fixed(share, 2) : "–"; font: mono; fontSize: 10; width: 32; align: end; color: (share ?? 0) > 0.5 ? red : (share ?? 0) >= 0.01 ? foreground : dim }
+              Box {
+                width: 26; height: 22
+                align: center
+                onTap: {
+                  if isArmed {
+                    run("kill " + sh(p.pid))
+                    msg = "killed ${p.name} (${p.pid})"
+                    armed = null
+                    haptic("strong")
+                  } else {
+                    armed = p.pid
+                    msg = "tap again to kill ${p.name}"
+                    haptic()
+                  }
+                }
+                Text { text: isArmed ? "[!]" : "[x]"; font: mono; fontSize: 10; bold: true; align: center; color: red }
+              }
+            }
+          }
+        }
+
+        Text { text: pad("", -100, "─"); font: mono; fontSize: 10; color: dim; maxLines: 1 }
+        Row {
+          fill: width
+          align: center
+          Text { text: msg != "" ? "> " + msg : "> tap [x] twice to kill █"; font: mono; fontSize: 10; color: msg != "" ? yellow : dim; weight: 1; maxLines: 1 }
+          Text {
+            text: "[ btop ▸ ]"
+            font: mono; fontSize: 10; bold: true; color: accent
+            onTap: { armed = null; msg = ""; terminal("btop") }
+          }
+        }
+      }
+    }
+
+    // ==================== PAGE 5: MANGO & POWER STATES ====================
+    else if tab == "mango" {
+      Column {
+        weight: 1
+        fill: width
+        gap: 6
+
+        // OSS ASCII Power State Header Banner
+        Row {
+          fill: width
+          align: center
+          gap: 10
+          padding: [10, 8]
+          radius: 10 * corners
+          background: alpha(foreground, 0.05)
+          border: 1
+          borderColor: alpha(mStateCol, 0.35)
+
+          // Dynamic aligned 8-char ASCII badge based on Mango power state
+          if ms[1] == "hung" {
+            Column {
+              gap: 0
+              Text { text: "╭──────╮"; font: mono; fontSize: 11; color: red }
+              Text { text: f4 % 2 == 0 ? "│  !!  │" : "│  XX  │"; font: mono; fontSize: 11; color: red; bold: true }
+              Text { text: "╰──────╯"; font: mono; fontSize: 11; color: red }
+            }
+          } else if mUp && mEco {
+            Column {
+              gap: 0
+              Text { text: mEcoTop; font: mono; fontSize: 11; color: green }
+              Text { text: mEcoMid; font: mono; fontSize: 11; color: green; bold: true }
+              Text { text: "╰──────╯"; font: mono; fontSize: 11; color: green }
+            }
+          } else if mUp {
+            Column {
+              gap: 0
+              Text { text: "┌──┬───┐"; font: mono; fontSize: 11; color: dim }
+              Text {
+                font: mono; fontSize: 11; maxLines: 1
+                spans: [
+                  {text: "│", color: dim},
+                  {text: mPane == 0 ? "██" : "░░", color: mPane == 0 ? accent : dim},
+                  {text: "│", color: dim},
+                  {text: mPane == 1 ? "███" : "░░░", color: mPane == 1 ? blue : dim},
+                  {text: "│", color: dim}
+                ]
+              }
+              Text {
+                font: mono; fontSize: 11; maxLines: 1
+                spans: [
+                  {text: "│", color: dim},
+                  {text: mPane == 2 ? "██" : "░░", color: mPane == 2 ? green : dim},
+                  {text: "┴───┘", color: dim}
+                ]
+              }
+            }
+          } else {
+            Column {
+              gap: 0
+              Text { text: mSleep; font: mono; fontSize: 11; color: yellow; bold: true }
+              Text { text: "╭─moon─╮"; font: mono; fontSize: 11; color: dim }
+              Text { text: "╰─0RAM─╯"; font: mono; fontSize: 11; color: dim }
+            }
+          }
+
+          Column {
+            weight: 1
+            gap: 2
+            Row {
+              fill: width
+              align: center
+              Text {
+                font: mono; fontSize: 12; bold: true; weight: 1
+                spans: [
+                  {text: "▌", color: mStateCol},
+                  {text: "power ", color: foreground},
+                  {text: "states", color: mStateCol}
+                ]
+              }
+              Text {
+                text: "[ mango ↗ ]"
+                font: mono; fontSize: 10; bold: true; color: accent
+                onTap: {
+                  haptic("light")
+                  launcher("page:0")
+                }
+              }
+            }
+            Text {
+              font: mono; fontSize: 10; maxLines: 1
+              spans: [
+                {text: "mango: ", color: dim},
+                {text: ms[1] == "up" ? (mEco ? "eco low-pwr" : "active") : ms[1] == "hung" ? "hung!" : mClosed ? "suspended/closed" : "off", color: mStateCol, bold: true},
+                {text: snapCount > 0 && !mUp ? " (${snapCount} saved${snapTime != "" ? " " + snapTime : ""})" : "", color: muted}
+              ]
+            }
+            Text {
+              font: mono; fontSize: 10; maxLines: 1
+              spans: [
+                {text: "phone: ", color: dim},
+                {text: modes.saver ? "saver ON" : "normal", color: modes.saver ? yellow : green},
+                {text: " · ${lvl}% · ${watts != null ? fixed(watts, 1) + 'W' : '…W'}", color: muted}
+              ]
+            }
+          }
+        }
+
+        // Session & Power Controls
+        Column {
+          fill: width
+          gap: 5
+
+          // Mango Card
+          Column {
+            fill: width
+            gap: 5
+            padding: [9, 7]
+            radius: 10 * corners
+            background: alpha(foreground, 0.04)
+            border: 1
+            borderColor: alpha(mStateCol, 0.35)
+
+            Row {
+              fill: width; align: center; gap: 6
+              Text { font: mono; fontSize: 11; width: 68; spans: [{text: mUp ? "● " : "○ ", color: mUp ? green : dim}, {text: "mango", color: foreground, bold: true}] }
+              Text { text: ms[1] == "up" ? (mEco ? "low pwr" : "tile+app") : ms[1] == "hung" ? "hung!" : ms[1] == "nowin" ? "no win" : mClosed ? "closed" : "off"; font: mono; fontSize: 10; color: ms[1] == "hung" ? red : mEco ? green : dim; maxLines: 1 }
+              Spacer { weight: 1 }
+              Text { onTap: { run(mKeep ? "rm -f ~/.cache/omamango/keep" : "mkdir -p ~/.cache/omamango && touch ~/.cache/omamango/keep"); stTick = stTick + 1; haptic() }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: mKeep ? "■ " : "", color: green}, {text: "keep", color: mKeep ? green : accent}, {text: "]", color: dim}] }
+              if mUp {
+                Text { onTap: { run("/opt/omamango/mango-lowpower toggle"); stTick = stTick + 1; haptic() }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: mEco ? "■ " : "", color: green}, {text: "eco", color: mEco ? green : accent}, {text: "]", color: dim}] }
+                Text { onTap: { run("/opt/omamango/mango-suspend"); stTick = stTick + 1; haptic() }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: "susp", color: blue}, {text: "]", color: dim}] }
+              }
+              if !mUp && mClosed {
+                Text { onTap: { run("rm -f ~/.cache/omamango/closed"); stTick = stTick + 1; haptic() }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: "allow start", color: green}, {text: "]", color: dim}] }
+              }
+              if !mUp && !mClosed {
+                Text { onTap: { run("/opt/omamango/mango-window start"); stTick = stTick + 1; haptic() }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: "start", color: green}, {text: "]", color: dim}] }
+              }
+            }
+
+            if mUp {
+              Row {
+                fill: width; align: center; gap: 8
+                Text { text: "  actions"; font: mono; fontSize: 10; color: dim }
+                Spacer { weight: 1 }
+                Text { onTap: { run("/opt/omamango/mango-restart"); stTick = stTick + 1; haptic() }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: "restart", color: yellow}, {text: "]", color: dim}] }
+                Text { onTap: { run("/opt/omamango/mango-suspend --close"); stTick = stTick + 1; haptic("strong") }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: "close", color: red}, {text: "]", color: dim}] }
+              }
+            }
+
+            Row {
+              fill: width; align: center; gap: 8
+              Text { text: "  on open"; font: mono; fontSize: 10; color: dim }
+              Spacer { weight: 1 }
+              Text { onTap: { run("mkdir -p ~/.cache/omamango && echo new > ~/.cache/omamango/launch"); stTick = stTick + 1; haptic() }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: !mResume ? "■ " : "", color: green}, {text: "new session", color: !mResume ? green : accent}, {text: "]", color: dim}] }
+              Text { onTap: { run("mkdir -p ~/.cache/omamango && echo resume > ~/.cache/omamango/launch"); stTick = stTick + 1; haptic() }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: mResume ? "■ " : "", color: green}, {text: "resume last", color: mResume ? green : accent}, {text: "]", color: dim}] }
+            }
+          }
+
+          // Hyprland Row Card
+          Row {
+            fill: width; align: center; gap: 6; padding: [9, 6]; radius: 9 * corners
+            background: alpha(foreground, 0.04); border: 1; borderColor: alpha(foreground, 0.09)
+            Text { font: mono; fontSize: 11; width: 64; spans: [{text: hUp ? "● " : "○ ", color: hUp ? green : dim}, {text: "hypr", color: foreground, bold: true}] }
+            Text { text: hUp ? "running" : hClosed ? "closed" : "off"; font: mono; fontSize: 10; color: dim; maxLines: 1 }
+            Spacer { weight: 1 }
+            Text { onTap: { run(hKeep ? "rm -f ~/.cache/omahypr/keep" : "mkdir -p ~/.cache/omahypr && touch ~/.cache/omahypr/keep"); stTick = stTick + 1; haptic() }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: hKeep ? "■ " : "", color: green}, {text: "keep", color: hKeep ? green : accent}, {text: "]", color: dim}] }
+            if hUp {
+              Text { onTap: { run("rm -f ~/.cache/omahypr/closed; pkill -TERM -x Hyprland"); stTick = stTick + 1; haptic() }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: "rst", color: yellow}, {text: "]", color: dim}] }
+              Text { onTap: { run("touch ~/.cache/omahypr/closed; pkill -TERM -x Hyprland"); stTick = stTick + 1; haptic("strong") }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: "close", color: red}, {text: "]", color: dim}] }
+            }
+            if !hUp && hClosed {
+              Text { onTap: { run("rm -f ~/.cache/omahypr/closed"); stTick = stTick + 1; haptic() }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: "allow", color: green}, {text: "]", color: dim}] }
+            }
+          }
+
+          // tmux Row Card
+          Row {
+            fill: width; align: center; gap: 6; padding: [9, 6]; radius: 9 * corners
+            background: alpha(foreground, 0.04); border: 1; borderColor: alpha(foreground, 0.09)
+            Text { font: mono; fontSize: 11; width: 64; spans: [{text: ts[1] == "up" ? "● " : "○ ", color: ts[1] == "up" ? green : dim}, {text: "tmux", color: foreground, bold: true}] }
+            Text { text: ts[1] == "up" ? "workspace" : "off"; font: mono; fontSize: 10; color: dim; maxLines: 1 }
+            Spacer { weight: 1 }
+            Text { onTap: terminal("tmux new-session -A -s workspace"); font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: "attach", color: accent}, {text: "]", color: dim}] }
+            if ts[1] == "up" {
+              Text { onTap: { run("tmux kill-session -t workspace"); stTick = stTick + 1; haptic("strong") }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: "kill", color: red}, {text: "]", color: dim}] }
+            }
+          }
+
+          // zen Row Card
+          Row {
+            fill: width; align: center; gap: 6; padding: [9, 6]; radius: 9 * corners
+            background: alpha(foreground, 0.04); border: 1; borderColor: alpha(foreground, 0.09)
+            Text { font: mono; fontSize: 11; width: 64; spans: [{text: zs[1] == "up" ? "● " : "○ ", color: zs[1] == "up" ? green : dim}, {text: "zen", color: foreground, bold: true}] }
+            Text { text: zs[1] == "up" ? "running" : "off"; font: mono; fontSize: 10; color: dim; maxLines: 1 }
+            Spacer { weight: 1 }
+            Text { onTap: { run(zs[2] == "keep" ? "rm -f ~/.cache/omazen/keep" : "mkdir -p ~/.cache/omazen && touch ~/.cache/omazen/keep"); stTick = stTick + 1; haptic() }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: zs[2] == "keep" ? "■ " : "", color: green}, {text: "keep", color: zs[2] == "keep" ? green : accent}, {text: "]", color: dim}] }
+            if zs[1] == "up" {
+              Text { onTap: { run("pkill -TERM -f '^/opt/zen/zen( |$)'"); stTick = stTick + 1; haptic("strong") }; font: mono; fontSize: 11; bold: true; spans: [{text: "[", color: dim}, {text: "close", color: red}, {text: "]", color: dim}] }
+            }
+          }
+        }
+
+        // OSS ASCII Ambient Power-State Art Box (cbonsai eco / tiling monitor / sleeping terminal)
+        Column {
+          weight: 1
+          fill: width
+          align: center
+          padding: [10, 8]
+          radius: 10 * corners
+          background: alpha(foreground, 0.03)
+          border: 1
+          borderColor: alpha(foreground, 0.08)
+
+          Spacer { weight: 1 }
+          if mUp && mEco {
+            // cbonsai-inspired swaying low-power ASCII bonsai
+            Text { text: bonsaiSway + "    ,&&&,&,     "; font: mono; fontSize: 12; color: green; bold: true; align: center }
+            Text { text: bonsaiSway + "  ,&%&&%&&%,    "; font: mono; fontSize: 12; color: green; align: center }
+            Text { text: "    '&%\\|/%&'   "; font: mono; fontSize: 12; color: alpha(green, 0.85); align: center }
+            Text { text: "        | |      "; font: mono; fontSize: 12; color: orange; align: center }
+            Text { text: "     ___/ \\___   "; font: mono; fontSize: 12; color: dim; align: center }
+            Text { text: "   ${ecoPulse}   "; font: mono; fontSize: 11; color: alpha(green, 0.7); align: center }
+          } else if mUp {
+            // Animated ASCII tiling desktop screen
+            Text { text: "╭──────────┬────────╮"; font: mono; fontSize: 12; color: dim; align: center }
+            Text {
+              font: mono; fontSize: 12; align: center
+              spans: [
+                {text: "│ ", color: dim},
+                {text: mPane == 0 ? "████████" : "░░░░░░░░", color: mPane == 0 ? accent : dim},
+                {text: " │ ", color: dim},
+                {text: mPane == 1 ? "██████" : "░░░░░░", color: mPane == 1 ? blue : dim},
+                {text: " │", color: dim}
+              ]
+            }
+            Text { text: "│          ├────────┤"; font: mono; fontSize: 12; color: dim; align: center }
+            Text {
+              font: mono; fontSize: 12; align: center
+              spans: [
+                {text: "│ ", color: dim},
+                {text: mPane == 0 ? "████████" : "░░░░░░░░", color: mPane == 0 ? accent : dim},
+                {text: " │ ", color: dim},
+                {text: mPane == 2 ? "██████" : "░░░░░░", color: mPane == 2 ? green : dim},
+                {text: " │", color: dim}
+              ]
+            }
+            Text { text: "╰──────────┴────────╯"; font: mono; fontSize: 12; color: dim; align: center }
+          } else {
+            // Sleeping 0-RAM ASCII terminal
+            Text { text: "     " + mSleep + "  " + starA; font: mono; fontSize: 12; color: yellow; bold: true; align: center }
+            Text { text: "  ╭──────────────╮"; font: mono; fontSize: 12; color: dim; align: center }
+            Text { text: "  │  [ -  __  - ]│"; font: mono; fontSize: 12; color: muted; align: center }
+            Text { text: "  │  0 RAM · zzz │"; font: mono; fontSize: 12; color: dim; align: center }
+            Text { text: "  ╰──────────────╯"; font: mono; fontSize: 12; color: dim; align: center }
+          }
+          Spacer { weight: 1 }
+        }
+
+        // Footer
+        Row {
+          fill: width; align: center
+          Text { text: "> linux & phone power states"; font: mono; fontSize: 10; color: dim; weight: 1; maxLines: 1 }
+          Text { text: "[ battery ▸ ]"; font: mono; fontSize: 10; bold: true; color: accent; onTap: settings("battery") }
+        }
+      }
+    }
+
+    // ==================== PAGE 6: WALLET (Swedbank ASCII) ====================
+    else {
+      Column {
+        weight: 1
+        fill: width
+        gap: 6
+
+        Row {
+          fill: width
+          align: center
+          Text {
+            font: mono; fontSize: 11; weight: 1
+            spans: [
+              {text: "▌", color: "#ff6a2e"},
+              {text: "wallet", color: foreground, bold: true},
+              {text: " · tap card for Google Wallet", color: dim}
+            ]
+          }
+          Text {
+            text: "[ nfc ]"
+            font: mono; fontSize: 10; bold: true; color: accent
+            onTap: settings("nfc")
+          }
+        }
+
+        Column {
+          weight: 1
+          fill: width
+          align: center
+          padding: [8, 10]
+          radius: 12 * corners
+          background: alpha(foreground, 0.04)
+          border: 1
+          borderColor: alpha("#ff6a2e", 0.40)
+          onTap: {
+            haptic("light")
+            androidApp("com.google.android.apps.walletnfcrel")
+          }
+
+          Spacer { weight: 1 }
+          Row {
+            fill: width
+            Spacer { weight: 1 }
+            Column {
+              gap: 0
+              Text { font: mono; fontSize: 15; maxLines: 1; spans: ["                        Swedbank  ", {text: ["❂","✺","✹","✸"][floor(time * 0.8) % 4], color: "#ffc34d"}] }
+              Text { font: mono; fontSize: 15; maxLines: 1; spans: ["            ", {text: pad("", 10, ["█","▓","▒","▓"][floor(time * 1.2 + 0.0) % 4]), color: "#ff6a2e"}, " ", {text: pad("", 6, ["█","▓","▒","▓"][floor(time * 1.2 + 0.5) % 4]), color: "#ff6a2e"}] }
+              Text { font: mono; fontSize: 15; maxLines: 1; spans: ["        ", {text: pad("", 26, ["█","▓","▒","▓"][floor(time * 1.2 + 1.0) % 4]), color: "#ff6a2e"}] }
+              Text { font: mono; fontSize: 15; maxLines: 1; spans: [{text: ["    ",")   ","))  ",")))"][floor(time * 1) % 4] + "  ", color: "white"}, {text: pad("", 28, ["█","▓","▒","▓"][floor(time * 1.2 + 1.5) % 4]), color: "#ff6a2e"}] }
+              Text { font: mono; fontSize: 15; maxLines: 1; spans: ["  ", {text: pad("", 32, ["█","▓","▒","▓"][floor(time * 1.2 + 2.0) % 4]), color: "#ff6a2e"}] }
+              Text { font: mono; fontSize: 15; maxLines: 1; spans: ["      ", {text: pad("", 26, ["█","▓","▒","▓"][floor(time * 1.2 + 2.5) % 4]), color: "#ff6a2e"}] }
+              Text { font: mono; fontSize: 15; maxLines: 1; spans: ["        ", {text: pad("", 8, ["█","▓","▒","▓"][floor(time * 1.2 + 3.0) % 4]), color: "#ff6a2e"}, "  ", {text: pad("", 3, ["█","▓","▒","▓"][floor(time * 1.2 + 3.2) % 4]), color: "#ff6a2e"}, "  ", {text: pad("", 8, ["█","▓","▒","▓"][floor(time * 1.2 + 3.4) % 4]), color: "#ff6a2e"}] }
+              Text { font: mono; fontSize: 15; maxLines: 1; spans: ["            ", {text: pad("", 4, ["█","▓","▒","▓"][floor(time * 1.2 + 3.6) % 4]), color: "#ff6a2e"}, " ", {text: pad("", 6, ["█","▓","▒","▓"][floor(time * 1.2 + 3.8) % 4]), color: "#ff6a2e"}, {text: "              debit", color: "white"}, {text: floor(time * 0.8) % 2 == 0 ? "_" : " ", color: "white"}] }
+              Text { font: mono; fontSize: 15; maxLines: 1; spans: ["              ", {text: pad("", 6, ["█","▓","▒","▓"][floor(time * 1.2 + 4.0) % 4]), color: "#ff6a2e"}, "  ", {text: pad("", 10, ["█","▓","▒","▓"][floor(time * 1.2 + 4.2) % 4]), color: "#ff6a2e"}] }
+              Text { font: mono; fontSize: 15; maxLines: 1; spans: ["              ", {text: pad("", 6, ["█","▓","▒","▓"][floor(time * 1.2 + 4.5) % 4]), color: "#ff6a2e"}, {text: "                  ", color: "white"}, {text: "●", color: "#eb001b"}, {text: "●", color: "#f79e1b"}] }
+            }
+            Spacer { weight: 1 }
+          }
+          Spacer { weight: 1 }
+        }
+
+        Row {
+          fill: width; align: center
+          Text { text: "> contactless ready · Swedbank"; font: mono; fontSize: 10; color: dim; weight: 1; maxLines: 1 }
+          Text {
+            text: "[ open wallet ▸ ]"
+            font: mono; fontSize: 10; bold: true; color: "#ff6a2e"
+            onTap: {
+              haptic("light")
+              androidApp("com.google.android.apps.walletnfcrel")
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // ==================== FULL-SCREEN VIEW (Agents & Linux Notifications) ====================
+  screen {
+    title: screenMode == "notifs"
+      ? "linux notifications"
+      : (curThread != null ? "${curThread.agent ?? 'agent'} · ${curThread.title ?? 'thread'}" : "detached agents")
+
+    if screenMode == "notifs" {
+      // ========== FULL-SCREEN LINUX NOTIFICATIONS ==========
+      Column {
+        fill: true
+        gap: 10
+        padding: [12, 10]
+
+        Row {
+          fill: width
+          align: center
+          gap: 8
+          padding: [10, 8]
+          radius: 14 * corners
+          background: alpha(foreground, 0.05)
+          border: 1
+          borderColor: alpha(green, 0.35)
+
+          Text {
+            text: "Open (${nfOpenCount})"
+            font: mono; fontSize: 12; bold: true
+            color: nfFilter == "open" ? background : foreground
+            padding: [12, 7]; radius: 10 * corners
+            background: nfFilter == "open" ? green : alpha(foreground, 0.08)
+            onTap: { nfFilter = "open"; haptic("light") }
+          }
+          Text {
+            text: "Current (${nfCurCount})"
+            font: mono; fontSize: 12; bold: true
+            color: nfFilter == "current" ? background : blue
+            padding: [12, 7]; radius: 10 * corners
+            background: nfFilter == "current" ? blue : alpha(blue, 0.14)
+            onTap: { nfFilter = "current"; haptic("light") }
+          }
+          Text {
+            text: "Handled (${nfHandCount})"
+            font: mono; fontSize: 12; bold: true
+            color: nfFilter == "handled" ? background : muted
+            padding: [12, 7]; radius: 10 * corners
+            background: nfFilter == "handled" ? muted : alpha(foreground, 0.08)
+            onTap: { nfFilter = "handled"; haptic("light") }
+          }
+          Spacer { weight: 1 }
+          if nfOpenCount > 0 && nfFilter == "open" {
+            Text {
+              text: "✓ All"
+              font: mono; fontSize: 11; bold: true; color: green
+              padding: [10, 7]; radius: 10 * corners; background: alpha(green, 0.16)
+              border: 1; borderColor: alpha(green, 0.35)
+              onTap: {
+                haptic()
+                run("python3 ~/.config/omalauncher/kit/notif-ctl.py handle-all")
+                nfTick = nfTick + 1
+              }
+            }
+          }
+        }
+
+        Column {
+          weight: 1
+          fill: width
+          scroll: true
+          onPull: nfTick = nfTick + 1
+          gap: 8
+
+          if len(nfActiveList) == 0 {
+            Box {
+              fill: width; padding: [12, 28]; align: center
+              Text {
+                text: nfFilter == "open" ? "Nothing new · inbox zero"
+                  : nfFilter == "current" ? "No pinned current notifications"
+                  : "Nothing handled yet"
+                font: mono; fontSize: 12; color: dim; align: center
+              }
+            }
+          }
+
+          for n in nfActiveList key n.id {
+            let isCur = n.current == true
+            let isHand = n.handled == true
+            let nCol = isCur ? blue : isHand ? dim : accent
+            let nAge = fmtAgo(n.t ?? now, now)
+
+            Row {
+              fill: width
+              align: center
+              gap: 10
+              padding: [10, 10]
+              radius: 14 * corners
+              background: isCur ? alpha(blue, 0.12) : isHand ? alpha(foreground, 0.03) : alpha(foreground, 0.05)
+              border: 1
+              borderColor: isCur ? alpha(blue, 0.45) : isHand ? alpha(foreground, 0.08) : alpha(foreground, 0.14)
+              onTap: {
+                copy((n.title ?? "") + (n.text != "" ? "\n" + n.text : ""))
+                nfCopiedId = n.id
+                haptic("light")
+              }
+
+              Box { width: 4; height: 44; radius: 2; background: nCol }
+
+              Column {
+                weight: 1
+                gap: 4
+                Row {
+                  fill: width; align: center; gap: 6
+                  Text {
+                    text: n.app ?? "Linux"
+                    font: mono; fontSize: 10; bold: true; color: nCol
+                    padding: [6, 2]; radius: 5 * corners; background: alpha(nCol, 0.18)
+                  }
+                  if nfCopiedId == n.id {
+                    Text { text: "copied ✓"; font: mono; fontSize: 10; color: green }
+                  }
+                  Spacer { weight: 1 }
+                  Text { text: nAge; font: mono; fontSize: 10; color: dim }
+                }
+                if n.title != "" {
+                  Text { text: n.title; fontSize: 13; bold: !isHand; color: isHand ? muted : foreground }
+                }
+                if n.text != "" {
+                  Text { text: n.text; fontSize: 12; color: muted }
+                }
+              }
+
+              if !isHand {
+                Row {
+                  gap: 6
+                  Text {
+                    text: isCur ? "★" : "☆"
+                    font: mono; fontSize: 14; bold: true; color: isCur ? blue : dim
+                    padding: [10, 8]; radius: 10 * corners
+                    background: isCur ? alpha(blue, 0.18) : alpha(foreground, 0.08)
+                    onTap: {
+                      haptic("light")
+                      run("python3 ~/.config/omalauncher/kit/notif-ctl.py ${isCur ? 'uncurrent' : 'current'} ${sh(n.id)}")
+                      nfTick = nfTick + 1
+                    }
+                  }
+                  Text {
+                    text: "✓"
+                    font: mono; fontSize: 14; bold: true; color: green
+                    padding: [11, 8]; radius: 10 * corners
+                    background: alpha(green, 0.16); border: 1; borderColor: alpha(green, 0.35)
+                    onTap: {
+                      haptic()
+                      run("python3 ~/.config/omalauncher/kit/notif-ctl.py handle ${sh(n.id)}")
+                      nfTick = nfTick + 1
+                    }
+                  }
+                }
+              } else {
+                Text {
+                  text: "↺"
+                  font: mono; fontSize: 14; bold: true; color: blue
+                  padding: [11, 8]; radius: 10 * corners
+                  background: alpha(blue, 0.16); border: 1; borderColor: alpha(blue, 0.35)
+                  onTap: {
+                    haptic("light")
+                    run("python3 ~/.config/omalauncher/kit/notif-ctl.py unhandle ${sh(n.id)}")
+                    nfTick = nfTick + 1
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    } else if curThread != null {
+      // ========== AGENTS THREAD DETAIL VIEW ==========
+      let tSt = curThread.status ?? "settled"
+      let tAg = curThread.agent ?? "agy"
+      let tAgCol = tAg == "claude" ? orange : accent
+      let tStCol = tSt == "working" ? blue : tSt == "unread" ? green : tSt == "error" ? red : muted
+      let elStr = curElapsed >= 60 ? fmtDuration(curElapsed) : "${curElapsed}s"
+      let curAct = curThread.pending_action ?? ""
+      let stLabel = tSt == "working"
+        ? (curAct == "push" ? "Pushing · ${elStr}" : curAct == "context" ? "Repo ctx · ${elStr}" : "Working · ${elStr}")
+        : tSt == "unread" ? "New"
+        : tSt == "error" ? "Error"
+        : "Settled"
+      let curRepo = curThread.repo ?? ""
+      let curRepoName = curThread.repo_name ?? curRepo
+      let curRepoBr = curThread.repo_branch ?? ""
+      let curRepoRem = curThread.repo_remote ?? ""
+      let curHasRepo = curRepo != ""
+      let curPushSt = curThread.push_state ?? "unknown"
+      let curPushNote = curThread.push_note ?? ""
+      let curRepoTitle = curHasRepo
+        ? (curRepoBr != "" ? "󰊢 ${curRepoName} · ${curRepoBr}" : "󰊢 ${curRepoName}")
+        : "󰊢 No repo registered"
+      let curRepoSub = join(
+        (curHasRepo && curRepo != curRepoName ? [curRepo] : [])
+        + (curRepoRem != "" ? ["remote: ${curRepoRem}"] : [])
+        + (curPushNote != "" ? [curPushNote] : []),
+        " · "
+      )
+
+      Column {
+        fill: true
+        gap: 10
+        padding: [12, 10]
+
+        // Thread Header
+        Row {
+          fill: width; align: center; gap: 8; padding: [10, 8]; radius: 14 * corners
+          background: alpha(foreground, 0.06); border: 1; borderColor: alpha(foreground, 0.12)
+
+          Text {
+            text: "←"; font: mono; fontSize: 16; bold: true; color: foreground
+            padding: [10, 6]; radius: 10 * corners; background: alpha(foreground, 0.10)
+            onTap: {
+              haptic("light")
+              if !tookAction && (tSt == "unread" || tSt == "error") {
+                run("python3 /opt/omamango/ui/agent-ctl settle ${sh(curThread.id)}")
+              }
+              viewTid = ""
+              tookAction = false
+              delArmed = ""
+              replyDraft = ""
+              copiedIdx = -1
+            }
+          }
+
+          Column {
+            weight: 1; gap: 3
+            Row {
+              align: center; gap: 6
+              Text {
+                text: tAg; font: mono; fontSize: 10; bold: true; color: tAgCol
+                padding: [6, 2]; radius: 6 * corners; background: alpha(tAgCol, 0.20)
+              }
+              Text {
+                text: stLabel; font: mono; fontSize: 10; bold: true; color: tStCol
+                padding: [6, 2]; radius: 6 * corners; background: alpha(tStCol, 0.18)
+              }
+            }
+            Text { text: curThread.title ?? "Untitled"; fontSize: 13; bold: true; color: foreground; maxLines: 1 }
+          }
+
+          if tSt == "working" {
+            Row {
+              gap: 6
+              Text {
+                text: "󰆍 Attach"; font: mono; fontSize: 11; bold: true; color: blue
+                padding: [10, 8]; radius: 10 * corners; background: alpha(blue, 0.16); border: 1; borderColor: alpha(blue, 0.35)
+                onTap: {
+                  tookAction = true
+                  haptic()
+                  terminal("python3 /opt/omamango/ui/agent-ctl attach-exec ${sh(curThread.id)}", "${tAg}: ${curThread.title ?? 'agent'}")
+                }
+              }
+              Text {
+                text: "■ Stop"; font: mono; fontSize: 11; bold: true; color: red
+                padding: [10, 8]; radius: 10 * corners; background: alpha(red, 0.16); border: 1; borderColor: alpha(red, 0.35)
+                onTap: {
+                  tookAction = true
+                  haptic("strong")
+                  run("python3 /opt/omamango/ui/agent-ctl stop ${sh(curThread.id)}")
+                }
+              }
+            }
+          } else {
+            if tSt == "unread" || tSt == "error" {
+              Text {
+                text: "✓"; font: mono; fontSize: 13; bold: true; color: green
+                padding: [10, 7]; radius: 10 * corners; background: alpha(green, 0.16); border: 1; borderColor: alpha(green, 0.35)
+                onTap: {
+                  tookAction = true
+                  haptic()
+                  run("python3 /opt/omamango/ui/agent-ctl settle ${sh(curThread.id)}")
+                  viewTid = ""
+                  delArmed = ""
+                  replyDraft = ""
+                }
+              }
+            }
+            Text {
+              text: "󰆍 Attach"; font: mono; fontSize: 11; bold: true; color: blue
+              padding: [10, 8]; radius: 10 * corners; background: alpha(blue, 0.16); border: 1; borderColor: alpha(blue, 0.35)
+              onTap: {
+                tookAction = true
+                haptic()
+                terminal("python3 /opt/omamango/ui/agent-ctl attach-exec ${sh(curThread.id)}", "${tAg}: ${curThread.title ?? 'agent'}")
+              }
+            }
+            Text {
+              text: delArmed == curThread.id ? "Del?" : "✕"; font: mono; fontSize: 11; bold: true
+              color: delArmed == curThread.id ? background : red
+              padding: [9, 8]; radius: 10 * corners
+              background: delArmed == curThread.id ? red : alpha(red, 0.12)
+              onTap: {
+                if delArmed == curThread.id {
+                  tookAction = true
+                  haptic("strong")
+                  let rmId = curThread.id
+                  viewTid = ""
+                  delArmed = ""
+                  replyDraft = ""
+                  run("python3 /opt/omamango/ui/agent-ctl delete ${sh(rmId)}")
+                } else {
+                  delArmed = curThread.id
+                  haptic("light")
+                }
+              }
+            }
+          }
+        }
+
+        // Top Repo & Quick Push Bar
+        Row {
+          fill: width; align: center; gap: 8; padding: [10, 7]; radius: 12 * corners
+          background: curHasRepo ? alpha(cyan, 0.08) : alpha(foreground, 0.04)
+          border: 1; borderColor: curHasRepo ? alpha(cyan, 0.30) : alpha(foreground, 0.10)
+
+          Column {
+            weight: 1; gap: 2
+            Text {
+              text: curRepoTitle; font: mono; fontSize: 11; bold: true
+              color: curHasRepo ? cyan : muted; maxLines: 1
+            }
+            if curRepoSub != "" {
+              Text { text: curRepoSub; font: mono; fontSize: 9; color: dim; maxLines: 1 }
+            }
+          }
+
+          if curWorking {
+            if curAct == "push" {
+              Text {
+                text: "Pushing…"; font: mono; fontSize: 10; bold: true; color: blue
+                padding: [8, 4]; radius: 8 * corners; background: alpha(blue, 0.18)
+              }
+            } else if curAct == "context" {
+              Text {
+                text: "Asking repo…"; font: mono; fontSize: 10; bold: true; color: blue
+                padding: [8, 4]; radius: 8 * corners; background: alpha(blue, 0.18)
+              }
+            } else if curPushSt == "pushed" {
+              Text {
+                text: "✓ Pushed"; font: mono; fontSize: 10; bold: true; color: green
+                padding: [8, 4]; radius: 8 * corners; background: alpha(green, 0.18)
+              }
+            }
+          } else if curPushSt == "pushed" {
+            Text {
+              text: "✓ Pushed"; font: mono; fontSize: 10; bold: true; color: green
+              padding: [9, 5]; radius: 9 * corners
+              background: alpha(green, 0.18); border: 1; borderColor: alpha(green, 0.38)
+            }
+          } else if curPushSt == "clean" {
+            Text {
+              text: "✓ Clean"; font: mono; fontSize: 10; bold: true; color: muted
+              padding: [9, 5]; radius: 9 * corners; background: alpha(foreground, 0.08)
+            }
+          } else {
+            Text {
+              text: curHasRepo ? "↑ Push" : "↑ Ask repo"
+              font: mono; fontSize: 11; bold: true
+              color: curHasRepo ? yellow : orange
+              padding: [10, 6]; radius: 9 * corners
+              background: curHasRepo ? alpha(yellow, 0.18) : alpha(orange, 0.16)
+              border: 1; borderColor: curHasRepo ? alpha(yellow, 0.45) : alpha(orange, 0.40)
+              onTap: {
+                tookAction = true
+                haptic()
+                run("python3 /opt/omamango/ui/agent-ctl push ${sh(curThread.id)}")
+              }
+            }
+          }
+        }
+
+        // Scrollable conversation messages
+        Column {
+          weight: 1; fill: width; scroll: true
+          onPull: run("python3 /opt/omamango/ui/agent-ctl reconcile")
+          gap: 10
+
+          for m, idx in curMsgs {
+            let role = m.role ?? "assistant"
+            let isUser = role == "user"
+            let isErr = role == "error"
+            let who = isUser ? "You" : isErr ? "${tAg} · Error" : tAg
+            let whoCol = isUser ? muted : isErr ? red : tAgCol
+            let dur = m.duration_s
+            let mAge = fmtAgo(m.ts ?? now, now)
+            let metaTxt = dur != null && dur > 0 ? "${dur}s · ${mAge}" : mAge
+
+            Column {
+              fill: width; gap: 0; radius: 14 * corners; clip: true
+              background: isUser ? alpha(foreground, 0.08) : isErr ? alpha(red, 0.12) : alpha(foreground, 0.04)
+              border: 1
+              borderColor: isUser ? alpha(foreground, 0.14) : isErr ? alpha(red, 0.40) : alpha(tAgCol, 0.38)
+              onTap: {
+                copy(m.text ?? "")
+                copiedIdx = idx
+                haptic("light")
+              }
+
+              if !isUser {
+                Box { fill: width; height: 3; background: isErr ? red : tAgCol }
+              }
+
+              Column {
+                fill: width; padding: [12, 10]; gap: 5
+                Row {
+                  fill: width; align: center; gap: 6
+                  if !isUser {
+                    Box { width: 6; height: 6; radius: 3; background: isErr ? red : tAgCol }
+                  }
+                  Text { text: who; font: mono; fontSize: 11; bold: true; color: whoCol; weight: 1 }
+                  if copiedIdx == idx {
+                    Text { text: "copied ✓  "; font: mono; fontSize: 10; color: green }
+                  }
+                  Text { text: metaTxt; font: mono; fontSize: 10; color: dim }
+                }
+                Text { text: trim(m.text ?? ""); fontSize: 13; color: foreground }
+              }
+            }
+          }
+
+          if curWorking {
+            Row {
+              fill: width; align: center; gap: 10; padding: [14, 12]; radius: 14 * corners
+              background: alpha(blue, 0.14); border: 1; borderColor: alpha(blue, 0.45)
+              Text {
+                text: "󰔟  ${tAg} is working in background… ${elStr}"
+                font: mono; fontSize: 12; bold: true; color: blue; weight: 1
+              }
+            }
+          }
+
+          for qm in curQueued key qm.id {
+            Column {
+              fill: width; padding: [12, 10]; gap: 5; radius: 14 * corners
+              background: alpha(yellow, 0.10); border: 1; borderColor: alpha(yellow, 0.45)
+              Row {
+                fill: width; align: center; gap: 6
+                Text { text: "You · Queued (sends next)"; font: mono; fontSize: 11; bold: true; color: yellow; weight: 1 }
+                Text {
+                  text: "✕"; font: mono; fontSize: 11; bold: true; color: muted
+                  padding: [6, 2]; radius: 6 * corners; background: alpha(foreground, 0.08)
+                  onTap: {
+                    tookAction = true
+                    haptic("light")
+                    run("python3 /opt/omamango/ui/agent-ctl cancel-queue ${sh(curThread.id)} ${sh(qm.id)}")
+                  }
+                }
+              }
+              Text { text: trim(qm.text ?? ""); fontSize: 13; color: foreground }
+            }
+          }
+        }
+
+        // Reply bar (always enabled — queues follow-up while working)
+        Row {
+          fill: width; align: center; gap: 8; padding: [10, 6]; radius: 14 * corners
+          background: alpha(foreground, 0.06); border: 1
+          borderColor: curWorking ? alpha(yellow, 0.45) : alpha(tAgCol, 0.40)
+
+          Input {
+            weight: 1
+            placeholder: curWorking ? "Queue message while ${tAg} works…" : "Reply to ${tAg} thread…"
+            text: replyDraft
+            lines: 4
+            fontSize: 13
+            underline: false
+            clear: true
+            onChange: replyDraft = value
+            onSubmit: {
+              let p = trim(value)
+              if p != "" {
+                tookAction = true
+                replyDraft = ""
+                haptic()
+                run("python3 /opt/omamango/ui/agent-ctl reply ${sh(curThread.id)} ${sh(p)}")
+              }
+            }
+          }
+          Text {
+            text: curWorking ? "󰒊 Queue" : "󰒊 Send"; font: mono; fontSize: 12; bold: true
+            color: trim(replyDraft) != "" ? background : dim
+            padding: [14, 10]; radius: 10 * corners
+            background: trim(replyDraft) != "" ? (curWorking ? yellow : tAgCol) : alpha(foreground, 0.08)
+            onTap: {
+              let p = trim(replyDraft)
+              if p != "" {
+                tookAction = true
+                replyDraft = ""
+                haptic()
+                run("python3 /opt/omamango/ui/agent-ctl reply ${sh(curThread.id)} ${sh(p)}")
+              }
+            }
+          }
+        }
+      }
+    } else {
+      // ========== AGENTS LIST VIEW ==========
+      Column {
+        fill: true
+        gap: 10
+        padding: [12, 10]
+
+        // Quick Ask Composer Card
+        Column {
+          fill: width; gap: 8; padding: [12, 10]; radius: 16 * corners
+          background: alpha(foreground, 0.05); border: 1; borderColor: alpha(agColor, 0.35)
+
+          Row {
+            fill: width; align: center; gap: 8
+            Text {
+              text: "󰚩 agy"; font: mono; fontSize: 12; bold: true
+              color: ag == "agy" ? background : muted
+              padding: [12, 7]; radius: 14 * corners
+              background: ag == "agy" ? accent : alpha(foreground, 0.08)
+              onTap: {
+                ag = "agy"
+                haptic("light")
+                run("python3 /opt/omamango/ui/agent-ctl default agy")
+              }
+            }
+            Text {
+              text: "󰧑 claude"; font: mono; fontSize: 12; bold: true
+              color: ag == "claude" ? background : muted
+              padding: [12, 7]; radius: 14 * corners
+              background: ag == "claude" ? orange : alpha(foreground, 0.08)
+              onTap: {
+                ag = "claude"
+                haptic("light")
+                run("python3 /opt/omamango/ui/agent-ctl default claude")
+              }
+            }
+            Spacer { weight: 1 }
+            Text { text: headerSummary; font: mono; fontSize: 11; color: muted; align: end }
+          }
+
+          Row {
+            fill: width; align: center; gap: 8; padding: [10, 4]; radius: 12 * corners
+            background: alpha(background, 0.65); border: 1; borderColor: alpha(foreground, 0.14)
+            Input {
+              weight: 1
+              placeholder: "Ask ${ag} (detached)…"
+              text: screenDraft
+              lines: 4
+              fontSize: 13
+              underline: false
+              clear: true
+              onChange: screenDraft = value
+              onSubmit: {
+                let p = trim(value)
+                if p != "" {
+                  screenDraft = ""
+                  haptic()
+                  run("python3 /opt/omamango/ui/agent-ctl create ${sh(ag)} ${sh(p)}")
+                }
+              }
+            }
+            Text {
+              text: "󰒊 Ask"; font: mono; fontSize: 12; bold: true
+              color: trim(screenDraft) != "" ? background : dim
+              padding: [14, 10]; radius: 10 * corners
+              background: trim(screenDraft) != "" ? agColor : alpha(foreground, 0.08)
+              onTap: {
+                let p = trim(screenDraft)
+                if p != "" {
+                  screenDraft = ""
+                  haptic()
+                  run("python3 /opt/omamango/ui/agent-ctl create ${sh(ag)} ${sh(p)}")
+                }
+              }
+            }
+          }
+        }
+
+        // Scrollable Active + Settled Threads
+        Column {
+          weight: 1; fill: width; scroll: true
+          onPull: run("python3 /opt/omamango/ui/agent-ctl reconcile")
+          gap: 8
+
+          if len(activeList) > 0 {
+            Row {
+              fill: width; align: center
+              Text { text: "Active & New (${len(activeList)})"; font: mono; fontSize: 11; bold: true; color: accent; weight: 1 }
+              Text { text: "swipe ← to settle"; font: mono; fontSize: 10; color: dim }
+            }
+
+            for t in activeList key t.id {
+              let st = t.status ?? "unread"
+              let tAg = t.agent ?? "agy"
+              let stripeCol = st == "working" ? blue : st == "unread" ? green : red
+              let tAgCol = tAg == "claude" ? orange : accent
+              let msgs = t.messages ?? []
+              let turns = count(msgs, m => m.role == "user")
+              let lastRep = last(msgs.filter(m => m.role == "assistant" || m.role == "error"))
+              let lastUsr = last(msgs.filter(m => m.role == "user"))
+              let prevTxt = st == "working"
+                ? (lastUsr != null ? replace(trim(lastUsr.text ?? ""), "\n", " ") : "Working…")
+                : (lastRep != null ? replace(trim(lastRep.text ?? ""), "\n", " ") : "")
+              let el = max(0, floor(now - (t.turn_started_at ?? t.updated_at ?? now)))
+              let elStr = el >= 60 ? fmtDuration(el) : "${el}s"
+              let ageStr = fmtAgo(t.updated_at ?? now, now)
+              let turnsTxt = turns > 1 ? "${turns} turns · ${ageStr}" : ageStr
+              let isDrag = dragId == t.id
+              let settleHint = isDrag && dragX < -24 && st != "working"
+              let tRepo = t.repo ?? ""
+              let tRepoName = t.repo_name ?? tRepo
+              let tRepoBr = t.repo_branch ?? ""
+              let hasRepo = tRepo != ""
+              let tPushSt = t.push_state ?? "unknown"
+              let tPushDone = tPushSt == "pushed" || tPushSt == "clean"
+              let tAct = t.pending_action ?? ""
+              let workTxt = tAct == "push" ? "Pushing · ${elStr}" : tAct == "context" ? "Repo ctx · ${elStr}" : "Working · ${elStr}"
+
+              Row {
+                fill: width; gap: 0; radius: 16 * corners; clip: true
+                background: settleHint ? alpha(green, 0.22) : st == "working" ? alpha(blue, 0.11) : st == "unread" ? alpha(foreground, 0.06) : alpha(red, 0.08)
+                border: 1; borderColor: settleHint ? green : alpha(stripeCol, 0.45)
+                offset: [isDrag ? min(0, dragX) : 0, 0]
+                animate offset: spring(0.8, 400)
+                drag: horizontal
+                onDrag: {
+                  if st == "unread" || st == "error" {
+                    dragId = t.id
+                    dragX = dragX + dx
+                  }
+                }
+                onDragEnd: {
+                  if dragId == t.id && (dragX < -(scrW / 4) || vx < -800) {
+                    haptic()
+                    run("python3 /opt/omamango/ui/agent-ctl settle ${sh(t.id)}")
+                  }
+                  dragId = ""
+                  dragX = 0
+                }
+                onTap: {
+                  haptic("light")
+                  viewTid = t.id
+                  tookAction = false
+                  delArmed = ""
+                  replyDraft = ""
+                  copiedIdx = -1
+                }
+
+                Row {
+                  fill: width; align: center; gap: 10; padding: [10, 10]
+                  Box { width: 4; height: prevTxt != "" ? 54 : 36; radius: 2; background: stripeCol }
+                  Column {
+                    weight: 1; gap: 4
+                    if hasRepo || tPushDone {
+                      Row {
+                        fill: width; align: center; gap: 6
+                        if hasRepo {
+                          Text {
+                            text: tRepoBr != "" ? "󰊢 ${tRepoName} · ${tRepoBr}" : "󰊢 ${tRepoName}"
+                            font: mono; fontSize: 10; bold: true; color: cyan
+                            padding: [6, 2]; radius: 6 * corners; background: alpha(cyan, 0.16); maxLines: 1
+                          }
+                        }
+                        if tPushSt == "pushed" {
+                          Text {
+                            text: "✓ pushed"; font: mono; fontSize: 9; bold: true; color: green
+                            padding: [6, 2]; radius: 6 * corners; background: alpha(green, 0.18)
+                          }
+                        } else if tPushSt == "clean" {
+                          Text {
+                            text: "✓ clean"; font: mono; fontSize: 9; bold: true; color: muted
+                            padding: [6, 2]; radius: 6 * corners; background: alpha(foreground, 0.08)
+                          }
+                        }
+                      }
+                    }
+                    Row {
+                      fill: width; align: center; gap: 6
+                      Text {
+                        text: tAg; font: mono; fontSize: 10; bold: true; color: tAgCol
+                        padding: [7, 2]; radius: 6 * corners; background: alpha(tAgCol, 0.20)
+                      }
+                      Text {
+                        text: st == "working" ? workTxt : st == "error" ? "Error" : "New response"
+                        font: mono; fontSize: 10; bold: true; color: stripeCol
+                        padding: [7, 2]; radius: 6 * corners; background: alpha(stripeCol, 0.20)
+                      }
+                      Spacer { weight: 1 }
+                      Text { text: turnsTxt; font: mono; fontSize: 10; color: dim }
+                    }
+                    Text { text: t.title ?? "Untitled"; fontSize: 13; bold: true; color: foreground; maxLines: 1 }
+                    if prevTxt != "" {
+                      Text { text: prevTxt; fontSize: 12; color: muted; maxLines: 2 }
+                    }
+                  }
+                  if st == "working" {
+                    Row {
+                      gap: 6
+                      Text {
+                        text: "󰆍"; font: mono; fontSize: 14; bold: true; color: blue
+                        padding: [11, 10]; radius: 12 * corners; background: alpha(blue, 0.14); border: 1; borderColor: alpha(blue, 0.35)
+                        onTap: {
+                          haptic()
+                          terminal("python3 /opt/omamango/ui/agent-ctl attach-exec ${sh(t.id)}", "${tAg}: ${t.title ?? 'agent'}")
+                        }
+                      }
+                      Text {
+                        text: "■"; font: mono; fontSize: 14; bold: true; color: red
+                        padding: [12, 10]; radius: 12 * corners; background: alpha(red, 0.14); border: 1; borderColor: alpha(red, 0.35)
+                        onTap: {
+                          haptic("strong")
+                          run("python3 /opt/omamango/ui/agent-ctl stop ${sh(t.id)}")
+                        }
+                      }
+                    }
+                  } else {
+                    Row {
+                      gap: 6
+                      if !tPushDone {
+                        Text {
+                          text: hasRepo ? "↑" : "↑?"; font: mono; fontSize: 13; bold: true
+                          color: hasRepo ? yellow : orange
+                          padding: [10, 10]; radius: 12 * corners
+                          background: hasRepo ? alpha(yellow, 0.16) : alpha(orange, 0.14)
+                          border: 1; borderColor: hasRepo ? alpha(yellow, 0.42) : alpha(orange, 0.38)
+                          onTap: {
+                            haptic()
+                            run("python3 /opt/omamango/ui/agent-ctl push ${sh(t.id)}")
+                          }
+                        }
+                      }
+                      Text {
+                        text: "󰆍"; font: mono; fontSize: 14; bold: true; color: blue
+                        padding: [11, 10]; radius: 12 * corners; background: alpha(blue, 0.14); border: 1; borderColor: alpha(blue, 0.35)
+                        onTap: {
+                          haptic()
+                          terminal("python3 /opt/omamango/ui/agent-ctl attach-exec ${sh(t.id)}", "${tAg}: ${t.title ?? 'agent'}")
+                        }
+                      }
+                      Text {
+                        text: "✓"; font: mono; fontSize: 14; bold: true; color: green
+                        padding: [12, 10]; radius: 12 * corners; background: alpha(green, 0.14); border: 1; borderColor: alpha(green, 0.35)
+                        onTap: {
+                          haptic()
+                          run("python3 /opt/omamango/ui/agent-ctl settle ${sh(t.id)}")
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          } else {
+            Box {
+              fill: width; padding: [12, 20]; align: center
+              Text { text: "No active agents · ask above to start a detached thread"; font: mono; fontSize: 12; color: dim; align: center }
+            }
+          }
+
+          // Settled History
+          if settledCount > 0 {
+            Row {
+              fill: width; align: center; padding: [12, 9]; radius: 12 * corners
+              background: alpha(foreground, 0.05); border: 1; borderColor: alpha(foreground, 0.10)
+              onTap: { settledOpen = !settledOpen; haptic("light") }
+              Text {
+                text: (settledOpen ? "▾  " : "▸  ") + "Settled History (${settledCount}/20)"
+                font: mono; fontSize: 11; bold: true; color: muted; weight: 1
+              }
+              if settledOpen {
+                Text { text: "swipe → to restore"; font: mono; fontSize: 10; color: dim }
+              }
+            }
+
+            if settledOpen {
+              for t in settledList key t.id {
+                let tAg = t.agent ?? "agy"
+                let tAgCol = tAg == "claude" ? orange : accent
+                let sAge = fmtAgo((t.settled_at ?? 0) > 0 ? t.settled_at : (t.updated_at ?? now), now)
+                let isDrag = dragId == t.id
+                let backHint = isDrag && dragX > 24
+                let tRepo = t.repo ?? ""
+                let tRepoName = t.repo_name ?? tRepo
+                let hasRepo = tRepo != ""
+                let tPushSt = t.push_state ?? "unknown"
+                let tPushDone = tPushSt == "pushed" || tPushSt == "clean"
+
+                Row {
+                  fill: width; gap: 0; radius: 12 * corners; clip: true
+                  background: backHint ? alpha(blue, 0.22) : alpha(foreground, 0.04)
+                  border: 1; borderColor: backHint ? blue : alpha(foreground, 0.08)
+                  offset: [isDrag ? max(0, dragX) : 0, 0]
+                  animate offset: spring(0.8, 400)
+                  drag: horizontal
+                  onDrag: {
+                    dragId = t.id
+                    dragX = dragX + dx
+                  }
+                  onDragEnd: {
+                    if dragId == t.id && (dragX > scrW / 4 || vx > 800) {
+                      haptic()
+                      run("python3 /opt/omamango/ui/agent-ctl unsettle ${sh(t.id)}")
+                    }
+                    dragId = ""
+                    dragX = 0
+                  }
+                  onTap: {
+                    haptic("light")
+                    viewTid = t.id
+                    tookAction = false
+                    delArmed = ""
+                    replyDraft = ""
+                    copiedIdx = -1
+                  }
+
+                  Row {
+                    fill: width; align: center; gap: 6; padding: [10, 9]
+                    Box { width: 3; height: 22; radius: 2; background: alpha(muted, 0.45) }
+                    Text {
+                      text: tAg; font: mono; fontSize: 10; bold: true; color: tAgCol
+                      padding: [6, 2]; radius: 5 * corners; background: alpha(tAgCol, 0.16)
+                    }
+                    if hasRepo {
+                      Text {
+                        text: "󰊢 ${tRepoName}"; font: mono; fontSize: 9; bold: true; color: cyan
+                        padding: [5, 2]; radius: 5 * corners; background: alpha(cyan, 0.16); maxLines: 1
+                      }
+                    }
+                    Text { text: t.title ?? "Untitled"; fontSize: 12; color: muted; maxLines: 1; weight: 1 }
+                    if !tPushDone {
+                      Text {
+                        text: hasRepo ? "↑" : "↑?"; font: mono; fontSize: 11; bold: true
+                        color: hasRepo ? yellow : orange
+                        padding: [7, 4]; radius: 8 * corners
+                        background: hasRepo ? alpha(yellow, 0.16) : alpha(orange, 0.14)
+                        border: 1; borderColor: hasRepo ? alpha(yellow, 0.40) : alpha(orange, 0.35)
+                        onTap: {
+                          haptic()
+                          run("python3 /opt/omamango/ui/agent-ctl push ${sh(t.id)}")
+                        }
+                      }
+                    } else if tPushSt == "pushed" {
+                      Text {
+                        text: "✓ pushed"; font: mono; fontSize: 9; bold: true; color: green
+                        padding: [5, 2]; radius: 5 * corners; background: alpha(green, 0.18)
+                      }
+                    } else if tPushSt == "clean" {
+                      Text {
+                        text: "✓ clean"; font: mono; fontSize: 9; bold: true; color: muted
+                        padding: [5, 2]; radius: 5 * corners; background: alpha(foreground, 0.08)
+                      }
+                    }
+                    Text { text: sAge; font: mono; fontSize: 10; color: dim }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

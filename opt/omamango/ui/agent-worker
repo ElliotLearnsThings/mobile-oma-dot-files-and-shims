@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Detached background worker for a single agy or claude agent thread turn."""
+import fcntl
 import json
 import os
 import signal
@@ -42,34 +43,116 @@ def _parse_json_output(stdout_text):
     return None
 
 
-def _notify(agent, title, preview, is_err=False):
+def _notify_bridge_running():
+    lock_path = "/run/user/0/omamango-notify-bridge.lock"
+    if not os.path.exists(lock_path):
+        return False
+    try:
+        fd = os.open(lock_path, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
+
+
+def _notify(agent, title, preview, is_err=False, image_path=None):
     app = f"Agent ({agent})"
     summary = f"{title}" if not is_err else f"Error: {title}"
     body = agent_store.make_short_desc(preview, 160)
+    valid_img = agent_store.normalize_image_path(image_path) if image_path else None
+    if _notify_bridge_running():
+        try:
+            argv = ["notify-send", "-a", app]
+            if valid_img:
+                argv += ["-i", valid_img, "-h", f"string:image-path:{valid_img}"]
+            argv += ["--", summary, body]
+            subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            )
+            return
+        except OSError:
+            pass
+    # Fallback when mango / notify-bridge is suspended: notify Android directly.
     try:
+        argv = [
+            "omalauncher", "notify",
+            "--app", app,
+            "--group", f"app-agent-{agent}",
+            "--priority", "high" if is_err else "default",
+        ]
+        if valid_img:
+            png = agent_store.ensure_png_icon(valid_img)
+            if png:
+                argv += ["--icon", png]
+        argv += ["--", summary, body]
         subprocess.Popen(
-            ["notify-send", "-a", app, summary, body],
+            argv,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
             close_fds=True,
+            env=agent_store._worker_env(),
         )
     except OSError:
         pass
 
 
-def main():
-    global _child_proc
-    if len(sys.argv) < 2:
-        return 2
-    tid = sys.argv[1]
-    signal.signal(signal.SIGTERM, _handle_term)
-    signal.signal(signal.SIGINT, _handle_term)
+def _detached_thread_instructions(tid, thread):
+    repo = (thread.get("repo") or "").strip()
+    if repo:
+        repo_line = (
+            f"Currently registered repo: {repo}. "
+            "If you switch to a different git repo, update it with `agent-ctl set-repo \"<repo_path>\"`."
+        )
+    else:
+        repo_line = (
+            "On startup, as soon as you know which git repository you are working under, "
+            "register it immediately with: agent-ctl set-repo \"<repo_path>\" [--branch \"<branch>\"] [--remote \"<remote>\"]."
+        )
+    return (
+        f"Detached Agent Thread (OMAMANGO_THREAD_ID={tid}):\n"
+        f"- {repo_line}\n"
+        "- Remotes and branches are session-specific and handled by you, not a global script.\n"
+        "- The Agents UI assumes changes are NOT pushed unless you report otherwise. Report push state before finishing a turn:\n"
+        "    agent-ctl set-push pushed --note \"<summary>\"   (committed & pushed)\n"
+        "    agent-ctl set-push unpushed --note \"<summary>\" (changes not yet pushed)\n"
+        "    agent-ctl set-push clean                       (no repo changes to push)\n"
+        "- If Quick Push is pressed with no repo registered, inspect your session context, register the repo via `agent-ctl set-repo`, and report git/remote context before pushing."
+    )
 
+
+def _build_effective_prompt(prompt_text, user_images):
+    text = (prompt_text or "").strip()
+    imgs = [p for p in (user_images or []) if agent_store.is_image_path(p)]
+    if not imgs:
+        return text
+    listing = "\n".join(f"- {p}" for p in imgs)
+    header = (
+        "[Attached image(s) — inspect them with your file/image reading tool before answering:\n"
+        f"{listing}\n]"
+    )
+    if text:
+        return f"{header}\n\n{text}"
+    return f"{header}\n\nPlease inspect the attached image(s) and help with what is shown."
+
+
+def _run_one_turn(tid):
+    global _child_proc
     thread = agent_store.get_thread(tid)
     if not thread:
-        return 1
+        return None
 
     agent = thread.get("agent", "agy")
     session_id = thread.get("session_id")
@@ -79,24 +162,38 @@ def main():
 
     msgs = thread.get("messages") or []
     prompt = ""
+    user_images = []
     for m in reversed(msgs):
         if m.get("role") == "user":
             prompt = m.get("text", "")
+            user_images = [p for p in (m.get("images") or []) if agent_store.is_image_path(p)]
             break
-    if not prompt:
+    effective_prompt = _build_effective_prompt(prompt, user_images)
+    if not effective_prompt:
         agent_store.complete_turn(tid, os.getpid(), session_id, "error", "Empty prompt.", 0.0)
-        return 1
+        return None
 
+    sys_inst = _detached_thread_instructions(tid, thread)
     if agent == "claude":
-        cmd = ["claude", "--permission-mode", "auto", "-p", "--output-format", "json"]
+        cmd = [
+            "claude", "--permission-mode", "auto", "-p", "--output-format", "json",
+            "--append-system-prompt", sys_inst,
+        ]
+        if user_images:
+            cmd += ["--add-dir", agent_store.IMAGES_DIR]
         if session_id:
             cmd += ["--resume", session_id]
-        cmd.append(prompt)
+        cmd.append(effective_prompt)
     else:
+        agy_prompt = effective_prompt
+        if not session_id:
+            agy_prompt = f"<detached_thread_context>\n{sys_inst}\n</detached_thread_context>\n\n{effective_prompt}"
         cmd = ["agy", "--output-format", "json", "--dangerously-skip-permissions"]
+        if user_images:
+            cmd += ["--add-dir", agent_store.IMAGES_DIR]
         if session_id:
             cmd += ["-r", session_id]
-        cmd += ["-p", prompt]
+        cmd += ["-p", agy_prompt]
 
     t0 = time.time()
     try:
@@ -107,15 +204,21 @@ def main():
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            env=agent_store._worker_env(),
+            env=agent_store._worker_env(tid),
         )
         out, err = _child_proc.communicate()
         rc = _child_proc.returncode
     except Exception as e:
         elapsed = time.time() - t0
-        agent_store.complete_turn(tid, os.getpid(), session_id, "error", f"Failed to launch {agent}: {e}", elapsed)
-        _notify(agent, thread.get("title", "Agent"), f"Failed to launch: {e}", is_err=True)
-        return 1
+        done = agent_store.complete_turn(tid, os.getpid(), session_id, "error", f"Failed to launch {agent}: {e}", elapsed)
+        _notify(
+            agent,
+            thread.get("title", "Agent"),
+            f"Failed to launch: {e}",
+            is_err=True,
+            image_path=user_images[0] if user_images else None,
+        )
+        return done
 
     elapsed = time.time() - t0
     parsed = _parse_json_output(out)
@@ -148,9 +251,39 @@ def main():
     if not reply:
         reply = "(No text response)" if role == "assistant" else f"{agent} failed (rc={rc})"
 
-    done = agent_store.complete_turn(tid, os.getpid(), new_sid, role, reply, elapsed)
+    reply_images = agent_store.extract_images_from_text(reply, cwd=cwd) if role == "assistant" else []
+    done = agent_store.complete_turn(
+        tid, os.getpid(), new_sid, role, reply, elapsed, images=reply_images
+    )
     if done is not None:
-        _notify(agent, done.get("title", "Agent"), reply, is_err=(role == "error"))
+        notify_img = None
+        if reply_images:
+            notify_img = reply_images[0]
+        elif user_images:
+            notify_img = user_images[0]
+        _notify(
+            agent,
+            done.get("title", "Agent"),
+            reply,
+            is_err=(role == "error"),
+            image_path=notify_img,
+        )
+    return done
+
+
+def main():
+    if len(sys.argv) < 2:
+        return 2
+    tid = sys.argv[1]
+    signal.signal(signal.SIGTERM, _handle_term)
+    signal.signal(signal.SIGINT, _handle_term)
+
+    while True:
+        done = _run_one_turn(tid)
+        # If queued messages were popped atomically inside complete_turn,
+        # done["status"] remains "working" with our PID: loop immediately.
+        if done is None or done.get("status") != "working" or int(done.get("pid") or 0) != os.getpid():
+            break
     return 0
 
 

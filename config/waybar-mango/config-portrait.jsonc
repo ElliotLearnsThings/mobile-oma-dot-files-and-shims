@@ -21,7 +21,8 @@
     "custom/top",
     "custom/kbd",
     "custom/full",
-    "custom/close"
+    "custom/close",
+    "custom/home"
   ],
   "custom/battery": {
     "exec": "omalauncher battery | python3 -c 'import json,sys;b=json.load(sys.stdin);print((\"󰂄 \" if b[\"charging\"] else \"󰁹 \")+str(b[\"level\"])+\"%\")'",
@@ -82,6 +83,11 @@
     "format": "󰅖",
     "tooltip": false,
     "on-click": "mmsg dispatch killclient"
+  },
+  "custom/home": {
+    "format": "→",
+    "tooltip": false,
+    "on-click": "/opt/omamango/mango-home-eco"
   },
   "mango/workspaces": {
     "on-click": "activate",

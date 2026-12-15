@@ -175,7 +175,7 @@ def hide_kbd_if_shown():
 
 
 def refresh_widgets():
-    for w in ("30-pwrtop.owl",):
+    for w in ("10-hub.owl", "30-pwrtop.owl"):
         try:
             subprocess.Popen(
                 ["owl-send", w, "refresh"],

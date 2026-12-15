@@ -51,6 +51,7 @@ face "inkpad" {
   state zen = true                     // starts in no-distraction mode, full screen
   state zenA = 0.8 persist             // how much the no-distraction page covers the wallpaper
   state holdLock = true                // toggleable screen lock while working (false lets swipes turn the page)
+  state navDrag = 0                    // horizontal drag on the left-edge arrow handle to swipe back to home page 1
   state toOpen = ""
   state toast = ""
   state busy = ""
@@ -1322,6 +1323,7 @@ face "inkpad" {
           Row {
             gap: 6
             align: center
+            Text { text: "→"; font: mono; fontSize: 16; padding: [8, 4]; color: muted; onTap: { haptic("light"); launcher("page:1") } }
             Text { text: "⌂"; fontSize: 18; padding: [8, 4]; color: accent; onTap: { view = "home"; toast = "" } }
             if len(xItems) > 0 {
               Row {
@@ -1623,6 +1625,42 @@ face "inkpad" {
                 Box { onTap: { holdLock = !holdLock; haptic("light") }; LockBtn { on: holdLock } }
                 Box { onTap: { zen = false; menu = "" }; ToolBtn { glyph: "⤡"; on: false } }
               }
+          }
+          // left-edge left-to-right arrow handle: tap or drag right to jump to the home page on the left
+          Row {
+            offset: [6 + clamp(navDrag, 0, 120), max(bodyH / 2 - 24, 96)]
+            animate offset: spring(0.8, 400)
+            drag: horizontal
+            align: center
+            gap: 4
+            padding: [navDrag > 16 ? 12 : 8, 12]
+            radius: 16
+            background: navDrag > 16 ? alpha(accent, 0.28) : alpha(background, 0.82)
+            border: 1
+            borderColor: navDrag > 16 ? accent : alpha(foreground, 0.14)
+            onDrag: {
+              navDrag = max(0, navDrag + dx)
+            }
+            onDragEnd: {
+              if navDrag > 48 || vx > 350 {
+                haptic()
+                navDrag = 0
+                launcher("page:1")
+              } else {
+                navDrag = 0
+              }
+            }
+            onTap: {
+              haptic("light")
+              launcher("page:1")
+            }
+            Text {
+              text: navDrag > 16 ? "→ home" : "→"
+              font: mono
+              fontSize: 15
+              bold: true
+              color: navDrag > 16 ? accent : foreground
+            }
           }
         }
         if !zen { Spacer { height: screenInset } }

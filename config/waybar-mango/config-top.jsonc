@@ -27,7 +27,8 @@
     "custom/compact",
     "custom/kbd",
     "custom/full",
-    "custom/close"
+    "custom/close",
+    "custom/home"
   ],
   "custom/battery": {
     "exec": "/opt/omamango/ui/bar-pill battery",
@@ -94,6 +95,11 @@
     "format": "󰅖",
     "tooltip": false,
     "on-click": "mmsg dispatch killclient"
+  },
+  "custom/home": {
+    "format": "→",
+    "tooltip": false,
+    "on-click": "/opt/omamango/mango-home-eco"
   },
   "mango/workspaces": {
     "on-click": "activate",

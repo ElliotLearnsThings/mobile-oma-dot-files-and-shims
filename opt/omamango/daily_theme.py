@@ -571,7 +571,8 @@ window#waybar.empty #window {{
 #custom-compact,
 #custom-kbd,
 #custom-full,
-#custom-close {{
+#custom-close,
+#custom-home {{
   background: {rgba(dbg, 0.92)};
   border: 1px solid {rgba(fg, 0.16)};
   color: {fg};
@@ -687,6 +688,14 @@ window#waybar.empty #window {{
   padding: 0 11px;
 }}
 
+#custom-home {{
+  color: {green};
+  border-color: {rgba(green, 0.42)};
+  font-size: 14px;
+  font-weight: 700;
+  padding: 0 12px;
+}}
+
 #custom-battery:hover,
 #custom-sys:hover,
 #custom-clock:hover,
@@ -700,6 +709,11 @@ window#waybar.empty #window {{
 
 #custom-close:hover {{
   background: {rgba(red, 0.22)};
+}}
+
+#custom-home:hover {{
+  background: {rgba(green, 0.24)};
+  border-color: {green};
 }}
 
 /* Fold cover-screen hole-punch spacer + unfolded landscape right-half hole-punch spacer */
@@ -743,7 +757,8 @@ window#waybar.portrait #custom-top,
 window#waybar.portrait #custom-compact,
 window#waybar.portrait #custom-kbd,
 window#waybar.portrait #custom-full,
-window#waybar.portrait #custom-close {{
+window#waybar.portrait #custom-close,
+window#waybar.portrait #custom-home {{
   padding: 0 8px;
   margin-left: 4px;
 }}

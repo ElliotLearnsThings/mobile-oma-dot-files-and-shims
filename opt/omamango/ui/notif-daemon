@@ -402,7 +402,7 @@ def pixbuf_from_image_data(img_tuple):
         return None
 
 
-def pixbuf_from_path(path):
+def pixbuf_from_path(path, max_w=ICON_PX, max_h=ICON_PX):
     if not path:
         return None
     if path.startswith('file://'):
@@ -410,9 +410,25 @@ def pixbuf_from_path(path):
     if not os.path.isfile(path):
         return None
     try:
-        return GdkPixbuf.Pixbuf.new_from_file_at_scale(path, ICON_PX, ICON_PX, True)
+        return GdkPixbuf.Pixbuf.new_from_file_at_scale(path, max_w, max_h, True)
     except Exception:
         return None
+
+
+def resolve_preview_pixbuf(hints):
+    """Return a larger inline preview pixbuf when hints explicitly carry a photo/image path."""
+    for cand in (hints.get('image-path'), hints.get('image_path')):
+        if isinstance(cand, str) and (cand.startswith('/') or cand.startswith('file://')):
+            path = cand
+            if path.startswith('file://'):
+                path = urllib.parse.unquote(urllib.parse.urlparse(path).path)
+            low = path.lower()
+            if '/icons/' in low or low.endswith('/icon.png') or low.endswith('/icon.svg'):
+                continue
+            pb = pixbuf_from_path(path, 260, 140)
+            if pb is not None:
+                return pb
+    return None
 
 
 def resolve_pixbuf(app_icon, hints, app_name, desktop_entry):
@@ -528,6 +544,7 @@ class Notif:
         self.visible = True
         self.created_at = time.time()
         self.pixbuf = resolve_pixbuf(self.app_icon, self.hints, self.app_name, self.desktop_entry)
+        self.preview_pixbuf = resolve_preview_pixbuf(self.hints)
 
     def to_mako_dict(self):
         icon = self.app_icon or str(self.hints.get('image-path') or self.hints.get('image_path') or '')
@@ -1111,6 +1128,12 @@ class NotifDaemon:
             body_lbl.set_max_width_chars(38)
             body_lbl.get_style_context().add_class('popup-body')
             col.pack_start(body_lbl, False, False, 0)
+
+        if n.preview_pixbuf is not None:
+            pimg = Gtk.Image.new_from_pixbuf(n.preview_pixbuf)
+            pimg.set_halign(Gtk.Align.START)
+            pimg.set_margin_top(6)
+            col.pack_start(pimg, False, False, 0)
 
         if n.progress is not None:
             pbar = Gtk.ProgressBar()

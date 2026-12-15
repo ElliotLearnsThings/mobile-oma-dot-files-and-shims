@@ -17,19 +17,22 @@ face = "mango.owl"
 
 [[page]]
 tiles = [
-  { widget = "20-wallet.owl", x = 0, y = 0, w = 5, h = 3 },
-  { widget = "60-owl.owl", x = 0, y = 4, w = 3, h = 2 },
-  { widget = "50-koi.owl", x = 3, y = 4, w = 3, h = 2 },
-  { widget = "market-gregoftheweb-sky.owl", x = 0, y = 6, w = 6, h = 1 },
+  { widget = "10-hub.owl", x = 0, y = 0, w = 6, h = 7 },
 ]
-
-[[page]]
-face = "inbox.owl"
 
 [[page]]
 face = "inkpad.owl"
 
-[[page]]
+[unfolded]
+columns = 12
+
+[[unfolded.page]]
+face = "mango.owl"
+
+[[unfolded.page]]
 tiles = [
-  { widget = "30-pwrtop.owl", x = 0, y = 0, w = 6, h = 7 },
+  { widget = "10-hub.owl", x = 0, y = 0, w = 12, h = 7 },
 ]
+
+[[unfolded.page]]
+face = "inkpad.owl"

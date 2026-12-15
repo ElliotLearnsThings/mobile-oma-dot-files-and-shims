@@ -1,22 +1,62 @@
 #!/bin/sh
 # Wrapper for waybar and on-screen keyboard toggles.
-# Both top and bottom (compact) bars are always-visible, exclusive (non-collapsing),
-# so toggling the keyboard never hides/collapses waybar; `bar` toggles waybar visibility (e.g. fullscreen/hotkey).
+# Waybar automatically hides while the on-screen keyboard (wvkbd) is open or a client is fullscreen,
+# and returns to the user's preferred state ($OMA_STATE/bar) when both clear.
+# Subcommands:
+#   ui bar                toggle user's preferred waybar visibility (hotkey / burger)
+#   ui kbd [--keep-suppress]
+#                         toggle wvkbd and sync waybar visibility immediately
+#   ui bar-set shown|hidden
+#                         idempotently set actual waybar visibility (locked)
+#   ui bar-sync           reconcile actual waybar visibility against bar, kbd, and fullscreen state
 d="${OMA_STATE:-$HOME/.cache/omamango/state}"; mkdir -p "$d"
+get() { cat "$d/$1" 2>/dev/null || echo "$2"; }
+
+bar_set_locked() {
+  want="$1"
+  [ "$want" = shown ] || [ "$want" = hidden ] || return 0
+  (
+    flock -w 2 9 || exit 0
+    cur=$(get barvis shown)
+    if [ "$cur" != "$want" ]; then
+      p=$(cat "$d/waybar.pid" 2>/dev/null)
+      if [ -n "$p" ] && kill -USR1 "$p" 2>/dev/null; then
+        echo "$want" > "$d/topvis"
+        echo "$want" > "$d/barvis"
+      fi
+    fi
+  ) 9>"$d/bar-vis.lock"
+}
+
+bar_sync() {
+  want=$(get bar shown)
+  [ "$(get kbd hidden)" = shown ] && want=hidden
+  [ "$(get bar-fs 0)" = 1 ] && want=hidden
+  bar_set_locked "$want"
+}
+
 if [ "$1" = kbd ]; then
   [ "$2" = --keep-suppress ] || rm -f "$d/kbd-auto-suppressed"
   /opt/omamango/mango-kbd-ensure
 fi
-get() { cat "$d/$1" 2>/dev/null || echo hidden; }
+
 case "$1" in
-  kbd) if p=$(/opt/omamango/mango-kbd-pid) && kill -34 "$p" 2>/dev/null; then
-         [ "$(get kbd)" = shown ] && echo hidden > "$d/kbd" || echo shown > "$d/kbd"
-       fi ;;
-  bar) if p=$(cat "$d/waybar.pid" 2>/dev/null) && kill -USR1 "$p" 2>/dev/null; then
-         cur=$(cat "$d/topvis" 2>/dev/null || echo shown)
-         [ "$cur" = hidden ] && nv=shown || nv=hidden
-         echo "$nv" > "$d/topvis"
-         echo "$nv" > "$d/barvis"
-         echo "$nv" > "$d/bar"
-       fi ;;
+  kbd)
+    if p=$(/opt/omamango/mango-kbd-pid) && kill -34 "$p" 2>/dev/null; then
+      if [ "$(get kbd hidden)" = shown ]; then
+        echo hidden > "$d/kbd"
+      else
+        echo shown > "$d/kbd"
+      fi
+      bar_sync
+    fi ;;
+  bar)
+    cur=$(get bar shown)
+    [ "$cur" = hidden ] && nv=shown || nv=hidden
+    echo "$nv" > "$d/bar"
+    bar_sync ;;
+  bar-set)
+    bar_set_locked "$2" ;;
+  bar-sync)
+    bar_sync ;;
 esac

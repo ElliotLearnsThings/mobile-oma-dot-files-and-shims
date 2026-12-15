@@ -33,6 +33,18 @@ def write_state(val):
         pass
 
 
+def sync_bar(action):
+    try:
+        subprocess.run(
+            ["/root/.config/mango/bar/ui", *action],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        )
+    except Exception:
+        pass
+
+
 if want == "show":
     try:
         os.unlink(os.path.join(sd, "kbd-auto-suppressed"))
@@ -46,6 +58,7 @@ if want == "show":
         try:
             os.kill(pid, signal.SIGUSR2)
             write_state("shown")
+            sync_bar(["bar-set", "hidden"])
         except OSError:
             pass
 else:
@@ -54,5 +67,6 @@ else:
         try:
             os.kill(pid, signal.SIGUSR1)
             write_state("hidden")
+            sync_bar(["bar-sync"])
         except OSError:
             pass

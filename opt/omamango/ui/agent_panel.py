@@ -10,12 +10,15 @@ Supports:
 """
 import os
 import subprocess
+import threading
 import time
+import uuid
 
 import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
-from gi.repository import Gtk, Gdk, GLib, Pango  # noqa: E402
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gtk, Gdk, GdkPixbuf, GLib, Pango  # noqa: E402
 
 import agent_store  # noqa: E402
 
@@ -224,6 +227,73 @@ button.ag-act-attach {
   color: @blue;
   border-color: alpha(@blue, 0.35);
 }
+button.ag-act-push {
+  color: @yellow;
+  border-color: alpha(@yellow, 0.45);
+  background-color: alpha(@yellow, 0.14);
+}
+button.ag-act-push-ask {
+  color: @orange;
+  border-color: alpha(@orange, 0.40);
+  background-color: alpha(@orange, 0.12);
+}
+button.ag-act-sm {
+  min-width: 32px;
+  min-height: 30px;
+  border-radius: 9px;
+  font-size: 10.5pt;
+  font-weight: bold;
+  padding: 0 8px;
+}
+.ag-repo-badge {
+  background-color: alpha(@cyan, 0.18);
+  color: @cyan;
+  border: 1px solid alpha(@cyan, 0.35);
+  border-radius: 7px;
+  padding: 1px 7px;
+  font-size: 9.5pt;
+  font-weight: bold;
+}
+.ag-repo-bar {
+  background-color: alpha(@surface, 0.85);
+  border: 1px solid alpha(@cyan, 0.28);
+  border-radius: 12px;
+  padding: 7px 10px;
+}
+.ag-repo-bar.no-repo {
+  border-color: alpha(@fg, 0.12);
+}
+.ag-repo-title {
+  color: @cyan;
+  font-size: 11pt;
+  font-weight: bold;
+}
+.ag-repo-none {
+  color: @fg_muted;
+  font-size: 10.5pt;
+  font-weight: bold;
+}
+.ag-repo-sub {
+  color: @muted;
+  font-size: 9.5pt;
+}
+.ag-push-done {
+  background-color: alpha(@green, 0.20);
+  color: @green;
+  border: 1px solid alpha(@green, 0.40);
+  border-radius: 8px;
+  padding: 2px 8px;
+  font-size: 9.5pt;
+  font-weight: bold;
+}
+.ag-push-clean {
+  background-color: alpha(@muted, 0.16);
+  color: @fg_muted;
+  border-radius: 8px;
+  padding: 2px 8px;
+  font-size: 9.5pt;
+  font-weight: bold;
+}
 button.ag-settled-toggle {
   min-height: 36px;
   padding: 0 12px;
@@ -285,6 +355,17 @@ button.ag-settled-toggle:hover {
   border-radius: 14px;
   padding: 12px 14px;
 }
+.ag-msg-queued {
+  background-color: alpha(@yellow, 0.10);
+  border: 1px dashed alpha(@yellow, 0.48);
+  border-radius: 14px;
+  padding: 10px 12px;
+}
+.ag-msg-role-queued {
+  color: @yellow;
+  font-size: 10pt;
+  font-weight: bold;
+}
 .ag-msg-role {
   color: @accent;
   font-size: 10pt;
@@ -340,6 +421,108 @@ button.agent-top-btn.mode-active {
   color: @bg_darker;
   border-color: @accent;
 }
+button.ag-img-btn {
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 10px;
+  border-radius: 12px;
+  background-image: none;
+  background-color: @surface;
+  color: @fg;
+  border: 1px solid alpha(@fg, 0.16);
+  font-size: 13pt;
+  font-weight: bold;
+  box-shadow: none;
+}
+button.ag-img-btn:hover {
+  background-color: @surface_hi;
+  border-color: @accent;
+  color: @fg_bright;
+}
+button.ag-img-btn.has-imgs {
+  background-color: alpha(@accent, 0.22);
+  color: @accent;
+  border-color: alpha(@accent, 0.65);
+}
+.ag-pick-bar {
+  background-color: alpha(@bg_dark, 0.72);
+  border: 1px solid alpha(@accent, 0.25);
+  border-radius: 12px;
+  padding: 6px 8px;
+}
+button.ag-pick-opt {
+  min-height: 36px;
+  padding: 0 11px;
+  border-radius: 10px;
+  background-image: none;
+  background-color: @surface;
+  color: @fg_bright;
+  border: 1px solid alpha(@fg, 0.14);
+  font-size: 10.5pt;
+  font-weight: bold;
+  box-shadow: none;
+}
+button.ag-pick-opt:hover {
+  background-color: @surface_hi;
+  border-color: @accent;
+}
+.ag-pick-hint {
+  color: @fg_muted;
+  font-size: 10pt;
+}
+.ag-att-chip {
+  background-color: alpha(@surface_hi, 0.85);
+  border: 1px solid alpha(@accent, 0.38);
+  border-radius: 10px;
+  padding: 4px 6px;
+}
+button.ag-att-rm {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background-image: none;
+  background-color: alpha(@red, 0.16);
+  color: @red;
+  border: 1px solid alpha(@red, 0.30);
+  font-size: 10pt;
+  font-weight: bold;
+  box-shadow: none;
+}
+button.ag-att-rm:hover {
+  background-color: @red;
+  color: @bg_darker;
+}
+button.ag-msg-img-btn {
+  padding: 4px;
+  border-radius: 10px;
+  background-image: none;
+  background-color: alpha(@bg_dark, 0.65);
+  border: 1px solid alpha(@fg, 0.16);
+  box-shadow: none;
+}
+button.ag-msg-img-btn:hover {
+  border-color: @accent;
+}
+button.ag-recent-thumb {
+  padding: 3px;
+  border-radius: 10px;
+  background-image: none;
+  background-color: @surface;
+  border: 1px solid alpha(@fg, 0.14);
+  box-shadow: none;
+}
+button.ag-recent-thumb:hover {
+  border-color: @accent;
+}
+.ag-img-badge {
+  background-color: alpha(@cyan, 0.18);
+  color: @cyan;
+  border-radius: 8px;
+  padding: 2px 7px;
+  font-size: 9.5pt;
+  font-weight: bold;
+}
 """
 
 
@@ -360,6 +543,69 @@ def _fire_kbd(action):
         )
     except OSError:
         pass
+
+
+def _load_pixbuf(path, max_w, max_h):
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        return GdkPixbuf.Pixbuf.new_from_file_at_scale(path, max_w, max_h, True)
+    except Exception:
+        return None
+
+
+def _recent_local_images(limit=8):
+    """Collect recent local image files from clipboard/Downloads/Pictures for 1-tap attach."""
+    dirs = [
+        "/tmp/clipboard",
+        os.path.expanduser("~/Downloads"),
+        "/sdcard/Pictures/Screenshots",
+        "/sdcard/Pictures",
+        "/sdcard/Download",
+    ]
+    found = []
+    seen = set()
+    for d in dirs:
+        if not os.path.isdir(d):
+            continue
+        try:
+            for fn in os.listdir(d):
+                ext = os.path.splitext(fn)[1].lower()
+                if ext not in agent_store.IMAGE_EXTS:
+                    continue
+                fp = os.path.join(d, fn)
+                if not os.path.isfile(fp):
+                    continue
+                real = os.path.realpath(fp)
+                if real in seen:
+                    continue
+                seen.add(real)
+                try:
+                    found.append((os.path.getmtime(fp), fp))
+                except OSError:
+                    pass
+        except OSError:
+            continue
+    found.sort(reverse=True)
+    return [p for _, p in found[:limit]]
+
+
+def _save_gtk_clipboard_image():
+    """Grab an image directly from GTK Wayland clipboard into STAGED_DIR, or None."""
+    try:
+        cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        pb = cb.wait_for_image()
+        if pb is not None:
+            agent_store._ensure_dirs()
+            dst = os.path.join(
+                agent_store.STAGED_DIR,
+                f"gtkclip_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}.png",
+            )
+            pb.savev(dst, "png", [], [])
+            return dst
+    except Exception:
+        pass
+    return agent_store.grab_clipboard_image()
 
 
 class AgentPanel(Gtk.Box):
@@ -384,6 +630,17 @@ class AgentPanel(Gtk.Box):
         self._viewing_took_action = False
         self._thread_reply_entry = None
         self._thread_send_btn = None
+        self._thread_reply_img_btn = None
+        self._thread_reply_att_box = None
+        self._thread_reply_pick_box = None
+        self._thread_reply_status_lbl = None
+
+        # Pending image attachments (new thread composer & reply composer)
+        self._ask_images = []
+        self._ask_pick_open = False
+        self._reply_images = []
+        self._reply_pick_open = False
+        self._lightbox_return_page = "thread"
 
         self.stack = Gtk.Stack()
         self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
@@ -392,8 +649,10 @@ class AgentPanel(Gtk.Box):
 
         self.list_page = self._build_list_page()
         self.thread_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.image_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         self.stack.add_named(self.list_page, "list")
         self.stack.add_named(self.thread_page, "thread")
+        self.stack.add_named(self.image_page, "image")
         self.stack.set_visible_child_name("list")
 
         self.reload(force=True)
@@ -425,11 +684,15 @@ class AgentPanel(Gtk.Box):
             self.ask_entry.grab_focus()
 
     def is_in_thread_view(self):
-        return self.stack.get_visible_child_name() == "thread"
+        return self.stack.get_visible_child_name() in ("thread", "image")
 
     def handle_escape(self):
-        """If in Thread View, return to List View (and settle if no action); else return False."""
-        if self.is_in_thread_view():
+        """If in Lightbox -> return to Thread/List; if in Thread View -> return to List View."""
+        page = self.stack.get_visible_child_name()
+        if page == "image":
+            self.stack.set_visible_child_name(self._lightbox_return_page or "thread")
+            return True
+        if page == "thread":
             self.show_list()
             return True
         return False
@@ -476,6 +739,13 @@ class AgentPanel(Gtk.Box):
         comp.pack_start(top_row, False, False, 0)
 
         in_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+
+        self.ask_img_btn = Gtk.Button(label="󰋩")
+        self.ask_img_btn.set_tooltip_text("Attach image (clipboard / phone / recent)")
+        self.ask_img_btn.get_style_context().add_class("ag-img-btn")
+        self.ask_img_btn.connect("clicked", lambda *_: self._toggle_picker("ask"))
+        in_row.pack_start(self.ask_img_btn, False, False, 0)
+
         self.ask_entry = Gtk.Entry()
         self.ask_entry.get_style_context().add_class("ag-input")
         self.ask_entry.set_hexpand(True)
@@ -483,6 +753,7 @@ class AgentPanel(Gtk.Box):
         self.ask_entry.connect("activate", lambda *_: self._on_submit_new())
         self.ask_entry.connect("button-press-event", self._on_input_tap)
         self.ask_entry.connect("touch-event", self._on_input_touch)
+        self.ask_entry.connect("paste-clipboard", lambda e: self._on_entry_paste(e, "ask"))
         in_row.pack_start(self.ask_entry, True, True, 0)
 
         self.ask_btn = Gtk.Button(label="󰒊 Ask")
@@ -490,6 +761,15 @@ class AgentPanel(Gtk.Box):
         self.ask_btn.connect("clicked", lambda *_: self._on_submit_new())
         in_row.pack_end(self.ask_btn, False, False, 0)
         comp.pack_start(in_row, False, False, 0)
+
+        self.ask_att_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.ask_att_box.set_no_show_all(True)
+        comp.pack_start(self.ask_att_box, False, False, 0)
+
+        self.ask_pick_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.ask_pick_box.get_style_context().add_class("ag-pick-bar")
+        self.ask_pick_box.set_no_show_all(True)
+        comp.pack_start(self.ask_pick_box, False, False, 0)
 
         box.pack_start(comp, False, False, 0)
 
@@ -530,15 +810,261 @@ class AgentPanel(Gtk.Box):
 
     def _on_submit_new(self):
         prompt = self.ask_entry.get_text().strip()
-        if not prompt:
+        imgs = list(self._ask_images)
+        if not prompt and not imgs:
             return
         self.ask_entry.set_text("")
-        agent_store.create_thread(self.selected_agent, prompt)
+        self._ask_images = []
+        self._ask_pick_open = False
+        self._refresh_attachments("ask")
+        self._refresh_picker("ask")
+        agent_store.create_thread(self.selected_agent, prompt, images=imgs)
         _fire_kbd("hide")
         if self.on_request_resize:
             GLib.timeout_add(160, self.on_request_resize)
         self.reload(force=True)
         self.list_scroll.get_vadjustment().set_value(0)
+
+    # ---------------------------------------------------------------- image attachments & lightbox
+
+    def _att_list(self, target):
+        return self._ask_images if target == "ask" else self._reply_images
+
+    def _add_attachment(self, target, path):
+        norm = agent_store.normalize_image_path(path)
+        if not norm:
+            return False
+        lst = self._att_list(target)
+        if norm not in lst:
+            lst.append(norm)
+            del lst[:-6]
+        self._refresh_attachments(target)
+        return True
+
+    def _remove_attachment(self, target, idx):
+        lst = self._att_list(target)
+        if 0 <= idx < len(lst):
+            lst.pop(idx)
+        self._refresh_attachments(target)
+
+    def _on_entry_paste(self, entry, target):
+        try:
+            cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+            pb = cb.wait_for_image()
+            if pb is not None:
+                agent_store._ensure_dirs()
+                dst = os.path.join(
+                    agent_store.STAGED_DIR,
+                    f"paste_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}.png",
+                )
+                pb.savev(dst, "png", [], [])
+                self._add_attachment(target, dst)
+                entry.stop_emission_by_name("paste-clipboard")
+                return
+            txt = cb.wait_for_text()
+            if txt and len(txt.strip().splitlines()) == 1:
+                p = agent_store.normalize_image_path(txt.strip())
+                if p:
+                    self._add_attachment(target, p)
+                    entry.stop_emission_by_name("paste-clipboard")
+        except Exception:
+            pass
+
+    def _toggle_picker(self, target):
+        if target == "ask":
+            self._ask_pick_open = not self._ask_pick_open
+        else:
+            self._reply_pick_open = not self._reply_pick_open
+        self._refresh_picker(target)
+
+    def _refresh_attachments(self, target):
+        lst = self._att_list(target)
+        box = self.ask_att_box if target == "ask" else self._thread_reply_att_box
+        btn = self.ask_img_btn if target == "ask" else self._thread_reply_img_btn
+        if btn is not None:
+            btn.set_label(f"󰋩 {len(lst)}" if lst else "󰋩")
+            _set_class(btn, "has-imgs", bool(lst))
+        if box is None:
+            return
+        for ch in box.get_children():
+            ch.destroy()
+        if not lst:
+            box.hide()
+            return
+        for idx, path in enumerate(lst):
+            chip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            chip.get_style_context().add_class("ag-att-chip")
+            pb = _load_pixbuf(path, 42, 42)
+            if pb is not None:
+                img = Gtk.Image.new_from_pixbuf(pb)
+                chip.pack_start(img, False, False, 0)
+            name = Gtk.Label(label=os.path.basename(path)[:18])
+            name.set_ellipsize(Pango.EllipsizeMode.END)
+            name.get_style_context().add_class("ag-pick-hint")
+            chip.pack_start(name, False, False, 0)
+            rm = Gtk.Button(label="✕")
+            rm.get_style_context().add_class("ag-att-rm")
+            rm.connect("clicked", lambda _b, t=target, i=idx: self._remove_attachment(t, i))
+            chip.pack_end(rm, False, False, 0)
+            box.pack_start(chip, False, False, 0)
+        box.show_all()
+        box.show()
+
+    def _refresh_picker(self, target, status_msg=""):
+        is_open = self._ask_pick_open if target == "ask" else self._reply_pick_open
+        box = self.ask_pick_box if target == "ask" else self._thread_reply_pick_box
+        if box is None:
+            return
+        for ch in box.get_children():
+            ch.destroy()
+        if not is_open:
+            box.hide()
+            return
+
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+
+        clip_b = Gtk.Button(label="󰆏 Clipboard")
+        clip_b.get_style_context().add_class("ag-pick-opt")
+        clip_b.connect("clicked", lambda _b, t=target: self._on_pick_clipboard(t))
+        row.pack_start(clip_b, False, False, 0)
+
+        phone_b = Gtk.Button(label="󰄀 Phone Picker")
+        phone_b.get_style_context().add_class("ag-pick-opt")
+        phone_b.connect("clicked", lambda _b, t=target: self._on_pick_phone(t))
+        row.pack_start(phone_b, False, False, 0)
+
+        close_b = Gtk.Button(label="✕")
+        close_b.get_style_context().add_class("ag-att-rm")
+        close_b.connect("clicked", lambda _b, t=target: self._toggle_picker(t))
+        row.pack_end(close_b, False, False, 0)
+
+        if status_msg:
+            hlbl = Gtk.Label(label=status_msg)
+            hlbl.get_style_context().add_class("ag-pick-hint")
+            row.pack_end(hlbl, False, False, 4)
+
+        box.pack_start(row, False, False, 0)
+
+        recents = _recent_local_images(limit=6)
+        if recents:
+            sc = Gtk.ScrolledWindow()
+            sc.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
+            sc.set_size_request(-1, 66)
+            rrow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            for rp in recents:
+                pb = _load_pixbuf(rp, 56, 56)
+                if pb is None:
+                    continue
+                tb = Gtk.Button()
+                tb.set_tooltip_text(os.path.basename(rp))
+                tb.get_style_context().add_class("ag-recent-thumb")
+                tb.add(Gtk.Image.new_from_pixbuf(pb))
+                tb.connect("clicked", lambda _b, t=target, p=rp: self._on_pick_recent(t, p))
+                rrow.pack_start(tb, False, False, 0)
+            sc.add(rrow)
+            box.pack_start(sc, False, False, 0)
+
+        box.show_all()
+        box.show()
+
+    def _on_pick_clipboard(self, target):
+        p = _save_gtk_clipboard_image()
+        if p:
+            self._add_attachment(target, p)
+            if target == "ask":
+                self._ask_pick_open = False
+            else:
+                self._reply_pick_open = False
+            self._refresh_picker(target)
+        else:
+            self._refresh_picker(target, "No image in clipboard")
+
+    def _on_pick_recent(self, target, path):
+        self._add_attachment(target, path)
+        if target == "ask":
+            self._ask_pick_open = False
+        else:
+            self._reply_pick_open = False
+        self._refresh_picker(target)
+
+    def _on_pick_phone(self, target):
+        self._refresh_picker(target, "Waiting for phone picker…")
+        _fire_kbd("hide")
+
+        def worker():
+            picked = agent_store.pick_phone_images()
+
+            def done():
+                if picked:
+                    for p in picked:
+                        self._add_attachment(target, p)
+                    if target == "ask":
+                        self._ask_pick_open = False
+                    else:
+                        self._reply_pick_open = False
+                    self._refresh_picker(target)
+                else:
+                    self._refresh_picker(target, "No image picked")
+                return False
+
+            GLib.idle_add(done)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _open_image_lightbox(self, path, return_page="thread"):
+        if not path or not os.path.isfile(path):
+            return
+        self._lightbox_return_page = return_page
+        for ch in self.image_page.get_children():
+            ch.destroy()
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hdr.get_style_context().add_class("ag-thread-hdr")
+
+        back_b = Gtk.Button(label="←")
+        back_b.get_style_context().add_class("ag-act")
+        back_b.connect("clicked", lambda *_: self.stack.set_visible_child_name(self._lightbox_return_page))
+        hdr.pack_start(back_b, False, False, 0)
+
+        name_lbl = Gtk.Label(label=os.path.basename(path))
+        name_lbl.set_xalign(0)
+        name_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        name_lbl.get_style_context().add_class("ag-title")
+        hdr.pack_start(name_lbl, True, True, 0)
+
+        open_b = Gtk.Button(label="↗ Open")
+        open_b.get_style_context().add_class("ag-act")
+        open_b.connect(
+            "clicked",
+            lambda *_: subprocess.Popen(
+                ["xdg-open", path],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            ),
+        )
+        hdr.pack_end(open_b, False, False, 0)
+        self.image_page.pack_start(hdr, False, False, 0)
+
+        sc = Gtk.ScrolledWindow()
+        sc.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        sc.set_vexpand(True)
+        pb = _load_pixbuf(path, 760, 560)
+        if pb is not None:
+            img = Gtk.Image.new_from_pixbuf(pb)
+            img.set_halign(Gtk.Align.CENTER)
+            img.set_valign(Gtk.Align.CENTER)
+            sc.add(img)
+        else:
+            lbl = Gtk.Label(label=f"Could not render image: {path}")
+            lbl.get_style_context().add_class("ag-empty")
+            sc.add(lbl)
+
+        self.image_page.pack_start(sc, True, True, 0)
+        self.image_page.show_all()
+        self.stack.set_visible_child_name("image")
 
     # ---------------------------------------------------------------- polling & reload
 
@@ -641,10 +1167,30 @@ class AgentPanel(Gtk.Box):
         self.settled_expanded = not self.settled_expanded
         self._rebuild_list_view()
 
+    def _repo_label(self, thread, with_branch=True):
+        repo = (thread.get("repo") or "").strip()
+        if not repo:
+            return None
+        name = (thread.get("repo_name") or "").strip() or os.path.basename(repo.rstrip("/")) or repo
+        branch = (thread.get("repo_branch") or "").strip() if with_branch else ""
+        return f"󰊢 {name} · {branch}" if branch else f"󰊢 {name}"
+
+    def _working_prefix(self, thread):
+        act = thread.get("pending_action")
+        if act == "push":
+            return "Pushing · "
+        if act == "context":
+            return "Repo ctx · "
+        return "Working · "
+
     def _build_active_card(self, thread):
         tid = thread["id"]
         status = thread.get("status", "unread")
         agent = thread.get("agent", "agy")
+        has_repo = bool((thread.get("repo") or "").strip())
+        push_state = thread.get("push_state") or "unknown"
+        push_done = agent_store.is_push_done(thread)
+        repo_lbl = self._repo_label(thread, with_branch=True)
 
         outer = Gtk.EventBox()
         outer.set_visible_window(False)
@@ -664,6 +1210,25 @@ class AgentPanel(Gtk.Box):
         col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         col.set_hexpand(True)
 
+        # Top repo bar when registered (or push-done badge)
+        if repo_lbl or push_done:
+            top_repo = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            if repo_lbl:
+                rl = Gtk.Label(label=repo_lbl)
+                rl.set_xalign(0)
+                rl.set_ellipsize(Pango.EllipsizeMode.END)
+                rl.get_style_context().add_class("ag-repo-badge")
+                top_repo.pack_start(rl, False, False, 0)
+            if push_state == "pushed":
+                pl = Gtk.Label(label="✓ pushed")
+                pl.get_style_context().add_class("ag-push-done")
+                top_repo.pack_start(pl, False, False, 0)
+            elif push_state == "clean":
+                pl = Gtk.Label(label="✓ clean")
+                pl.get_style_context().add_class("ag-push-clean")
+                top_repo.pack_start(pl, False, False, 0)
+            col.pack_start(top_repo, False, False, 0)
+
         # Meta line: [agy/claude] [Working 12s / NEW / ERR]  age
         meta = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         ag_lbl = Gtk.Label(label=agent)
@@ -673,9 +1238,10 @@ class AgentPanel(Gtk.Box):
         if status == "working":
             started = float(thread.get("turn_started_at") or thread.get("updated_at") or time.time())
             sec = max(0, int(time.time() - started))
-            st_lbl = Gtk.Label(label=f"Working · {sec}s")
+            wpref = self._working_prefix(thread)
+            st_lbl = Gtk.Label(label=f"{wpref}{sec}s")
             st_lbl.get_style_context().add_class("ag-status-working")
-            self._working_labels.append((st_lbl, started, "Working · "))
+            self._working_labels.append((st_lbl, started, wpref))
         elif status == "error":
             st_lbl = Gtk.Label(label="Error")
             st_lbl.get_style_context().add_class("ag-status-error")
@@ -685,6 +1251,12 @@ class AgentPanel(Gtk.Box):
         meta.pack_start(st_lbl, False, False, 0)
 
         msgs = thread.get("messages") or []
+        img_count = sum(len(m.get("images") or []) for m in msgs)
+        if img_count > 0:
+            ib = Gtk.Label(label=f"󰋩 {img_count}")
+            ib.get_style_context().add_class("ag-img-badge")
+            meta.pack_start(ib, False, False, 0)
+
         turns = sum(1 for m in msgs if m.get("role") == "user")
         age_txt = agent_store.format_age(thread.get("updated_at"))
         if turns > 1:
@@ -725,6 +1297,13 @@ class AgentPanel(Gtk.Box):
             stop_b.get_style_context().add_class("ag-act-stop")
             stop_b.connect("clicked", lambda _b, t_id=tid: self._on_stop(t_id))
             acts.pack_end(stop_b, False, False, 0)
+
+            attach_b = Gtk.Button(label="󰆍")
+            attach_b.set_tooltip_text(f"Attach live in tmux ({agent})")
+            attach_b.get_style_context().add_class("ag-act")
+            attach_b.get_style_context().add_class("ag-act-attach")
+            attach_b.connect("clicked", lambda _b, tr=thread: self._on_attach(tr))
+            acts.pack_end(attach_b, False, False, 0)
         else:
             settle_b = Gtk.Button(label="✓")
             settle_b.set_tooltip_text("Settle thread (or swipe left)")
@@ -740,6 +1319,18 @@ class AgentPanel(Gtk.Box):
             attach_b.connect("clicked", lambda _b, tr=thread: self._on_attach(tr))
             acts.pack_end(attach_b, False, False, 0)
 
+            if not push_done:
+                push_b = Gtk.Button(label="↑" if has_repo else "↑?")
+                push_b.set_tooltip_text(
+                    f"Push changes in {thread.get('repo_name') or thread.get('repo')} via agent"
+                    if has_repo
+                    else "No repo registered — ask agent for repo/git context"
+                )
+                push_b.get_style_context().add_class("ag-act")
+                push_b.get_style_context().add_class("ag-act-push" if has_repo else "ag-act-push-ask")
+                push_b.connect("clicked", lambda _b, t_id=tid: self._on_push(t_id))
+                acts.pack_end(push_b, False, False, 0)
+
         body.pack_end(acts, False, False, 0)
         card.pack_start(body, True, True, 0)
         outer.add(card)
@@ -750,6 +1341,10 @@ class AgentPanel(Gtk.Box):
     def _build_settled_row(self, thread):
         tid = thread["id"]
         agent = thread.get("agent", "agy")
+        has_repo = bool((thread.get("repo") or "").strip())
+        push_state = thread.get("push_state") or "unknown"
+        push_done = agent_store.is_push_done(thread)
+        repo_lbl = self._repo_label(thread, with_branch=False)
 
         outer = Gtk.EventBox()
         outer.set_visible_window(False)
@@ -772,6 +1367,13 @@ class AgentPanel(Gtk.Box):
         ag_lbl.get_style_context().add_class(f"ag-badge-{agent}")
         inner.pack_start(ag_lbl, False, False, 0)
 
+        if repo_lbl:
+            rl = Gtk.Label(label=repo_lbl)
+            rl.set_ellipsize(Pango.EllipsizeMode.END)
+            rl.set_max_width_chars(18)
+            rl.get_style_context().add_class("ag-repo-badge")
+            inner.pack_start(rl, False, False, 0)
+
         desc = Gtk.Label(label=thread.get("title", "Untitled"))
         desc.set_xalign(0)
         desc.set_ellipsize(Pango.EllipsizeMode.END)
@@ -782,6 +1384,27 @@ class AgentPanel(Gtk.Box):
         age = Gtk.Label(label=age_txt)
         age.get_style_context().add_class("ag-age")
         inner.pack_end(age, False, False, 0)
+
+        if push_state == "pushed":
+            pl = Gtk.Label(label="✓ pushed")
+            pl.get_style_context().add_class("ag-push-done")
+            inner.pack_end(pl, False, False, 0)
+        elif push_state == "clean":
+            pl = Gtk.Label(label="✓ clean")
+            pl.get_style_context().add_class("ag-push-clean")
+            inner.pack_end(pl, False, False, 0)
+        else:
+            push_b = Gtk.Button(label="↑" if has_repo else "↑?")
+            push_b.set_tooltip_text(
+                f"Push changes in {thread.get('repo_name') or thread.get('repo')} via agent"
+                if has_repo
+                else "No repo registered — ask agent for repo/git context"
+            )
+            push_b.get_style_context().add_class("ag-act")
+            push_b.get_style_context().add_class("ag-act-sm")
+            push_b.get_style_context().add_class("ag-act-push" if has_repo else "ag-act-push-ask")
+            push_b.connect("clicked", lambda _b, t_id=tid: self._on_push(t_id))
+            inner.pack_end(push_b, False, False, 0)
 
         row.pack_start(inner, True, True, 0)
         outer.add(row)
@@ -794,11 +1417,21 @@ class AgentPanel(Gtk.Box):
         if thread.get("status") == "working":
             for m in reversed(msgs):
                 if m.get("role") == "user":
-                    return agent_store.make_short_desc(m.get("text", ""), 140)
+                    txt = (m.get("text") or "").strip()
+                    if txt:
+                        return agent_store.make_short_desc(txt, 140)
+                    n_img = len(m.get("images") or [])
+                    if n_img:
+                        return f"󰋩 {n_img} image{'s' if n_img > 1 else ''} attached"
             return "Working…"
         for m in reversed(msgs):
             if m.get("role") in ("assistant", "error"):
-                return agent_store.make_short_desc(m.get("text", ""), 150)
+                txt = (m.get("text") or "").strip()
+                if txt:
+                    return agent_store.make_short_desc(txt, 150)
+                n_img = len(m.get("images") or [])
+                if n_img:
+                    return f"󰋩 {n_img} image{'s' if n_img > 1 else ''}"
         return ""
 
     def _attach_card_gestures(self, outer, card, thread, settled=False):
@@ -838,6 +1471,8 @@ class AgentPanel(Gtk.Box):
         # If switching directly from another viewed thread, finalize previous first
         if self._viewing_tid and self._viewing_tid != tid:
             self.finalize_viewed_thread()
+            self._reply_images = []
+            self._reply_pick_open = False
         self._viewing_tid = tid
         self._viewing_took_action = False
         self._rebuild_thread_view(tid)
@@ -871,6 +1506,9 @@ class AgentPanel(Gtk.Box):
             ch.destroy()
         self._thread_reply_entry = None
         self._thread_send_btn = None
+        self._thread_reply_img_btn = None
+        self._thread_reply_att_box = None
+        self._thread_reply_pick_box = None
 
         status = thread.get("status", "unread")
         agent = thread.get("agent", "agy")
@@ -898,9 +1536,10 @@ class AgentPanel(Gtk.Box):
         if status == "working":
             started = float(thread.get("turn_started_at") or thread.get("updated_at") or time.time())
             sec = max(0, int(time.time() - started))
-            st_lbl = Gtk.Label(label=f"Working · {sec}s")
+            wpref = self._working_prefix(thread)
+            st_lbl = Gtk.Label(label=f"{wpref}{sec}s")
             st_lbl.get_style_context().add_class("ag-status-working")
-            self._working_labels.append((st_lbl, started, "Working · "))
+            self._working_labels.append((st_lbl, started, wpref))
             hdr.pack_start(st_lbl, False, False, 0)
 
             stop_b = Gtk.Button(label="■ Stop")
@@ -908,6 +1547,13 @@ class AgentPanel(Gtk.Box):
             stop_b.get_style_context().add_class("ag-act-stop")
             stop_b.connect("clicked", lambda *_: self._on_stop(tid))
             hdr.pack_end(stop_b, False, False, 0)
+
+            attach_b = Gtk.Button(label="󰆍 Attach")
+            attach_b.set_tooltip_text(f"Attach live in tmux ({agent})")
+            attach_b.get_style_context().add_class("ag-act")
+            attach_b.get_style_context().add_class("ag-act-attach")
+            attach_b.connect("clicked", lambda _b, tr=thread: self._on_attach(tr))
+            hdr.pack_end(attach_b, False, False, 0)
         else:
             st_map = {
                 "unread": ("New", "ag-status-unread"),
@@ -936,6 +1582,80 @@ class AgentPanel(Gtk.Box):
 
         self.thread_page.pack_start(hdr, False, False, 0)
 
+        # Top Repo & Push Status Bar
+        repo_path = (thread.get("repo") or "").strip()
+        repo_lbl = self._repo_label(thread, with_branch=True)
+        repo_remote = (thread.get("repo_remote") or "").strip()
+        push_state = thread.get("push_state") or "unknown"
+        push_note = (thread.get("push_note") or "").strip()
+        push_done = agent_store.is_push_done(thread)
+
+        repo_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        repo_bar.get_style_context().add_class("ag-repo-bar")
+        if not repo_path:
+            repo_bar.get_style_context().add_class("no-repo")
+
+        r_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        r_col.set_hexpand(True)
+        r_main = Gtk.Label(label=repo_lbl if repo_lbl else "󰊢 No repo registered")
+        r_main.set_xalign(0)
+        r_main.set_ellipsize(Pango.EllipsizeMode.END)
+        r_main.get_style_context().add_class("ag-repo-title" if repo_lbl else "ag-repo-none")
+        r_col.pack_start(r_main, False, False, 0)
+
+        sub_parts = []
+        if repo_path and repo_path != (thread.get("repo_name") or ""):
+            sub_parts.append(repo_path)
+        if repo_remote:
+            sub_parts.append(f"remote: {repo_remote}")
+        if push_note:
+            sub_parts.append(push_note)
+        if sub_parts:
+            r_sub = Gtk.Label(label=" · ".join(sub_parts))
+            r_sub.set_xalign(0)
+            r_sub.set_ellipsize(Pango.EllipsizeMode.END)
+            r_sub.get_style_context().add_class("ag-repo-sub")
+            r_col.pack_start(r_sub, False, False, 0)
+
+        repo_bar.pack_start(r_col, True, True, 0)
+
+        if status == "working":
+            act = thread.get("pending_action")
+            if act == "push":
+                bl = Gtk.Label(label="Pushing…")
+                bl.get_style_context().add_class("ag-status-working")
+                repo_bar.pack_end(bl, False, False, 0)
+            elif act == "context":
+                bl = Gtk.Label(label="Asking repo…")
+                bl.get_style_context().add_class("ag-status-working")
+                repo_bar.pack_end(bl, False, False, 0)
+            elif push_state == "pushed":
+                bl = Gtk.Label(label="✓ Pushed")
+                bl.get_style_context().add_class("ag-push-done")
+                repo_bar.pack_end(bl, False, False, 0)
+        elif push_state == "pushed":
+            bl = Gtk.Label(label="✓ Pushed")
+            bl.get_style_context().add_class("ag-push-done")
+            repo_bar.pack_end(bl, False, False, 0)
+        elif push_state == "clean":
+            bl = Gtk.Label(label="✓ Clean")
+            bl.get_style_context().add_class("ag-push-clean")
+            repo_bar.pack_end(bl, False, False, 0)
+        else:
+            push_btn = Gtk.Button(label="↑ Push" if repo_path else "↑ Ask repo")
+            push_btn.set_tooltip_text(
+                "Ask this agent session to commit & push changes"
+                if repo_path
+                else "No repo registered — ask agent for repo & git context"
+            )
+            push_btn.get_style_context().add_class("ag-act")
+            push_btn.get_style_context().add_class("ag-act-sm")
+            push_btn.get_style_context().add_class("ag-act-push" if repo_path else "ag-act-push-ask")
+            push_btn.connect("clicked", lambda _b, t_id=tid: self._on_push(t_id))
+            repo_bar.pack_end(push_btn, False, False, 0)
+
+        self.thread_page.pack_start(repo_bar, False, False, 0)
+
         # Scrollable messages
         msg_scroll = Gtk.ScrolledWindow()
         msg_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
@@ -959,40 +1679,97 @@ class AgentPanel(Gtk.Box):
             wcard.pack_start(wlbl, True, True, 0)
             msg_box.pack_start(wcard, False, False, 0)
 
+        for qm in thread.get("queued_messages") or []:
+            qcard = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            qcard.get_style_context().add_class("ag-msg-queued")
+            qmeta = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            qlbl = Gtk.Label(label="You · Queued (sends next)")
+            qlbl.set_xalign(0)
+            qlbl.get_style_context().add_class("ag-msg-role-queued")
+            qmeta.pack_start(qlbl, True, True, 0)
+            qid = qm.get("id")
+            qrm = Gtk.Button(label="✕")
+            qrm.set_tooltip_text("Cancel queued message")
+            qrm.get_style_context().add_class("ag-act")
+            qrm.get_style_context().add_class("ag-act-sm")
+            qrm.connect("clicked", lambda _b, t_id=tid, q_id=qid: self._on_cancel_queued(t_id, q_id))
+            qmeta.pack_end(qrm, False, False, 0)
+            qcard.pack_start(qmeta, False, False, 0)
+            qtxt = (qm.get("text") or "").strip()
+            if qtxt:
+                qbody = Gtk.Label(label=qtxt)
+                qbody.set_xalign(0)
+                qbody.set_line_wrap(True)
+                qbody.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                qbody.get_style_context().add_class("ag-msg-body")
+                qcard.pack_start(qbody, False, False, 0)
+            qimgs = [p for p in (qm.get("images") or []) if os.path.isfile(p)]
+            if qimgs:
+                qi = Gtk.Label(label=f"󰋩 {len(qimgs)} image(s) attached")
+                qi.set_xalign(0)
+                qi.get_style_context().add_class("ag-age")
+                qcard.pack_start(qi, False, False, 0)
+            msg_box.pack_start(qcard, False, False, 0)
+
         msg_scroll.add(msg_box)
         self.thread_page.pack_start(msg_scroll, True, True, 0)
 
-        # Reply bar
+        # Reply bar + image attachments
+        reply_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+
+        reply_att_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        reply_att_box.set_no_show_all(True)
+        self._thread_reply_att_box = reply_att_box
+        reply_wrap.pack_start(reply_att_box, False, False, 0)
+
+        reply_pick_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        reply_pick_box.get_style_context().add_class("ag-pick-bar")
+        reply_pick_box.set_no_show_all(True)
+        self._thread_reply_pick_box = reply_pick_box
+        reply_wrap.pack_start(reply_pick_box, False, False, 0)
+
         reply_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+
+        img_b = Gtk.Button(label="󰋩")
+        img_b.set_tooltip_text("Attach image to reply")
+        img_b.get_style_context().add_class("ag-img-btn")
+        img_b.set_sensitive(True)
+        img_b.connect("clicked", lambda *_: self._toggle_picker("reply"))
+        self._thread_reply_img_btn = img_b
+        reply_row.pack_start(img_b, False, False, 0)
+
         entry = Gtk.Entry()
         entry.get_style_context().add_class("ag-input")
         entry.set_hexpand(True)
         entry.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.TOUCH_MASK)
         if status == "working":
-            entry.set_placeholder_text("Wait for agent to finish before replying...")
-            entry.set_sensitive(False)
+            entry.set_placeholder_text(f"Queue message while {agent} works...")
         else:
             entry.set_placeholder_text(f"Reply to {agent} thread...")
-            if draft:
-                entry.set_text(draft)
-                entry.set_position(-1)
+        if draft:
+            entry.set_text(draft)
+            entry.set_position(-1)
         entry.connect("activate", lambda *_: self._on_submit_reply(tid))
         entry.connect("button-press-event", self._on_input_tap)
         entry.connect("touch-event", self._on_input_touch)
+        entry.connect("paste-clipboard", lambda e: self._on_entry_paste(e, "reply"))
         self._thread_reply_entry = entry
         reply_row.pack_start(entry, True, True, 0)
 
-        send_b = Gtk.Button(label="󰒊 Send")
+        send_b = Gtk.Button(label="󰒊 Queue" if status == "working" else "󰒊 Send")
         send_b.get_style_context().add_class("ag-send")
-        send_b.set_sensitive(status != "working")
+        send_b.set_sensitive(True)
         send_b.connect("clicked", lambda *_: self._on_submit_reply(tid))
         self._thread_send_btn = send_b
         reply_row.pack_end(send_b, False, False, 0)
 
-        self.thread_page.pack_start(reply_row, False, False, 0)
+        reply_wrap.pack_start(reply_row, False, False, 0)
+        self.thread_page.pack_start(reply_wrap, False, False, 0)
         self.thread_page.show_all()
+        self._refresh_attachments("reply")
+        self._refresh_picker("reply")
 
-        if had_focus and status != "working":
+        if had_focus:
             entry.grab_focus()
 
         # Auto-scroll to latest message
@@ -1035,13 +1812,31 @@ class AgentPanel(Gtk.Box):
         meta.pack_end(albl, False, False, 0)
         card.pack_start(meta, False, False, 0)
 
-        body = Gtk.Label(label=(msg.get("text") or "").strip())
-        body.set_xalign(0)
-        body.set_line_wrap(True)
-        body.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
-        body.set_selectable(True)
-        body.get_style_context().add_class("ag-msg-body")
-        card.pack_start(body, False, False, 0)
+        text_str = (msg.get("text") or "").strip()
+        if text_str:
+            body = Gtk.Label(label=text_str)
+            body.set_xalign(0)
+            body.set_line_wrap(True)
+            body.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            body.set_selectable(True)
+            body.get_style_context().add_class("ag-msg-body")
+            card.pack_start(body, False, False, 0)
+
+        imgs = [p for p in (msg.get("images") or []) if os.path.isfile(p)]
+        if imgs:
+            img_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            img_row.set_margin_top(4)
+            for p in imgs:
+                pb = _load_pixbuf(p, 220, 150)
+                if pb is None:
+                    continue
+                b = Gtk.Button()
+                b.set_tooltip_text(f"Tap to view {os.path.basename(p)}")
+                b.get_style_context().add_class("ag-msg-img-btn")
+                b.add(Gtk.Image.new_from_pixbuf(pb))
+                b.connect("clicked", lambda _b, ip=p: self._open_image_lightbox(ip, "thread"))
+                img_row.pack_start(b, False, False, 0)
+            card.pack_start(img_row, False, False, 0)
         return card
 
     # ---------------------------------------------------------------- actions
@@ -1050,11 +1845,14 @@ class AgentPanel(Gtk.Box):
         if self._thread_reply_entry is None:
             return
         text = self._thread_reply_entry.get_text().strip()
-        if not text:
+        imgs = list(self._reply_images)
+        if not text and not imgs:
             return
         self._viewing_took_action = True
         self._thread_reply_entry.set_text("")
-        agent_store.send_followup(tid, text)
+        self._reply_images = []
+        self._reply_pick_open = False
+        agent_store.send_followup(tid, text, images=imgs)
         _fire_kbd("hide")
         if self.on_request_resize:
             GLib.timeout_add(160, self.on_request_resize)
@@ -1072,6 +1870,16 @@ class AgentPanel(Gtk.Box):
     def _on_stop(self, tid):
         self._viewing_took_action = True
         agent_store.stop_thread(tid)
+        self.reload(force=True)
+
+    def _on_cancel_queued(self, tid, qid):
+        self._viewing_took_action = True
+        agent_store.cancel_queued(tid, qid)
+        self.reload(force=True)
+
+    def _on_push(self, tid):
+        self._viewing_took_action = True
+        agent_store.push_thread(tid)
         self.reload(force=True)
 
     def _on_attach(self, thread):

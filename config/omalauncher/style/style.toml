@@ -8,6 +8,7 @@ background = "daily-20261214200549-b02e81.jpg"
 font = "GeistMono Nerd Font"
 
 [home]
+unfolded-layout = true
 app-tiles = false
 empty-page-left = false
 empty-page-right = false

@@ -152,7 +152,26 @@ def ensure_waybar(want_key, current_key, orient=None):
     write_state("waybar.pid", str(wb_proc.pid))
     write_state("topvis", "shown")
     write_state("barvis", "shown")
-    write_state("bar", "shown")
+    if not os.path.exists(os.path.join(SD, "bar")):
+        write_state("bar", "shown")
+    try:
+        kbd_up = open(os.path.join(SD, "kbd")).read().strip() == "shown"
+    except OSError:
+        kbd_up = False
+    try:
+        bar_pref = open(os.path.join(SD, "bar")).read().strip()
+    except OSError:
+        bar_pref = "shown"
+    try:
+        in_fs = open(os.path.join(SD, "bar-fs")).read().strip() == "1"
+    except OSError:
+        in_fs = False
+    if kbd_up or bar_pref == "hidden" or in_fs:
+        subprocess.Popen(
+            ["sh", "-c", "sleep 0.35 && /root/.config/mango/bar/ui bar-sync"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
     return want_key, True
 
 

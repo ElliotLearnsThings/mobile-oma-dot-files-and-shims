@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Exit Mango to the omalauncher home screen (page 1) and put Mango into Eco low-power mode in one go.
+set -euo pipefail
+
+# Trigger light haptic feedback if haptic-bridge is listening
+printf '0\n' > /run/user/0/omamango-haptic.fifo 2>/dev/null || true
+
+# Switch omalauncher home screen immediately to page 1
+owl-send mango.owl set goHome true >/dev/null 2>&1 || true
+
+# Drop Mango into native 0-FPS Eco low-power mode shortly after touch release
+nohup /opt/omamango/mango-lowpower on --delay 160 >/dev/null 2>&1 &
